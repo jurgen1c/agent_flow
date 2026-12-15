@@ -855,3 +855,117 @@ for (const type of ["parallel", "loop"]) test("simulation applies the success ro
   expect(result.status).toBe("paused");
   expect(result.visitedSteps.map(step => step.id)).not.toContain("done");
 });
+
+test("a reviewer guard stops the whole group before calls and resumes at its parent", async () => {
+  const workflow = reviewCycle("cancel");
+  workflow.style = "recovery_pipeline";
+  workflow.inputs = { stop: { type: "boolean" } };
+  workflow.steps = [workflow.steps[0]!];
+  Object.assign((workflow.steps[0]!.steps as object[])[1]!, { short_circuit_if: ["inputs.stop == true"] });
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow, inputs: { stop: true } });
+  store.writeArtifact({ id: "patch", runId: id, path: "patch.md", kind: "fixture", contentType: "text/plain", content: "diff" });
+  let calls = 0;
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", request => {
+    calls++;
+    return { outputs: { [request.outputs[0]!]: JSON.stringify({ status: "approved", findings: [] }) } };
+  });
+  const result = await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers);
+  expect(calls).toBe(0);
+  expect(result.status).toBe("paused");
+  expect(store.getRun(id)?.currentStepId).toBe("reviews");
+  expect(store.listFailures(id)[0]).toMatchObject({ stepId: "right", classification: "recovery_short_circuit" });
+  await executeAgentFlowRunAction(store, id, { action: "resume", guard: snapshot().guard }, { sessionProviders: providers });
+  expect(calls).toBe(0);
+  expect(store.getRun(id)?.currentStepId).toBe("reviews");
+});
+
+test("resuming a pause route checks repeated targets before another command", async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "entry", type: "command", command: "true", then: "after" },
+    { id: "before", type: "command", command: "true", then: "pause" },
+    { id: "after", type: "command", command: "echo ran >> trace", then: "before" }
+  ])));
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  expect((await executeAgentFlowCommandPipeline(store, id, workflow)).status).toBe("paused");
+  await executeAgentFlowRunAction(store, id, { action: "resume", guard: snapshot().guard });
+  expect(fs.readFileSync(file("trace"), "utf8")).toBe("ran\n");
+  expect(store.listFailures(id)[0]?.message).toContain("max_recovery_cycles");
+});
+
+test("revisiting a single-pass loop enforces the inner review budget", async () => {
+  const workflow = reviewCycle("cancel");
+  workflow.steps = [{ id: "rounds", type: "loop", max_iterations: 1, body: [workflow.steps[0]!] },
+    { ...workflow.steps[1]!, on_approve: "rounds" }];
+  workflow.limits = { max_recovery_cycles: 4 };
+  Object.assign(workflow.collaboration!, { on_disagreement: { strategy: "fail" } });
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  store.writeArtifact({ id: "patch", runId: id, path: "patch.md", kind: "fixture", contentType: "text/plain", content: "diff" });
+  let calls = 0;
+  const approved = { status: "approved", findings: [] };
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", request => {
+    calls++;
+    return { outputs: { [request.outputs[0]!]: JSON.stringify(approved) } };
+  });
+  await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers);
+  const result = await executeAgentFlowRunAction(store, id, { action: "approve", guard: snapshot().guard }, { sessionProviders: providers });
+  expect(calls).toBe(2);
+  expect(result.status).toBe("failed");
+  expect(store.listFailures(id)[0]?.classification).toBe("collaboration_disagreement");
+  const simulation = simulateAgentFlowWorkflow(workflow, { artifacts: { "patch.md": "diff" }, steps: {
+    gate: { input: "approve" }, rounds: { iterations: 1 },
+    left: { outputs: { "left.json": approved } }, right: { outputs: { "right.json": approved } } } });
+  expect(simulation.status).toBe("failed");
+  expect(simulation.visitedSteps.filter(step => step.id === "left")).toHaveLength(1);
+});
+
+for (const scenario of ["resume", "missing", "override"]) test("isolated model preflight and options for " + scenario, async () => {
+  write(".agent-flow.yml", { version: 1, providers: { writer: { target: "model", kind: "frontier" } }, integrations: { writer: "wrapper" } });
+  write("installer.yml", { version: 1,
+    targets: { model: { driver: "codex-cli", kind: "frontier", model: "base", profile: "local", enabled: true } },
+    integration_targets: { wrapper: { driver: "isolated", program: file("wrapper") } } });
+  if (scenario !== "missing") fs.writeFileSync(file("wrapper"), "#!/bin/sh\ncat > " + file("trace") + "\necho '{\"outputs\":{\"plan.md\":\"ready\"}}'\n", { mode: 0o700 });
+  fs.writeFileSync(file("prompt.md"), "Write a plan.");
+  write("flow.yml", definition([gate("start"), { id: "draft", type: "session_request", session: "author",
+    codex: { model: "chosen", reasoning_effort: "high" }, prompt: "prompt.md", inputs: [], outputs: ["plan.md"], context: { task: "sample" } }],
+    { limits: { max_frontier_calls: 2 }, sessions: { author: { provider: "writer", resume: scenario === "resume" } } }));
+  const configPath = file("installer.yml");
+  const result = await cli("run", "flow.yml", "--id", id, "--config", configPath, "--live");
+  if (scenario !== "override") {
+    expect(result.output).toContain("isolated");
+    expect(store.getRun(id)).toBeNull();
+    return;
+  }
+  expect(result.code, result.output).toBe(3);
+  const approve = () => executeAgentFlowRunAction(store, id, { action: "approve", guard: snapshot().guard }, { config: { configPath } });
+  fs.chmodSync(file("wrapper"), 0o600);
+  await expect(approve()).rejects.toThrow("isolated");
+  expect(snapshot().waiting?.stepId).toBe("start");
+  fs.chmodSync(file("wrapper"), 0o700);
+  expect((await approve()).status).toBe("completed");
+  expect(JSON.parse(fs.readFileSync(file("trace"), "utf8"))).toMatchObject({ model: "chosen", profile: "local", reasoningEffort: "high" });
+});
+
+test("async child approvals acknowledge the parent receipt while the child runs", async () => {
+  const parse = (steps: unknown[], name: string) => parseAgentFlowWorkflowOrThrow(JSON.stringify(definition(steps, { name })));
+  const child = parse([gate("a"), { id: "slow", type: "command", command: "sleep 0.4" },
+    { id: "save", type: "input_request", question: "Text?", save_as: "x.md" }], "child");
+  const parent = parse([{ id: "call", type: "workflow", workflow: "child", inputs: {}, outputs: ["x.md"] }], "parent");
+  const workflows = createAgentFlowWorkflowRegistry().register(parent.name, parent).register(child.name, child);
+  createAgentFlowLifecycleRun(store, { id, workflow: parent });
+  await executeAgentFlowCommandPipeline(store, id, parent, undefined, undefined, undefined, undefined, workflows);
+  const server = await startAgentFlowRunInspectionApi({ cwd, port: 0, actionRuntime: { workflows } });
+  try {
+    const response = await fetch(server.url + "/api/run/actions", { method: "POST",
+      headers: { "x-agent-flow-token": server.token, "x-agent-flow-run-id": id, "content-type": "application/json", prefer: "respond-async" },
+      body: JSON.stringify({ action: "approve", guard: snapshot().guard }) });
+    expect(response.status).toBe(202);
+    const { receiptId } = await response.json();
+    expect(store.receipt(id, receiptId)?.status).toBe("running");
+    for (let i = 0; i < 100 && store.receipt(id, receiptId)?.status === "running"; i++) await Bun.sleep(20);
+    expect(store.receipt(id, receiptId)?.status).toBe("completed");
+  } finally {
+    await server.close();
+  }
+});

@@ -8,6 +8,7 @@ import type { AgentFlowSessionProviderRegistry, AgentFlowSessionProviderAdapter 
 import { redactAgentFlowSensitiveText } from "./failure_payload";
 import { secureAgentFlowTextInput } from "./execution_security";
 import { latestStaleApprovalStepIds } from "./approval_state";
+import type { AgentFlowConfiguredTarget } from "./provider_config";
 import { deliver } from "./delivery";
 
 export const drivers = [
@@ -165,18 +166,21 @@ export function program(
   });
 }
 
-const isolated = new WeakSet<AgentFlowSessionProviderAdapter>();
-export function isolatedAdapter(target: Target, model: string): AgentFlowSessionProviderAdapter {
+const isolated = new WeakMap<AgentFlowSessionProviderAdapter, Target>();
+export function isolatedAdapter(target: Target, config: AgentFlowConfiguredTarget): AgentFlowSessionProviderAdapter {
   const adapter: AgentFlowSessionProviderAdapter = async (request) => {
     const inputs = request.inputs.map((item) => ({
       path: item.path,
       checksum: item.checksum,
       content: Buffer.from(item.content).toString()
     }));
+    const options = config.driver === "codex-cli" ? request.codexOptions : undefined;
     const raw = await program(
       target.program!,
       {
-        model,
+        model: options?.model ?? config.model,
+        profile: options?.profile ?? config.profile,
+        reasoningEffort: options?.reasoningEffort ?? config.reasoning_effort,
         driver: request.providerDriver,
         prompt: request.prompt.content,
         inputs,
@@ -188,7 +192,7 @@ export function isolatedAdapter(target: Target, model: string): AgentFlowSession
     );
     return JSON.parse(raw);
   };
-  isolated.add(adapter);
+  isolated.set(adapter, target);
   return adapter;
 }
 
@@ -270,12 +274,18 @@ export function checkBoundaries(
   if (live && (!runtime || pin !== hash(runtime.targets) || workflow.notify?.length))
     throw new Error("Integration bindings changed or workflow enables unguarded notifications.");
   for (const [name, session] of Object.entries(workflow.sessions ?? {})) {
-    if ((!live && !groups.has(name)) || !record(session)) continue;
-    const alias = String(session.provider);
+    if (!record(session)) continue;
+    const alias = String(session.provider).trim();
+    const target = isolated.get(registry.get(alias)!);
+    if (target) {
+      if (session.resume === true) throw new Error("An isolated model requires a fresh session: " + name);
+      if (!runtime || !ready(target, runtime.env)) throw new Error("Unavailable isolated model program: " + alias);
+      continue;
+    }
+    if (!live && !groups.has(name)) continue;
     const descriptor = registry.describe(alias);
     if (
       (!live && descriptor?.kind === "fixture") ||
-      isolated.has(registry.get(alias)!) ||
       ["openai-compatible", "openai-responses", "anthropic-messages"].includes(descriptor?.driver ?? "")
     )
       continue;

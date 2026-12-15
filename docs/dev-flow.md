@@ -116,7 +116,9 @@ credentials, agents, sockets, registries and unintended network destinations.
 - **Isolated models** use a configured native provider alias and a matching
   integration alias pointing to a target with `driver: isolated` and `program`.
   The installer wrapper receives `model`, `driver`, `prompt`, `inputs`,
-  `outputs` and `settings`. Start a fresh isolated model for every call. Return
+  `outputs` and `settings`. Codex wrappers receive the effective model and
+  optional `profile` and `reasoningEffort`. Use `resume: false` and start
+  a fresh isolated model for every call. Return
   `{"outputs":{"path":"text"}}`. No model receives service credentials.
 - **Workspace** creates a detached Git worktree at `base_sha`, applies the
   full patch and creates a local commit. Its installer verifier receives

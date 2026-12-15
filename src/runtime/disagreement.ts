@@ -265,6 +265,7 @@ function collectReviewCycleGraph(steps: AgentFlowWorkflowStep[]): {
 } {
   const locations = collectStepLocations(steps);
   const graph = new Map<string, Set<string>>([...locations.keys()].map((id) => [id, new Set()]));
+  const fallsThrough = new Set<string>();
   for (const [id, location] of locations) {
     const step = location.steps[location.index]!;
     const targets = [step.then, step.goto, step.else, step.on_approve, step.on_reject, step.on_cancel];
@@ -288,8 +289,24 @@ function collectReviewCycleGraph(steps: AgentFlowWorkflowStep[]): {
       ? undefined
       : nonEmptyString(location.steps[location.index + 1]?.id);
     if (next !== undefined && locations.has(next)) graph.get(id)!.add(next);
+    if (type !== "result" && (!hasExplicitSuccess || resumesAtSibling)) fallsThrough.add(id);
   }
 
+  // Locations are in parent-first order. Pass each container's successors to
+  // its last member before expanding nested containers, without adding an
+  // unconditional back edge for a bounded loop's internal iterations.
+  for (const [id, location] of locations) {
+    const loop = location.steps[location.index]!;
+    if (loop.type !== "loop" || !Array.isArray(loop.body)) continue;
+    const members = loop.body.filter(isRecord) as AgentFlowWorkflowStep[];
+    const first = nonEmptyString(members[0]?.id);
+    const last = nonEmptyString(members.at(-1)?.id);
+    if (!first || !last || !graph.has(first) || !graph.has(last)) continue;
+    if (fallsThrough.has(last)) {
+      for (const target of graph.get(id)!) graph.get(last)!.add(target);
+    }
+    graph.set(id, new Set([first]));
+  }
   for (const [id, location] of locations) {
     const group = location.steps[location.index]!;
     const members = group.steps ?? group.branches;

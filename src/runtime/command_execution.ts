@@ -464,7 +464,6 @@ export function preflightExecutionBindings(
       "AGENT_FLOW_WORKFLOW_INVALID"
     );
     const blockers = executionBlockers(candidate);
-    if (!blockers.length) checkBoundaries(candidate,providers,run.context.livePin);
     if (blockers.length) throw new AgentFlowRunStateError(blockers.join(" "), "AGENT_FLOW_EXECUTION_UNSUPPORTED");
   }
   for (const bindingWorkflow of bindingWorkflows) {
@@ -497,6 +496,7 @@ export function preflightExecutionBindings(
       "AGENT_FLOW_PROVIDER_CONFIG_DRIFT"
     );
   }
+  for (const candidate of bindingWorkflows) checkBoundaries(candidate, providers, run.context.livePin);
   return bindings;
 }
 
@@ -739,6 +739,7 @@ async function runAgentFlowCommandPipeline(
   let routingBudget!: SuccessfulRoutingBudget;
   let currentSteps = workflow.steps;
   let stepIndex = 0;
+  let pausedRouteStepId: string | undefined;
   let recoveredCompletedCursorPayload: AgentFlowRunStateValue | undefined;
   let pendingExecutionCursor = recoveredExecution?.pendingExecutionCursor === true;
   let pendingRetryAttemptIndex = recoveredExecution?.pendingRetryAttemptIndex;
@@ -783,7 +784,7 @@ async function runAgentFlowCommandPipeline(
             throw new AgentFlowRunStateError("Pause route does not match completed work.", "AGENT_FLOW_RESUME_STATE");
           }
           // Keep the route durable until the next step checkpoint commits, including after a crash.
-          stepIndex += 1;
+          pausedRouteStepId = cursorStepId;
         } else {
           recoveredCompletedCursorPayload = recoveredExecution?.completedCursorPayload;
           // A guard can pause a new visit before its execution checkpoint is written.
@@ -805,6 +806,11 @@ async function runAgentFlowCommandPipeline(
       }
       checkpointExecutionRouting(store, runId, routingBudget);
     });
+    if (pausedRouteStepId !== undefined) {
+      const routed = fallthroughAfterStep(store, runId, completedSteps, pausedRouteStepId, currentSteps, stepIndex, routingBudget);
+      if ("result" in routed) return routed.result;
+      stepIndex = routed.nextIndex;
+    }
   } else {
     const waitingRecord = mapping(existing.context.waiting);
     const resumed = waitingRecord?.kind === "workflow"
@@ -1114,6 +1120,10 @@ async function runAgentFlowCommandPipeline(
         // Check the entire group before starting any model. Only workers that start consume attempts.
         for (const member of (step.steps ?? step.branches) as AgentFlowWorkflowStep[]) {
           const memberId = requiredStepId(member);
+          if (member.short_circuit_if !== undefined) {
+            const blocked = recoveryGuardFailure(store, runId, workflow, completedSteps, memberId, member, routingBudget, stepId);
+            if (blocked) return blocked;
+          }
           if (stepAttemptExhausted(routingBudget, memberId)) {
             return stepAttemptLimitResult(store, runId, completedSteps, memberId, routingBudget, stepId);
           }
@@ -4717,7 +4727,8 @@ function recoveryGuardFailure(
   completedSteps: string[],
   stepId: string,
   step: AgentFlowWorkflowStep,
-  budget: SuccessfulRoutingBudget
+  budget: SuccessfulRoutingBudget,
+  cursorStepId = stepId
 ): AgentFlowCommandPipelineResult | undefined {
   if (workflow.style !== "recovery_pipeline") return undefined;
   const run = store.getRun(runId)!;
@@ -4734,7 +4745,7 @@ function recoveryGuardFailure(
       classification: "recovery_duration_limit",
       message: `Recovery duration exceeded limits.${duration.name} ${duration.value}.`,
       payload: { limit: duration.name, configured: duration.value }
-    });
+    }, cursorStepId);
   }
 
   const declarations = [workflow.short_circuit_if, step.short_circuit_if]
@@ -4775,7 +4786,7 @@ function recoveryGuardFailure(
         message: `Recovery short circuit ${JSON.stringify(expression)} could not be evaluated: ${evaluationError}`,
         payload: { expression, error: evaluationError },
         forcePause: true
-      });
+      }, cursorStepId);
     }
     if (matched) {
       return finishRecoveryGuardFailure(store, runId, workflow, completedSteps, stepId, budget.terminalEffects, {
@@ -4784,7 +4795,7 @@ function recoveryGuardFailure(
         message: `Recovery short circuit matched ${JSON.stringify(expression)}.`,
         payload: { expression },
         forcePause: true
-      });
+      }, cursorStepId);
     }
   }
   return undefined;
@@ -4974,7 +4985,8 @@ function finishRecoveryGuardFailure(
     message: string;
     payload: Record<string, AgentFlowRunStateValue>;
     forcePause?: boolean;
-  }
+  },
+  cursorStepId = stepId
 ): AgentFlowCommandPipelineResult {
   const outcome = decision.forcePause === true ? "pause" : recoveryLimitOutcome(workflow);
   const attempt = Math.max(1, store.listFailures(runId).filter((failure) => failure.stepId === stepId).length + 1);
@@ -4996,7 +5008,7 @@ function finishRecoveryGuardFailure(
     stepId,
     payload: { ...decision.payload, message: decision.message, outcome }
   });
-  return finishFailure(store, runId, completedSteps, stepId, {
+  return finishFailure(store, runId, completedSteps, cursorStepId, {
     exitCode: null,
     timedOut: false,
     message: decision.message

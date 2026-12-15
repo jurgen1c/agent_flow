@@ -58,7 +58,7 @@ export function createAgentFlowConfiguredProviderRegistry(
         : { reasoningEffort: binding.config.reasoning_effort }),
       fingerprint: binding.fingerprint
     }, catalog.integrations?.[binding.alias]?.driver === "isolated"
-      ? isolatedAdapter(catalog.integrations[binding.alias]!,binding.config.model)
+      ? isolatedAdapter(catalog.integrations[binding.alias]!, binding.config)
       : createAgentFlowConfiguredProviderAdapter(binding, options));
   }
   if (!registry.names().includes("codex")) {

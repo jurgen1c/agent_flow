@@ -196,7 +196,10 @@ async function handleInspectionRequest(
           ? setTimeout(() => {
               if (response.destroyed || response.headersSent) return;
               try {
-                if (store.receipt(runId, id)?.status !== "running" || store.getRun(runId)?.status !== "running") return;
+                const acceptedRunId = store.actionRequest?.acceptedRunId;
+                if (!acceptedRunId || store.receipt(runId, id)?.status !== "running") return;
+                // The receipt belongs to the parent even when a child is executing the decision.
+                if (store.getRun(acceptedRunId)?.status !== "running" && store.getRun(runId)?.status !== "running") return;
               } catch {
                 // A busy database can defer acknowledgement to the normal response.
                 return;

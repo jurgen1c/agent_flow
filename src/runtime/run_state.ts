@@ -1155,7 +1155,7 @@ export class AgentFlowRunStateStore {
 
   // A request owns its own store connection. Record acceptance in the same
   // transaction as its first mutation, never by observing another executor.
-  actionRequest?: { runId: string; id: string; action: string };
+  actionRequest?: { runId: string; id: string; action: string; acceptedRunId?: string };
 
   acceptActionRequest(runId: string) {
     const request = this.actionRequest;
@@ -1167,7 +1167,10 @@ export class AgentFlowRunStateStore {
       visited.add(current);
       current = this.getRun(current)?.parentRunId ?? null;
     }
-    if (current === request.runId) this.beginReceipt(request.runId, request.id, request.action);
+    if (current === request.runId) {
+      this.beginReceipt(request.runId, request.id, request.action);
+      request.acceptedRunId = runId;
+    }
   }
 
   receipt(runId: string, id: string) {
