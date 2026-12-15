@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { bindIntegrations, isolatedAdapter } from "./integrations";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
@@ -56,11 +57,14 @@ export function createAgentFlowConfiguredProviderRegistry(
         ? {}
         : { reasoningEffort: binding.config.reasoning_effort }),
       fingerprint: binding.fingerprint
-    }, createAgentFlowConfiguredProviderAdapter(binding, options));
+    }, catalog.integrations?.[binding.alias]?.driver === "isolated"
+      ? isolatedAdapter(catalog.integrations[binding.alias]!,binding.config.model)
+      : createAgentFlowConfiguredProviderAdapter(binding, options));
   }
   if (!registry.names().includes("codex")) {
     registry.register("codex", createAgentFlowCodexCliProvider(options));
   }
+  bindIntegrations(registry, catalog.integrations ?? {}, options.env ?? process.env);
   return registry;
 }
 

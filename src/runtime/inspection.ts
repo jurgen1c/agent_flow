@@ -292,7 +292,16 @@ function collectStepList(
 
     for (const field of ["body", "steps"] as const) {
       const nested = step[field];
-      if (Array.isArray(nested)) {
+      if (type === "parallel" && field === "steps" && Array.isArray(nested) &&
+          nested.every(member => isRecord(member) && member.type === "review")) {
+        nested.forEach((member, offset) => {
+          const child = member as AgentFlowWorkflowStep;
+          collectStepList([child], stepPath + ".steps", nodes, edges, locatedSteps,
+            { id, label: String(child.reviewer), kind: "branch" }, offset);
+          const join = nonEmptyString(step.then) ?? nonEmptyString(step.goto) ?? nextId;
+          if (join && child.id) edges.push({ from: child.id, to: join, kind: "join" });
+        });
+      } else if (Array.isArray(nested)) {
         collectStepList(
           nested.filter(isRecord) as AgentFlowWorkflowStep[],
           `${stepPath}.${field}`,
@@ -399,6 +408,8 @@ function stepLabel(step: AgentFlowWorkflowStep): string | undefined {
     consult: ["from", "to"],
     decision_record: ["owner", "topic"],
     handoff: ["from", "to"],
+    external_action: ["integration", "approval"],
+    parallel: ["strategy", "max_concurrency"],
     manual_gate: ["message"],
     mcp_call: ["server", "tool"],
     review: ["reviewer", "subject"],
@@ -489,7 +500,7 @@ function collectDirectArtifacts(step: AgentFlowWorkflowStep, direction: "read" |
   if (direction === "read") {
     const input = nonEmptyString(step.input);
     const inputs = stringValues(step.inputs);
-    const artifacts = ["approval", "challenge", "consult", "decision_record", "review"].includes(String(step.type)) ? stringValues(step.artifacts) : [];
+    const artifacts = ["approval", "challenge", "consult", "decision_record", "review", "handoff", "external_action"].includes(String(step.type)) ? stringValues(step.artifacts) : [];
     return [...inputs, ...(input === undefined ? [] : [input]), ...artifacts];
   }
   const output = nonEmptyString(step.output);

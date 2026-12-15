@@ -1,0 +1,49 @@
+version: 1
+targets:
+  model: { kind: frontier, driver: openai-responses, model: "YOUR_MODEL", enabled: true, api_key_env: MODEL_KEY }
+
+integration_targets:
+  issue:
+    driver: jira.create
+    endpoint: https://tenant.example.invalid
+    token_env: JIRA_BEARER
+    settings: { project: "PROJECT", type: "ISSUE_TYPE_ID", summary: "REPLACE_WITH_TITLE" }
+  verify:
+    driver: workspace
+    program: /opt/your-tools/isolated-checks
+    settings: { base_sha: "REPLACE_WITH_FULL_BASE_SHA", message: "REPLACE_WITH_COMMIT_MESSAGE" }
+  push:
+    driver: program
+    program: /opt/your-tools/publish-branch
+    token_env: PUSH_TOKEN
+    settings: { repository: "OWNER/REPO", head: "TOPIC_BRANCH" }
+  open:
+    driver: github.pr
+    token_env: GITHUB_TOKEN
+    settings: { repository: "OWNER/REPO", base: "BASE_BRANCH", head: "TOPIC_BRANCH", title: "REPLACE_WITH_TITLE" }
+  land:
+    driver: github.merge
+    token_env: GITHUB_TOKEN
+    settings: { repository: "OWNER/REPO", base: "BASE_BRANCH", method: "squash" }
+  stage:
+    driver: program
+    program: /opt/your-tools/follow-deployment
+    settings: { repository: "OWNER/REPO", environment: "STAGING_ENVIRONMENT" }
+  release:
+    driver: github.deploy
+    token_env: GITHUB_TOKEN
+    settings:
+      repository: "OWNER/REPO"
+      ref: "BASE_BRANCH"
+      workflow: "WORKFLOW_FILE"
+      revision_input: "EXPECTED_SHA_INPUT"
+      from_environment: "STAGING_ENVIRONMENT"
+      environment: "PRODUCTION_ENVIRONMENT"
+  production_health:
+    driver: program
+    program: /opt/your-tools/follow-deployment
+    settings: { repository: "OWNER/REPO", environment: "PRODUCTION_ENVIRONMENT", monitor: "true" }
+  notify:
+    driver: slack
+    token_env: SLACK_TOKEN
+    settings: { channel: "CHANNEL_ID" }

@@ -1846,7 +1846,7 @@ steps:
       expect(await response.json()).toMatchObject({ runs: [{ id: "legacy-database" }] });
       const migrated = new Database(databasePath, { readonly: true });
       expect(migrated.query("SELECT value FROM run_state_metadata WHERE key = 'schema_version'").get())
-        .toEqual({ value: "5" });
+        .toEqual({ value: "6" });
       migrated.close();
     } finally {
       await server.close();

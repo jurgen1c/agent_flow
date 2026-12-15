@@ -1,8 +1,10 @@
+import { collectWorkflowSteps, collectRequiredWorkflowProviders, resolveResumeRuntime, type ResumeOptions } from "./resume_runtime";
 import crypto from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { lintAgentFlowWorkflow, validateAgentFlowWorkflow } from "./validation";
 import {
   executeAgentFlowCommandPipeline,
+  preflightExecutionBindings,
   resumeAgentFlowCommandPipeline,
   validateAgentFlowPipelineWaitingState
 } from "./command_execution";
@@ -38,13 +40,14 @@ import {
 import type { AgentFlowWorkflow } from "./workflow";
 
 export const AGENT_FLOW_RUN_ACTIONS = [
-  "approve", "reject", "provide_input", "resume", "pause", "cancel"
+  "approve", "reject", "provide_input", "resume", "pause", "cancel", "choose", "refresh_approval"
 ] as const;
 export const MAX_AGENT_FLOW_RUN_ACTION_ANSWER_DEPTH = 50;
 
 export type AgentFlowRunAction = typeof AGENT_FLOW_RUN_ACTIONS[number];
 
 export interface AgentFlowRunActionRuntime {
+  config?: Pick<ResumeOptions, "env" | "homeDir" | "configPath">;
   transforms?: AgentFlowArtifactTransformRegistry;
   sessionProviders?: AgentFlowSessionProviderRegistry;
   mcpCalls?: AgentFlowMcpCallRegistry;
@@ -64,6 +67,7 @@ export interface AgentFlowRunActionAvailability {
   enabled: boolean;
   reason: string | null;
   confirmation: string | null;
+  outcome?: string;
 }
 
 export interface AgentFlowRunActionWaitingState {
@@ -73,6 +77,9 @@ export interface AgentFlowRunActionWaitingState {
   validOutcomes: string[];
   saveAs: string | null;
   approvalId: string | null;
+  routes?: Record<string, string>;
+  requireChangeReason?: boolean;
+  evidence?: Array<{ path: string; checksum: string }>;
   sessionId?: string;
   childRunId?: string;
   childStatus?: "paused" | "completed" | "failed" | "cancelled";
@@ -94,6 +101,8 @@ export interface ExecuteAgentFlowRunActionInput {
   action: AgentFlowRunAction;
   guard: string;
   answer?: AgentFlowRunStateValue;
+  outcome?: string;
+  reason?: string;
 }
 
 export interface AgentFlowRunActionResult {
@@ -286,6 +295,27 @@ export function buildAgentFlowRunActionSnapshot(
     ? null
     : approvals.find((approval) => approval.id === waiting.approvalId) ?? null;
   const interactionKind = effectiveWaitingKind(waiting);
+  if (waiting && (interactionKind === "approval" || interactionKind === "manual_gate")) {
+    const definition = persistedWorkflow(waitingRun);
+    const step = definition && Array.isArray(definition.steps) && collectWorkflowSteps(definition.steps).find((candidate) =>
+      String(candidate.id).trim() === waiting.stepId);
+    if (step && workflowValid) {
+      if (step.require_change_reason === true) waiting.requireChangeReason = true;
+      const next = step.then ?? step.goto ?? "next step";
+      waiting.routes = Object.fromEntries(waiting.validOutcomes.map((choice) => {
+        const target = choice === "approve" ? step.on_approve ?? next
+          : choice === "reject" ? step.on_reject ?? "cancel"
+          : ["cancel", "cancelled"].includes(choice) ? step.on_cancel ?? "cancel"
+          : ["fail", "failed", "complete", "completed", "pause", "paused"].includes(choice) ? choice : next;
+        return [choice, String(target)];
+      }));
+    }
+  }
+  if (waiting && (interactionKind === "approval" || interactionKind === "disagreement")
+      && approvalEvidenceValid && disagreementEvidenceValid) {
+    const raw = waitingRun.context.waiting as Record<string, AgentFlowRunStateValue>;
+    if (Array.isArray(raw.evidence)) waiting.evidence = validatedApprovalEvidence(raw.evidence, false);
+  }
   if (interactionKind === "approval" && activeApproval !== null) {
     try {
       const persistedWaiting = waitingRun.context.waiting as Record<string, AgentFlowRunStateValue>;
@@ -319,14 +349,20 @@ export function buildAgentFlowRunActionSnapshot(
       severity: "danger"
     });
   }
+  const refreshable = interactionKind === "approval" && activeApproval !== null
+    && ["requested", "stale"].includes(activeApproval.status)
+    && staleApprovals.some((item) => item.id === activeApproval.id)
+    && detectStaleApprovals(store, activeApproval.runId, [activeApproval], activeApproval.id).length > 0;
   const actions = actionAvailability(
     run,
     waiting,
     workflowValid && approvalEvidenceValid && disagreementEvidenceValid && waitingResult.error === null,
     staleApprovals.length > 0,
-    activeApprovalBlockReason
+    activeApprovalBlockReason,
+    refreshable
   );
   const guardPayload = {
+    repository: store.repoRoot,
     lineage: guardedLineage,
     waiting,
     disagreementEvidence,
@@ -345,6 +381,33 @@ export function buildAgentFlowRunActionSnapshot(
     warnings,
     actions
   };
+}
+
+export function resolveActionProviders(
+  store: AgentFlowRunStateStore,
+  run: AgentFlowRunRecord,
+  runtime: AgentFlowRunActionRuntime
+): AgentFlowSessionProviderRegistry {
+  const workflow = persistedWorkflow(run);
+  if (!workflow) throw new AgentFlowRunActionError("Missing workflow.", "AGENT_FLOW_ACTION_RUNTIME", 409);
+  const registry = runtime.workflows ?? persistedWorkflowRegistry(run, workflow);
+  const required = new Set(registry.names().flatMap((name) => collectRequiredWorkflowProviders(registry.get(name)!)));
+  let providers = runtime.sessionProviders;
+  if (!providers && !required.size && !runtime.config && run.context.livePin === undefined) providers = createAgentFlowSessionProviderRegistry();
+  if (!providers) {
+    const resolved = resolveResumeRuntime(run, { cwd: store.repoRoot, ...runtime.config });
+    if ("exitCode" in resolved) {
+      throw new AgentFlowRunActionError(resolved.stderr ?? "Cannot restore providers.", "AGENT_FLOW_ACTION_RUNTIME", 409);
+    }
+    providers = resolved.providers;
+  }
+  for (const provider of required) {
+    if (!providers.get(provider)) {
+      throw new AgentFlowRunActionError(`Missing provider ${provider}.`, "AGENT_FLOW_ACTION_RUNTIME", 409);
+    }
+  }
+  preflightExecutionBindings(run, workflow, providers, registry);
+  return providers;
 }
 
 export async function executeAgentFlowRunAction(
@@ -375,6 +438,12 @@ export async function executeAgentFlowRunAction(
       400
     );
   }
+  if ((input.action === "choose") !== (input.outcome !== undefined)
+      || (input.outcome !== undefined && (typeof input.outcome !== "string" || !input.outcome.trim()))
+      || (input.reason !== undefined && (typeof input.reason !== "string" || input.reason.length > 4096
+        || !["approve", "reject", "choose"].includes(input.action)))) {
+    throw new AgentFlowRunActionError("Invalid choice or decision reason.", "AGENT_FLOW_ACTION_BODY_INVALID", 400);
+  }
   const assertCurrent = (): AgentFlowRunActionSnapshot => {
     const snapshot = buildAgentFlowRunActionSnapshot(store, runId);
     if (!safeEqual(snapshot.guard, input.guard)) {
@@ -384,10 +453,11 @@ export async function executeAgentFlowRunAction(
         409
       );
     }
-    const availability = snapshot.actions.find((candidate) => candidate.action === input.action)!;
-    if (!availability.enabled) {
+    const availability = snapshot.actions.find((candidate) =>
+      candidate.action === input.action && candidate.outcome === input.outcome);
+    if (!availability?.enabled) {
       throw new AgentFlowRunActionError(
-        availability.reason ?? `Action ${input.action} is not available for this run.`,
+        availability?.reason ?? `Action ${input.action} is not available for this run.`,
         "AGENT_FLOW_ACTION_NOT_ALLOWED",
         409
       );
@@ -395,6 +465,9 @@ export async function executeAgentFlowRunAction(
     return snapshot;
   };
   const initialSnapshot = assertCurrent();
+  if (input.action === "reject" && initialSnapshot.waiting?.requireChangeReason && !input.reason?.trim()) {
+    throw new AgentFlowRunActionError("Describe the requested changes before submitting.", "AGENT_FLOW_ACTION_REASON_REQUIRED", 400);
+  }
   const run = store.getRun(runId)!;
   const workflow = persistedWorkflow(run);
   if (workflow === null) {
@@ -409,13 +482,15 @@ export async function executeAgentFlowRunAction(
   let changed = true;
   let completedSteps: string[] = [];
   let message: string | null = null;
-  if (["approve", "reject", "provide_input"].includes(input.action)) {
+  if (["approve", "reject", "provide_input", "choose", "refresh_approval"].includes(input.action)) {
     const response = input.action === "provide_input"
       ? { answer: input.answer! }
       : {
-          outcome: input.action === "reject" && effectiveWaitingKind(initialSnapshot.waiting) === "disagreement"
-            ? "request_changes"
-            : input.action,
+          outcome: input.action === "refresh_approval" ? "reject"
+            : input.action === "reject" && effectiveWaitingKind(initialSnapshot.waiting) === "disagreement"
+              ? "request_changes" : input.outcome ?? input.action,
+          ...(input.action === "refresh_approval" ? { refreshEvidence: true } : {}),
+          reason: input.reason,
           decidedBy: "local-ui"
         };
     const execution = await resumeAgentFlowCommandPipeline(
@@ -424,7 +499,7 @@ export async function executeAgentFlowRunAction(
       workflow,
       response,
       runtime.transforms ?? createAgentFlowArtifactTransformRegistry(),
-      runtime.sessionProviders ?? createAgentFlowSessionProviderRegistry(),
+      resolveActionProviders(store, run, runtime),
       runtime.mcpCalls ?? createAgentFlowMcpCallRegistry(),
       runtime.notifications ?? createAgentFlowNotificationRegistry(),
       workflows,
@@ -442,7 +517,7 @@ export async function executeAgentFlowRunAction(
           workflow,
           { outcome: "continue" },
           runtime.transforms ?? createAgentFlowArtifactTransformRegistry(),
-          runtime.sessionProviders ?? createAgentFlowSessionProviderRegistry(),
+          resolveActionProviders(store, run, runtime),
           runtime.mcpCalls ?? createAgentFlowMcpCallRegistry(),
           runtime.notifications ?? createAgentFlowNotificationRegistry(),
           workflows,
@@ -453,7 +528,7 @@ export async function executeAgentFlowRunAction(
           runId,
           workflow,
           runtime.transforms ?? createAgentFlowArtifactTransformRegistry(),
-          runtime.sessionProviders ?? createAgentFlowSessionProviderRegistry(),
+          resolveActionProviders(store, run, runtime),
           runtime.mcpCalls ?? createAgentFlowMcpCallRegistry(),
           runtime.notifications ?? createAgentFlowNotificationRegistry(),
           workflows,
@@ -585,16 +660,7 @@ function completedPromotedDescendants(
   const pending = [rootRun];
   while (pending.length > 0) {
     const parent = pending.pop()!;
-    const latestChildByStep = new Map<string, string>();
-    for (const event of store.listEvents(parent.id)) {
-      if (event.type !== "workflow.outputs.promoted" || event.stepId === null
-          || event.payload === null || typeof event.payload !== "object" || Array.isArray(event.payload)) continue;
-      const childRunId = event.payload.childRunId;
-      if (typeof childRunId === "string" && childRunId.trim().length > 0) {
-        latestChildByStep.set(event.stepId, childRunId.trim());
-      }
-    }
-    for (const childRunId of latestChildByStep.values()) {
+    for (const childRunId of store.latestPromotedChildren(parent.id)) {
       if (visited.has(childRunId)) continue;
       const child = store.getRun(childRunId);
       if (child?.parentRunId !== parent.id || child.status !== "completed") continue;
@@ -623,10 +689,16 @@ function relevantApprovals(
       latestDecisionByStep.set(approval.stepId, approval);
     }
   }
-  for (const approval of latestDecisionByStep.values()) relevant.set(approval.id, approval);
   const active = activeApprovalId === undefined
     ? undefined
     : approvals.find((approval) => approval.id === activeApprovalId);
+  for (const approval of latestDecisionByStep.values()) {
+    // Only a newer request for this exact step may replace its own stale decision.
+    // Keep the stale row durable until the replacement has actually been decided.
+    if (active?.status === "requested" && (approval.status === "stale" || approval.status === "approved")
+        && active.stepId === approval.stepId && approvalAttempt(active.id) > approvalAttempt(approval.id)) continue;
+    relevant.set(approval.id, approval);
+  }
   if (active !== undefined) relevant.set(active.id, active);
   return [...relevant.values()];
 }
@@ -669,7 +741,8 @@ function actionAvailability(
   waiting: AgentFlowRunActionWaitingState | null,
   actionStateValid: boolean,
   hasStaleApprovals: boolean,
-  activeApprovalBlockReason: string | null
+  activeApprovalBlockReason: string | null,
+  refreshable: boolean
 ): AgentFlowRunActionAvailability[] {
   const unavailable = actionStateValid ? null : "The persisted workflow, waiting state, and approval evidence must be valid before actions can run.";
   const outcomeReason = hasStaleApprovals
@@ -690,13 +763,31 @@ function actionAvailability(
   const canContinueWorkflow = waiting?.kind === "workflow" && waiting.childStatus !== undefined;
   const staleApprovalBlocksResume = hasStaleApprovals
     && (!canContinueWorkflow || waiting.childStatus === "paused" || waiting.childStatus === "completed");
-  const canResume = actionStateValid && !staleApprovalBlocksResume && run.status === "paused"
+  const output = run.output && typeof run.output === "object" && !Array.isArray(run.output) ? run.output : null;
+  const route = output?.terminalRoute;
+  const hasCursor = run.startedAt === null
+    || (run.currentStepId !== null && run.context.executionRouting !== undefined)
+    || (route && typeof route === "object" && !Array.isArray(route) && route.status === "paused"
+      && typeof route.stepId === "string" && Array.isArray(output?.completedSteps)
+      && output.completedSteps.at(-1) === route.stepId) === true;
+  const canResume = (hasCursor || canContinueWorkflow) && actionStateValid && !staleApprovalBlocksResume && run.status === "paused"
     && (waiting === null || canContinueWorkflow);
   const canPause = actionStateValid && ["pending", "running", "waiting"].includes(run.status);
   const canCancel = actionStateValid && ["pending", "running", "waiting", "paused"].includes(run.status);
   return [
     action("approve", "Approve", canApprove, unavailable ?? activeApprovalBlockReason ?? outcomeReason ?? "Approve is not a valid outcome for this gate.", "Confirm approval after reviewing the warnings and evidence shown above."),
-    action("reject", "Reject", canReject, unavailable ?? activeApprovalBlockReason ?? outcomeReason ?? "Reject is not a valid outcome for this gate.", "Reject this gate and continue along its configured rejection path?"),
+    action("reject", waiting?.requireChangeReason ? "Request changes" : "Reject", canReject, unavailable ?? activeApprovalBlockReason ?? outcomeReason ?? "Reject is not a valid outcome for this gate.", waiting?.requireChangeReason ? "Send this feedback and start a revision?" : "Reject this gate and continue along its configured rejection path?"),
+    ...(refreshable ? [action("refresh_approval", "Request fresh review", actionStateValid,
+      unavailable ?? "Review cannot be refreshed.", "Discard this stale request and review the latest evidence?")] : []),
+    ...(waiting?.validOutcomes ?? []).filter((choice) => choice !== "approve"
+      && choice !== (interactionKind === "disagreement" ? "request_changes" : "reject")
+      && ["manual_gate", "approval", "disagreement"].includes(interactionKind ?? ""))
+      .map((choice) => ({
+        ...action("choose", choice === "cancel" ? "Cancel at gate" : "Choose " + choice, actionStateValid && !hasStaleApprovals && !activeApprovalBlockReason,
+          unavailable ?? activeApprovalBlockReason ?? outcomeReason ?? "Decision unavailable.",
+          "Submit the declared outcome " + choice + " for this step?"),
+        outcome: choice
+      })),
     action("provide_input", "Provide input", canInput, unavailable ?? "This run is not waiting for input.", null),
     action("resume", canContinueWorkflow
       ? waiting?.childStatus === "paused" ? "Resume child" : "Settle child"

@@ -19,7 +19,7 @@ import {
 } from "./run_state_schema";
 import { defaultAgentFlowApprovalOutputPath } from "./approval";
 
-export const AGENT_FLOW_RUN_STATE_SCHEMA_VERSION = 5;
+export const AGENT_FLOW_RUN_STATE_SCHEMA_VERSION = 6;
 export const DEFAULT_AGENT_FLOW_DATABASE_PATH = ".agent-flow/agent-flow.sqlite";
 export const DEFAULT_AGENT_FLOW_RUN_LOCK_TTL_MS = 60_000;
 export const AGENT_FLOW_FINAL_SUMMARY_PATH = "final-summary.md";
@@ -795,6 +795,7 @@ export class AgentFlowRunStateStore {
     const timestamp = currentTimestamp(this.now);
     try {
       this.database.exec("BEGIN IMMEDIATE");
+      this.database.run("UPDATE action_receipts SET status='uncertain' WHERE run_id=? AND status='running'", [lock.runId]);
       const currentLock = this.database.get<Pick<RunLockRow, "owner_token" | "acquisition_id" | "owner_executor_id">>(
         "SELECT owner_token, acquisition_id, owner_executor_id FROM run_locks WHERE run_id = ?",
         [lock.runId]
@@ -805,17 +806,15 @@ export class AgentFlowRunStateStore {
         throw runLockLostError(lock.runId);
       }
       const run = this.requireRun(lock.runId);
-      const attempts = Object.fromEntries(this.database.all<{ step_id: string; attempt: number }>(
-        "SELECT step_id, MAX(attempt) AS attempt FROM run_steps WHERE run_id = ? GROUP BY step_id",
-        [lock.runId]
-      ).map((row) => [row.step_id, row.attempt]));
+      const attempts = this.consumedAttempts(lock.runId);
       if (run.status !== "running") {
         this.database.exec("COMMIT");
         return attempts;
       }
       this.database.run(
         `UPDATE run_steps SET status = 'cancelled', updated_at = ?, finished_at = COALESCE(finished_at, ?)
-         WHERE run_id = ? AND finished_at IS NULL`,
+         WHERE run_id = ? AND finished_at IS NULL
+           AND json_extract(input_json, '$.type') IS NOT 'loop'`,
         [timestamp, timestamp, lock.runId]
       );
       this.database.run(
@@ -924,6 +923,88 @@ export class AgentFlowRunStateStore {
     return row === null ? null : hydrateRun(row);
   }
 
+  consumedAttempts(runId: string): Record<string, number> {
+    this.assertOpen();
+    return Object.fromEntries(this.database.all<{ step_id: string; attempt: number }>(
+      `SELECT step_id, MAX(attempt) AS attempt FROM (
+        SELECT step_id, attempt FROM run_steps WHERE run_id = ?
+        UNION ALL
+        SELECT step_id, json_extract(payload_json, '$.attempt') FROM failures
+          WHERE run_id = ? AND step_id IS NOT NULL AND classification != 'step_attempt_limit'
+            AND json_type(payload_json, '$.attempt') = 'integer'
+       ) GROUP BY step_id`, [runId, runId]
+    ).map((row) => [row.step_id, row.attempt]));
+  }
+
+  completedStepIds(runId: string): string[] {
+    this.assertOpen();
+    return this.database.all<{ step_id: string }>(
+      `SELECT step_id FROM events WHERE run_id = ? AND type = 'step.completed'
+       AND step_id IS NOT NULL ORDER BY sequence`, [runId]
+    ).map(({ step_id }) => step_id);
+  }
+
+  childRunIds(parentId: string): string[] {
+    this.assertOpen();
+    return this.database.all<{ id: string }>(
+      "SELECT id FROM runs WHERE parent_run_id = ? ORDER BY id", [parentId]
+    ).map(({ id }) => id);
+  }
+
+  latestPromotedChildren(runId: string): string[] {
+    this.assertOpen();
+    // SQLite returns the other columns from the row with the unique maximum sequence.
+    return this.database.all<{ child: string }>(
+      `SELECT trim(json_extract(payload_json, '$.childRunId')) AS child, MAX(sequence)
+         FROM events WHERE run_id = ? AND type = 'workflow.outputs.promoted'
+         AND step_id IS NOT NULL AND json_type(payload_json, '$.childRunId') = 'text'
+         AND trim(json_extract(payload_json, '$.childRunId')) <> '' GROUP BY step_id`, [runId]
+    ).map(({ child }) => child);
+  }
+
+  runSummaries(options?: {
+    limit: number; before?: [string, string]; query?: string; review?: boolean;
+  }): Omit<AgentFlowRunRecord, "inputs" | "context" | "output" | "error">[] {
+    this.assertOpen();
+    const conditions: string[] = [];
+    const params: (number | string)[] = [];
+    if (options?.before) {
+      conditions.push("(created_at, id) < (?, ?)");
+      params.push(...options.before);
+    }
+    if (options?.query) {
+      conditions.push("instr(lower(id || ' ' || workflow_name || ' ' || status || ' ' || coalesce(current_step_id, '')), lower(?)) > 0");
+      params.push(options.query);
+    }
+    if (options?.review) {
+      conditions.push("status = 'paused' AND json_extract(context_json, '$.waiting.kind') IN ('approval','manual_gate','input_request','disagreement','workflow')");
+    }
+    if (options) params.push(options.limit);
+    return this.database.all<Omit<AgentFlowRunRecord, "inputs" | "context" | "output" | "error">>(
+      `SELECT id, workflow_name AS workflowName, workflow_version AS workflowVersion,
+        workflow_style AS workflowStyle, workflow_maturity AS workflowMaturity, status,
+        parent_run_id AS parentRunId, recovery_of_run_id AS recoveryOfRunId,
+        current_step_id AS currentStepId, created_at AS createdAt, updated_at AS updatedAt,
+        started_at AS startedAt, finished_at AS finishedAt FROM runs
+        ${conditions.length ? "WHERE " + conditions.join(" AND ") : ""}
+        ORDER BY ${options ? "created_at DESC, id DESC LIMIT ?" : "created_at, id"}`, params
+    );
+  }
+
+  lastEventSequence(runId: string): number {
+    this.assertOpen();
+    return this.database.get<{ sequence: number }>(
+      "SELECT sequence FROM events WHERE run_id = ? ORDER BY sequence DESC LIMIT 1", [runId]
+    )?.sequence ?? 0;
+  }
+
+  latestStepStatuses(runId: string): { stepId: string; attempt: number; status: AgentFlowStepStatus }[] {
+    this.assertOpen();
+    return this.database.all(
+      "SELECT step_id AS stepId, MAX(attempt) AS attempt, status FROM run_steps WHERE run_id = ? GROUP BY step_id", [runId]
+    );
+  }
+
   listRuns(): AgentFlowRunRecord[] {
     this.assertOpen();
     return this.database.all<RunRow>(
@@ -953,9 +1034,16 @@ export class AgentFlowRunStateStore {
   withRunStateTransaction<T>(runId: string, callback: () => T): T {
     this.assertOpen();
     const normalizedRunId = requiredString(runId, "Run ID");
+    const invoke = () => {
+      const result = callback();
+      if (isPromiseLike(result)) throw new AgentFlowRunStateError(
+        "Run-state transactions require a synchronous callback.", "AGENT_FLOW_RUN_STATE_TRANSACTION"
+      );
+      return result;
+    };
     if (this.finalizationTransactionActive) {
       this.requireRun(normalizedRunId);
-      return callback();
+      return invoke();
     }
     let transactionStarted = false;
     let databaseCommitted = false;
@@ -968,7 +1056,7 @@ export class AgentFlowRunStateStore {
       this.finalizationRollbackActions = [];
       this.finalizationArtifactWrites = new Set();
       this.finalizationArtifactDeletions = new Set();
-      const result = callback();
+      const result = invoke();
       this.database.exec("COMMIT");
       databaseCommitted = true;
       this.finalizationCommitActions.forEach((action) => action());
@@ -1048,6 +1136,30 @@ export class AgentFlowRunStateStore {
     return this.requireRun(runId);
   }
 
+  // A request owns its own store connection. Record acceptance in the same
+  // transaction as its first transition, never by observing another executor.
+  actionRequest?: { runId: string; id: string; action: string };
+
+  receipt(runId: string, id: string) {
+    return this.database.get<{ status: string; result: string | null }>(
+      "SELECT status, result FROM action_receipts WHERE run_id=? AND id=?", [runId, id]);
+  }
+
+  recentReceipts(runId: string) {
+    return this.database.all<{ id: string; action: string; status: string; updated_at: string }>(
+      "SELECT id, action, status, updated_at FROM action_receipts WHERE run_id=? ORDER BY updated_at DESC LIMIT 20", [runId]);
+  }
+
+  beginReceipt(runId: string, id: string, action: string) {
+    this.database.run("INSERT INTO action_receipts(run_id,id,action,status,updated_at) VALUES (?,?,?,'running',?)",
+      [runId, id, action, currentTimestamp(this.now)]);
+  }
+
+  finishReceipt(runId: string, id: string, status: "completed" | "failed" | "uncertain", result?: string) {
+    this.database.run("UPDATE action_receipts SET status=?,result=?,updated_at=? WHERE run_id=? AND id=? AND status IN ('running','uncertain')",
+      [status, result ?? null, currentTimestamp(this.now), runId, id]);
+  }
+
   transitionRunWithEvent(id: string, input: TransitionAgentFlowRunWithEventInput): AgentFlowRunMutationResult {
     this.assertOpen();
     const runId = requiredString(id, "Run ID");
@@ -1082,6 +1194,17 @@ export class AgentFlowRunStateStore {
         "UPDATE runs SET status = ?, updated_at = ?, started_at = ?, finished_at = ? WHERE id = ?",
         [input.status, timestamp, startedAt, finishedAt, runId]
       );
+      // A terminal result or cancellation can leave a body without passing
+      // through the loop boundary. Never leave an active frame in a settled run.
+      if (finishedAt !== null) {
+        this.database.run(
+          `UPDATE run_steps SET status = ?, updated_at = ?, finished_at = ?
+           WHERE run_id = ? AND status = 'running' AND json_extract(input_json, '$.type') = 'loop'`,
+          [input.status, timestamp, timestamp, runId]
+        );
+      }
+      if (this.actionRequest?.runId === runId && !this.receipt(runId, this.actionRequest.id))
+        this.beginReceipt(runId, this.actionRequest.id, this.actionRequest.action);
       this.appendNextEvent(runId, input.event);
       const run = this.requireRun(runId);
       if (manageTransaction) this.database.exec("COMMIT");
@@ -2074,7 +2197,7 @@ export class AgentFlowRunStateStore {
     this.assertOpen();
     const normalizedRunId = requiredString(runId, "Run ID");
     this.requireRun(normalizedRunId);
-    const pagination = recordPage(page, "sequence");
+    const pagination = recordPage(page, "sequence", null);
     return this.database.all<EventRow>(
       `SELECT * FROM events WHERE run_id = ?${pagination.where} ORDER BY sequence ASC, id ASC${pagination.sql}`,
       [normalizedRunId, ...pagination.parameters]

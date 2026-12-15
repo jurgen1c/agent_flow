@@ -1,6 +1,9 @@
+import { secureAgentFlowTextInput } from "./execution_security";
+import { collectWorkflowSteps } from "./resume_runtime";
 import type { AgentFlowWorkflow } from "./workflow";
 import { lintAgentFlowWorkflow, validateAgentFlowWorkflow } from "./validation";
-import { AGENT_FLOW_FAILURE_REDACTION_MARKER } from "./failure_payload";
+import { buildAgentFlowWorkflowGraph } from "./inspection";
+import { agentFlowInputKeyLooksSensitive, redactAgentFlowSensitiveText, AGENT_FLOW_FAILURE_REDACTION_MARKER } from "./failure_payload";
 import { AgentFlowRunStateError, isNormalizedStaticAgentFlowArtifactPath } from "./run_state";
 import type {
   AgentFlowApprovalRecord,
@@ -75,6 +78,13 @@ export type AgentFlowRunInspectionSection =
   | "warnings";
 
 export interface AgentFlowRunInspectionOverview {
+  version: 1;
+  lastSequence: number;
+  attempt: number | null;
+  waitingKind: string | null;
+  provider: string | null;
+  budgets: { kind: string; used: number; limit: number }[];
+  children: string[];
   run: AgentFlowRunInspectionSummary;
 }
 
@@ -96,7 +106,7 @@ export interface AgentFlowRunInspectionPage {
 export function listAgentFlowRunInspectionSummaries(
   store: AgentFlowRunStateStore
 ): AgentFlowRunInspectionSummary[] {
-  return store.listRuns().map(agentFlowRunInspectionSummary);
+  return store.runSummaries();
 }
 
 export function buildAgentFlowRunInspectionOverview(
@@ -104,8 +114,25 @@ export function buildAgentFlowRunInspectionOverview(
   runId: string
 ): AgentFlowRunInspectionOverview {
   const run = requireInspectionRun(store, runId);
+  const waiting = run.context.waiting;
+  const step = run.currentStepId ? store.latestStepRecoveryState(run.id, run.currentStepId) : null;
+  const workflow = run.context.workflow;
+  const steps = isMapping(workflow) && Array.isArray(workflow.steps) ? workflow.steps : [];
+  const active = collectWorkflowSteps(steps.filter(isMapping) as AgentFlowWorkflow["steps"]).find((item) => isMapping(item) && item.id === run.currentStepId);
+  const sessionId = isMapping(active) ? active.session ?? active.reviewer ?? active.to : null;
+  const session = typeof sessionId === "string" && isMapping(workflow) && isMapping(workflow.sessions)
+    ? workflow.sessions[sessionId] : null;
   return {
-    run: agentFlowRunInspectionSummary(run)
+    run: agentFlowRunInspectionSummary(run), version: 1,
+    lastSequence: store.lastEventSequence(runId),
+    attempt: step?.attempt ?? null,
+    waitingKind: isMapping(waiting) && typeof waiting.kind === "string" ? waiting.kind : null,
+    provider: isMapping(session) && typeof session.provider === "string" ? session.provider : null,
+    budgets: ["model_calls", "frontier_calls"].flatMap((kind) => {
+      const row = store.getBudget(runId, "model:" + kind);
+      return row ? [{ kind, used: row.used, limit: row.limit }] : [];
+    }),
+    children: store.childRunIds(runId)
   };
 }
 
@@ -690,4 +717,34 @@ function validDateTime(value: AgentFlowRunStateValue | undefined): boolean {
   return typeof value === "string"
     && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value)
     && Number.isFinite(Date.parse(value));
+}
+
+export function inspectionGraph(store: AgentFlowRunStateStore, runId: string) {
+  const run = requireInspectionRun(store, runId);
+  const graph = buildAgentFlowWorkflowGraph(run.context.workflow as unknown as AgentFlowWorkflow);
+  return { ...graph, attempts: store.latestStepStatuses(runId) };
+}
+
+export function inspectionPreview(store: AgentFlowRunStateStore, runId: string, path: string, checksum: string) {
+  if (!isNormalizedStaticAgentFlowArtifactPath(path) || !/^sha256:[0-9a-f]{64}$/.test(checksum)) return null;
+  const artifact = store.getArtifactMetadataForInspection(runId, path);
+  if (!artifact || artifact.checksum !== checksum || !["available", "overwritten"].includes(artifact.status)) return null;
+  if (path.split(/[/.]/).some(agentFlowInputKeyLooksSensitive) || artifact.kind === "input_request"
+      || /(?:^|\/)\.env(?:$|\.)|\.(?:pem|key|p12)$/i.test(path)) return null;
+  try {
+    const snapshot = store.readArtifactRecordForInspection(artifact, { maxBytes: 128 * 1024 });
+    const raw = new TextDecoder("utf-8", { fatal: true }).decode(snapshot.content);
+    if (raw.includes("\0") || raw.includes("PRIVATE KEY-----")) return null;
+    const workflow = requireInspectionRun(store, runId).context.workflow;
+    if (!isMapping(workflow)) return null;
+    const policies = isMapping(workflow.policies) ? workflow.policies : {};
+    // Model input permissions never relax inspector redaction.
+    const sanitized = secureAgentFlowTextInput({
+      ...workflow, policies: { sensitive_inputs: policies.sensitive_inputs === "deny" ? "deny" : "redact" }
+    } as unknown as AgentFlowWorkflow, "Evidence", raw, path, artifact.contentType ?? undefined);
+    const text = redactAgentFlowSensitiveText(sanitized.value);
+    return { path, checksum, text, redacted: text !== raw };
+  } catch {
+    return null;
+  }
 }

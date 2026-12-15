@@ -247,6 +247,7 @@ export interface ExecuteAgentFlowSessionRequestOptions {
 }
 
 interface ExecuteAgentFlowSessionStepOptions extends ExecuteAgentFlowSessionRequestOptions {
+  deferred?: boolean;
   kind?: "review" | "consult" | "challenge" | "approval" | "disagreement";
   resolverSessionId?: string;
   disagreementRound?: number;
@@ -673,13 +674,19 @@ export async function executeAgentFlowDisagreementResolution(
 }
 
 async function executeAgentFlowSessionStep(
+  ...args: Parameters<typeof prepareSessionStep>
+): Promise<AgentFlowSessionRequestExecutionResult> {
+  return (await prepareSessionStep(...args))();
+}
+
+async function prepareSessionStep(
   store: AgentFlowRunStateStore,
   runId: string,
   workflow: AgentFlowWorkflow,
   step: AgentFlowWorkflowStep,
   registry: AgentFlowSessionProviderRegistry,
   options: ExecuteAgentFlowSessionStepOptions
-): Promise<AgentFlowSessionRequestExecutionResult> {
+): Promise<() => AgentFlowSessionRequestExecutionResult> {
   const run = store.getRun(runId);
   if (run === null || run.status !== "running") {
     throw new AgentFlowSessionRequestError(
@@ -871,7 +878,9 @@ async function executeAgentFlowSessionStep(
         sessionId,
         transformField(requiredName(step.subject, `Review ${stepId} subject`), "subject"),
         normalizedArtifactPaths(rawInputs, `Review ${stepId} artifacts`),
-        outputPaths
+        outputPaths,
+        [session.role, step.focus].filter((v): v is string => typeof v === "string")
+          .map(value => transformField(value, "focus")).join(" — ")
       );
       if (kind === "disagreement") return createAgentFlowDisagreementPrompt(
         stepId,
@@ -1005,6 +1014,17 @@ async function executeAgentFlowSessionStep(
       `${label} ${stepId} declares ${inputPaths.length} inputs; at most ${MAX_AGENT_FLOW_SESSION_INPUTS} are allowed.`,
       "AGENT_FLOW_SESSION_INPUT_LIMIT"
     );
+  }
+  const transfers = mapping(run.context.handoffs as AgentFlowYamlValue);
+  const transfer = transfers && Object.hasOwn(transfers, sessionId) ? mapping(transfers[sessionId]) : undefined;
+  if (transfer && Array.isArray(transfer.evidence)) {
+    for (const entry of transfer.evidence) {
+      const item = mapping(entry);
+      if (typeof item?.path !== "string" || store.readArtifact(runId, item.path).artifact.checksum !== item.checksum)
+        throw new AgentFlowSessionRequestError("Handoff evidence changed.");
+      if (!inputPaths.includes(item.path)) inputPaths.push(item.path);
+    }
+    if (inputPaths.length > MAX_AGENT_FLOW_SESSION_INPUTS) throw new AgentFlowSessionRequestError("Too many handoff inputs.");
   }
   const inputs: AgentFlowSessionRequestArtifact[] = [];
   const sourceInputEvidence: Array<{ path: string; checksum: string }> = [];
@@ -1383,80 +1403,92 @@ async function executeAgentFlowSessionStep(
   });
   const staleApprovalBeforeOutputs = staleMergeApprovalError();
   if (staleApprovalBeforeOutputs !== undefined) throw staleApprovalBeforeOutputs;
-  let committedInterruption: AgentFlowSessionRequestInterruptedError | undefined;
-  const finalized = store.withRunFinalizationTransaction(runId, () => {
-    try {
-      const requestArtifact = store.writeArtifact({
-        id: `${requestIdPrefix}:${digest(requestPath)}`,
-        runId,
-        stepId,
-        path: requestPath,
-        kind: requestKind,
-        contentType: "application/json; charset=utf-8",
-        content: `${stableJson(requestMetadata)}\n`,
-        overwrite: store.getArtifact(runId, requestPath) !== null,
-        requiredRunStatus: "running",
-        requiredArtifacts: sourceInputEvidence,
-        metadata: {
+  const publish = () => {
+    let committedInterruption: AgentFlowSessionRequestInterruptedError | undefined;
+    const finalized = store.withRunFinalizationTransaction(runId, () => {
+      try {
+        const requestArtifact = store.writeArtifact({
+          id: `${requestIdPrefix}:${digest(requestPath)}`,
+          runId,
+          stepId,
+          path: requestPath,
+          kind: requestKind,
+          contentType: "application/json; charset=utf-8",
+          content: `${stableJson(requestMetadata)}\n`,
+          overwrite: store.getArtifact(runId, requestPath) !== null,
+          requiredRunStatus: "running",
+          requiredArtifacts: sourceInputEvidence,
+          metadata: {
+            sessionId,
+            provider,
+            resume,
+            ...(options.attempt === undefined ? {} : { attempt: options.attempt })
+          }
+        });
+        const published = new Map(store.writeArtifactsAtomically(publications)
+          .map((artifact) => [artifact.declaredPath, artifact]));
+        const outputArtifacts = outputPaths.map((outputPath) => published.get(outputPath)!);
+        options.beforePublish?.();
+        store.upsertSession({
+          id: sessionId,
+          runId,
+          stepId,
+          provider,
+          status: "waiting",
+          externalSessionId: externalSessionId ?? null,
+          state: {
+            resume,
+            lastStepId: stepId,
+            requestArtifact: requestPath,
+            outputArtifacts: outputPaths
+          }
+        });
+        const result = {
           sessionId,
           provider,
-          resume,
-          ...(options.attempt === undefined ? {} : { attempt: options.attempt })
+          requestArtifact,
+          outputArtifacts,
+          inputEvidence: sourceInputEvidence,
+          ...(consultResult === undefined ? {} : { consultResult }),
+          ...(disagreementResult === undefined ? {} : { disagreementResult }),
+          ...(approvalResult === undefined ? {} : { approvalResult }),
+          ...(externalSessionId === undefined ? {} : { externalSessionId })
+        };
+        if (transfer) {
+          const current = store.getRun(runId)!.context;
+          const remaining = { ...mapping(current.handoffs as AgentFlowYamlValue) };
+          if (!isDeepStrictEqual(remaining[sessionId], transfer)) throw new AgentFlowSessionRequestError("Stale handoff.");
+          delete remaining[sessionId];
+          store.updateRun(runId, { context: { ...current, handoffs: remaining as AgentFlowRunStateValue } });
         }
-      });
-      const published = new Map(store.writeArtifactsAtomically(publications)
-        .map((artifact) => [artifact.declaredPath, artifact]));
-      const outputArtifacts = outputPaths.map((outputPath) => published.get(outputPath)!);
-      options.beforePublish?.();
-      store.upsertSession({
-        id: sessionId,
-        runId,
-        stepId,
-        provider,
-        status: "waiting",
-        externalSessionId: externalSessionId ?? null,
-        state: {
-          resume,
-          lastStepId: stepId,
-          requestArtifact: requestPath,
-          outputArtifacts: outputPaths
-        }
-      });
-      const result = {
-        sessionId,
-        provider,
-        requestArtifact,
-        outputArtifacts,
-        inputEvidence: sourceInputEvidence,
-        ...(consultResult === undefined ? {} : { consultResult }),
-        ...(disagreementResult === undefined ? {} : { disagreementResult }),
-        ...(approvalResult === undefined ? {} : { approvalResult }),
-        ...(externalSessionId === undefined ? {} : { externalSessionId })
-      };
-      options.finalize?.(result);
-      return result;
-    } catch (error) {
-      const stopped = error instanceof AgentFlowSessionRequestInterruptedError
-        ? error.status
-        : options.stopStatus?.();
-      if (stopped === undefined) throw error;
-      store.upsertSession({
-        id: sessionId,
-        runId,
-        stepId,
-        provider,
-        status: stopped,
-        externalSessionId: effectiveExternalSessionId ?? null,
-        state: { resume, lastStepId: stepId, interrupted: stopped }
-      });
-      committedInterruption = error instanceof AgentFlowSessionRequestInterruptedError
-        ? error
-        : new AgentFlowSessionRequestInterruptedError(stopped);
-      return undefined;
-    }
-  });
-  if (committedInterruption !== undefined) throw committedInterruption;
-  return finalized!;
+        options.finalize?.(result);
+        return result;
+      } catch (error) {
+        const stopped = error instanceof AgentFlowSessionRequestInterruptedError
+          ? error.status
+          : options.stopStatus?.();
+        if (stopped === undefined) throw error;
+        store.upsertSession({
+          id: sessionId,
+          runId,
+          stepId,
+          provider,
+          status: stopped,
+          externalSessionId: effectiveExternalSessionId ?? null,
+          state: { resume, lastStepId: stepId, interrupted: stopped }
+        });
+        committedInterruption = error instanceof AgentFlowSessionRequestInterruptedError
+          ? error
+          : new AgentFlowSessionRequestInterruptedError(stopped);
+        return undefined;
+      }
+    });
+    if (committedInterruption !== undefined) throw committedInterruption;
+    return finalized!;
+  };
+  if (options.deferred) return publish;
+  const result = publish();
+  return () => result;
   } catch (error) {
     const stopped = error instanceof AgentFlowSessionRequestInterruptedError
       ? error.status
@@ -2396,4 +2428,79 @@ function sanitizedSessionRequestError(error: AgentFlowSessionRequestError): Agen
 
 function sanitizedErrorCause(error: unknown): Error {
   return new Error(errorMessage(error));
+}
+
+// Keep provider I/O outside SQLite. Each worker returns a synchronous publisher.
+export async function prepareReviewGroup(
+  store: AgentFlowRunStateStore, runId: string, workflow: AgentFlowWorkflow,
+  group: AgentFlowWorkflowStep, registry: AgentFlowSessionProviderRegistry,
+  attempt: number, stopStatus: () => AgentFlowRunStopStatus | undefined
+) {
+  const members = (group.steps ?? group.branches) as AgentFlowWorkflowStep[];
+  const handoffs = mapping(store.getRun(runId)!.context.handoffs as AgentFlowYamlValue);
+  for (const member of members) {
+    const pending = mapping(handoffs?.[String(member.reviewer)]);
+    if (Array.isArray(pending?.evidence) && pending.evidence.some(entry =>
+        !(member.artifacts as string[]).includes(String(mapping(entry)?.path))))
+      throw new Error("Parallel reviewers must share all handed-off evidence.");
+  }
+  const parentStepId = String(group.id);
+  const evidence = (members[0]!.artifacts as string[]).map(path => ({
+    path, checksum: store.readArtifact(runId, path).artifact.checksum
+  }));
+  const verify = () => {
+    const lost = store.runLockInterruption();
+    if (lost) throw lost;
+    if (stopStatus() || evidence.some(item =>
+      !item.checksum || store.readArtifact(runId, item.path).artifact.checksum !== item.checksum
+    )) throw new Error("Review interrupted or evidence changed.");
+  };
+  const publishers: Array<() => AgentFlowSessionRequestExecutionResult> = [];
+  const started: Array<{runId: string; attempt: number; parentStepId: string; stepId: string; sessionId: string}> = [];
+  let next = 0;
+  let failure: Error | undefined;
+  const worker = async () => {
+    while (!failure && next < members.length) {
+      const index = next++;
+      const member = members[index]!;
+      const stepId = String(member.id);
+      const sessionId = String(member.reviewer);
+      const record = { runId, stepId, sessionId, attempt, parentStepId };
+      try {
+        verify();
+        started.push(record);
+        store.upsertStep({ ...record, status: "running", input: { evidence } });
+        store.appendRunEvent(runId, { type: "step.started", stepId, payload: { parentStepId, attempt, sessionId } });
+        publishers[index] = await prepareSessionStep(store, runId, workflow, member, registry, {
+          kind: "review", deferred: true, attempt, stopStatus, interruptError: () => store.runLockInterruption() ?? failure,
+          finalize(result) {
+            const output = { parentStepId, attempt, outputs: result.outputArtifacts.map(a => a.declaredPath) };
+            store.upsertStep({ ...record, status: "completed", output });
+            store.appendRunEvent(runId, { type: "step.completed", stepId, payload: output });
+          }
+        });
+      } catch (error) {
+        failure ??= error instanceof Error ? error : new Error("Reviewer failed.");
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(members.length, Number(group.max_concurrency ?? 2)) }, worker));
+  const abort = () => {
+    if (store.runLockInterruption()) return;
+    for (const record of started) {
+      store.upsertStep({ ...record, status: "failed", error: "Review group interrupted." });
+      const provider = mapping(workflow.sessions?.[record.sessionId])?.provider;
+      if (typeof provider === "string") store.upsertSession({ id: record.sessionId, runId, stepId: record.stepId,
+        provider, status: "paused", state: { interrupted: true } });
+    }
+  };
+  if (failure) { abort(); throw failure; }
+  return {
+    abort,
+    publish() {
+      verify();
+      for (const publish of publishers) publish();
+      return { reviewers: members.map(member => String(member.reviewer)), evidence };
+    }
+  };
 }

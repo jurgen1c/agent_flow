@@ -79,7 +79,7 @@ describe("Agent Flow CLI", () => {
     });
     expect(dispatch(["help", "run"])).toEqual({
       exitCode: 0,
-      stdout: "agent-flow run\n\nUsage: agent-flow run <workflow> --id <run-id> [--fixture <file>] [--input <key=value>] [--input-file <json>] [--profile <name>] [--model <name>] [--reasoning-effort <level>]"
+      stdout: "agent-flow run\n\nUsage: agent-flow run <workflow> --id <run-id> [--live | --fixture <file>] [--input <key=value>] [--input-file <json>] [--profile <name>] [--model <name>] [--reasoning-effort <level>]"
     });
     expect(dispatch(["help", "inject"])).toEqual({
       exitCode: 0,

@@ -1,0 +1,285 @@
+import path from "node:path";
+import fs from "node:fs";
+import os from "node:os";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { type Target, program } from "./integrations";
+import type { AgentFlowRunStateValue } from "./run_state";
+
+interface Delivery {
+  target: Target;
+  inputs: Array<{ path: string; checksum: string; text: string }>;
+  token?: string;
+  signal: AbortSignal;
+  digest: string;
+  root: string;
+  reconcile: boolean;
+  beforeDispatch?: () => void;
+  transport?: typeof fetch;
+}
+
+function required(value: unknown): string {
+  if (typeof value !== "string" || !value.trim()) throw new Error("Missing delivery parameter.");
+  return value;
+}
+
+function revision(value: unknown) {
+  if (!/^[a-f0-9]{40}$/.test(required(value))) throw new Error("Expected full revision.");
+  return String(value);
+}
+
+// Only an installer-provided verifier executes project code. It must isolate
+// the worktree and return machine evidence for the exact commit it checked.
+async function workspace(d: Delivery) {
+  const base = revision(d.target.settings.base_sha);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-flow-"));
+  const git = async (cwd: string, ...args: string[]) =>
+    (
+      await promisify(execFile)("git", ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", ...args], {
+        cwd,
+        signal: d.signal,
+        timeout: 30000,
+        maxBuffer: 2_097_152,
+        env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null" }
+      })
+    ).stdout;
+  const tree = path.join(dir, "checkout");
+  await git(d.root, "worktree", "add", "--detach", tree, base);
+  const patch = path.join(dir, "change.patch");
+  fs.writeFileSync(patch, d.inputs[0]!.text, { flag: "wx" });
+  await git(tree, "apply", "--index", patch);
+  const diff = await git(tree, "diff", "--cached", "--no-ext-diff", "--binary");
+  if (!diff) throw new Error("Empty change.");
+  await git(
+    tree,
+    "-c",
+    "user.name=Agent Flow",
+    "-c",
+    "user.email=agent-flow@localhost",
+    "commit",
+    "-m",
+    required(d.target.settings.message)
+  );
+  const sha = revision((await git(tree, "rev-parse", "HEAD")).trim());
+  const report = JSON.parse(await program(d.target.program!, { sha, tree, base, mode: "check" }, tree, d.signal));
+  if (
+    report.sha !== sha ||
+    report.passed !== true ||
+    (await git(tree, "status", "--porcelain")).trim() ||
+    (await git(tree, "rev-parse", "HEAD")).trim() !== sha
+  )
+    throw new Error("Verification failed.");
+  return { id: sha, sha, base, tree, diff, report };
+}
+
+export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
+  const { driver, settings: s, endpoint } = d.target;
+  const key = (name: string) => required(s[name]);
+  const text = d.inputs[0]!.text;
+  const data = () => JSON.parse(text);
+  const request = async (base: string, suffix: string, body?: unknown, method = body ? "POST" : "GET") => {
+    if (body !== undefined && suffix !== "/graphql") d.beforeDispatch?.();
+    const response = await (d.transport ?? fetch)((endpoint ?? base).replace(/\/$/, "") + suffix, {
+      redirect: "error",
+      signal: d.signal,
+      method,
+      headers: { authorization: "Bearer " + required(d.token), "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body)
+    });
+    if (!response.ok) throw new Error("Service rejected request.");
+    return response.status === 204 ? {} : await response.json();
+  };
+  if (d.reconcile && d.target.reconcile_program) {
+    const proof = JSON.parse(
+      await program(
+        d.target.reconcile_program,
+        { mode: "reconcile", idempotencyKey: d.digest, inputs: d.inputs, settings: s },
+        d.root,
+        d.signal,
+        d.token
+      )
+    );
+    required(proof.id);
+    if (proof.verified !== true || proof.idempotencyKey !== d.digest) throw new Error("Unverified receipt.");
+    return proof;
+  }
+  if (driver === "program") {
+    if (!d.reconcile) d.beforeDispatch?.();
+    const raw = await program(
+      d.target.program!,
+      { mode: d.reconcile ? "reconcile" : "execute", idempotencyKey: d.digest, inputs: d.inputs, settings: s },
+      d.root,
+      d.signal,
+      d.token
+    );
+    const receipt = JSON.parse(raw);
+    required(receipt.id);
+    if (receipt.verified !== true) throw new Error("Unverified operation.");
+    if (s.environment) {
+      if (
+        receipt.environment !== s.environment ||
+        receipt.sha !== revision(data().sha) ||
+        !["health", "migrations", "browser"].every((k) => receipt[k] === true)
+      )
+        throw new Error("Environment checks incomplete.");
+    }
+    return receipt;
+  }
+  if (driver === "calendar") {
+    const url = "/calendar/v3/calendars/" + encodeURIComponent(key("calendar")) + "/events";
+    const result = await request(
+      "https://www.googleapis.com",
+      url + (d.reconcile ? "/" + d.digest : "?conferenceDataVersion=1&sendUpdates=all"),
+      d.reconcile
+        ? undefined
+        : {
+            id: d.digest,
+            summary: key("subject"),
+            description: text,
+            start: { dateTime: key("start") },
+            end: { dateTime: key("end") },
+            attendees: key("to")
+              .split(",")
+              .map((email) => ({ email: email.trim() })),
+            ...(s.meet === "true" ? { conferenceData: { createRequest: { requestId: d.digest } } } : {})
+          }
+    );
+    if (result.id !== d.digest || result.status === "cancelled") throw new Error("Event unconfirmed.");
+    return { id: d.digest, url: required(result.htmlLink) };
+  }
+  if (d.reconcile) throw new Error("No safe automatic reconciliation for this operation.");
+  if (driver === "workspace") {
+    d.beforeDispatch?.();
+    return workspace(d);
+  }
+  if (driver === "slack") {
+    const response = await request("https://slack.com", "/api/chat.postMessage", {
+      channel: key("channel"),
+      text,
+      thread_ts: s.thread,
+      unfurl_links: false,
+      unfurl_media: false
+    });
+    if (!response.ok || response.channel !== s.channel) throw new Error("Message unconfirmed.");
+    return { id: required(response.ts), channel: s.channel! };
+  }
+  if (driver === "gmail") {
+    const raw = Buffer.from(
+      [
+        "To: " + key("to"),
+        "Subject: =?UTF-8?B?" + Buffer.from(key("subject")).toString("base64") + "?=",
+        "Content-Type: text/plain; charset=utf-8",
+        "MIME-Version: 1.0",
+        "Content-Transfer-Encoding: base64",
+        "",
+        Buffer.from(text).toString("base64")
+      ].join("\r\n")
+    ).toString("base64url");
+    return {
+      id: required((await request("https://gmail.googleapis.com", "/gmail/v1/users/me/messages/send", { raw })).id)
+    };
+  }
+  if (driver.startsWith("jira.")) {
+    const jira = (suffix: string, body?: unknown, method?: string) =>
+      request(required(endpoint), "/rest/api/3/issue" + suffix, body, method);
+    const doc = { type: "doc", version: 1, content: [{ type: "paragraph", content: [{ type: "text", text }] }] };
+    if (driver === "jira.create") {
+      const fields = {
+        ...JSON.parse(s.fields ?? "{}"),
+        project: { key: key("project") },
+        issuetype: { id: key("type") },
+        summary: key("summary"),
+        description: doc
+      };
+      const meta = await jira(
+        "/createmeta/" +
+          encodeURIComponent(key("project")) +
+          "/issuetypes/" +
+          encodeURIComponent(key("type")) +
+          "?maxResults=100"
+      );
+      const definitions = meta.fields ?? meta.values;
+      if (
+        meta.total > definitions.length ||
+        definitions.some(
+          (f: { required: boolean; hasDefaultValue: boolean; fieldId: string }) =>
+            f.required && !f.hasDefaultValue && !Object.hasOwn(fields, f.fieldId)
+        )
+      )
+        throw new Error("Missing issue fields.");
+      const id = required((await jira("", { fields })).key);
+      if ((await jira("/" + encodeURIComponent(id))).key !== id) throw new Error("Issue unconfirmed.");
+      return { id };
+    }
+    const issue = "/" + encodeURIComponent(key("issue"));
+    if (driver === "jira.comment") return { id: required((await jira(issue + "/comment", { body: doc })).id) };
+    await jira(issue, { fields: { description: doc } }, "PUT");
+    return { id: required((await jira(issue)).key) };
+  }
+  const repo = key("repository");
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new Error("Invalid repository.");
+  const github = (url: string, body?: unknown, method?: string) =>
+    request("https://api.github.com", url, body, method);
+  const prefix = "/repos/" + repo;
+  const sha = revision(data().sha);
+  if (driver === "github.pr") {
+    const head = key("head");
+    if ((await github(prefix + "/commits/" + encodeURIComponent(head))).sha !== sha) throw new Error("Branch moved.");
+    const pr = await github(prefix + "/pulls", {
+      head,
+      base: key("base"),
+      title: key("title"),
+      body: d.inputs[1]?.text
+    });
+    if (pr.head.sha !== sha) throw new Error("PR head changed.");
+    return { id: String(pr.number), url: required(pr.html_url), sha, base: revision(pr.base.sha), repository: repo };
+  }
+  if (driver === "github.merge") {
+    const number = Number(data().id);
+    if (data().repository !== repo || !Number.isSafeInteger(number)) throw new Error("Invalid PR.");
+    const [owner, name] = repo.split("/");
+    const state = await github("/graphql", {
+      variables: { owner, name, number },
+      query:
+        "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){state isDraft baseRefName baseRefOid headRefOid reviewDecision mergeStateStatus reviewThreads(first:100){pageInfo{hasNextPage} nodes{isResolved}} commits(last:1){nodes{commit{oid statusCheckRollup{state}}}}}}}"
+    });
+    const pr = state.data.repository.pullRequest;
+    const commit = pr.commits.nodes[0].commit;
+    if (
+      state.errors ||
+      pr.state !== "OPEN" ||
+      pr.isDraft ||
+      pr.baseRefName !== key("base") ||
+      pr.baseRefOid !== data().base ||
+      pr.headRefOid !== sha ||
+      commit.oid !== sha ||
+      commit.statusCheckRollup?.state !== "SUCCESS" ||
+      pr.reviewDecision !== "APPROVED" ||
+      pr.mergeStateStatus !== "CLEAN" ||
+      pr.reviewThreads.pageInfo.hasNextPage ||
+      pr.reviewThreads.nodes.some((t: { isResolved: boolean }) => !t.isResolved)
+    )
+      throw new Error("PR not ready.");
+    const result = await github(prefix + "/pulls/" + number + "/merge", { sha, merge_method: key("method") }, "PUT");
+    if (!result.merged) throw new Error("Merge unconfirmed.");
+    return { id: String(number), sha: revision(result.sha), repository: repo };
+  }
+  if (
+    driver !== "github.deploy" ||
+    key("revision_input") === "environment" ||
+    data().verified !== true ||
+    data().environment !== key("from_environment") ||
+    data().repository !== repo ||
+    !["health", "migrations", "browser"].every((k) => data()[k] === true)
+  )
+    throw new Error("Missing verified staging evidence.");
+  const ref = key("ref");
+  if ((await github(prefix + "/commits/" + encodeURIComponent(ref))).sha !== sha)
+    throw new Error("Release ref moved.");
+  const run = await github(prefix + "/actions/workflows/" + encodeURIComponent(key("workflow")) + "/dispatches", {
+    ref,
+    inputs: { environment: key("environment"), [key("revision_input")]: sha }
+  });
+  if (!run.workflow_run_id) throw new Error("Dispatch unconfirmed.");
+  return { id: String(run.workflow_run_id), sha, repository: repo, url: required(run.html_url) };
+}

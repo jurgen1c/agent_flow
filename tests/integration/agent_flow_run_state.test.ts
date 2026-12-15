@@ -1681,7 +1681,7 @@ try {
       writtenAt: null
     });
     const migrated = new Database(store.databasePath, { readonly: true });
-    expect(migrated.query("SELECT value FROM run_state_metadata WHERE key = 'schema_version'").get()).toEqual({ value: "5" });
+    expect(migrated.query("SELECT value FROM run_state_metadata WHERE key = 'schema_version'").get()).toEqual({ value: "6" });
     migrated.close();
     store.close();
 
@@ -1781,7 +1781,7 @@ try {
     expect(store.getRun("missing")).toBeNull();
     const repaired = new Database(databasePath, { readonly: true });
     expect(repaired.query("SELECT value FROM run_state_metadata WHERE key = 'schema_version'").get())
-      .toEqual({ value: "5" });
+      .toEqual({ value: "6" });
     expect(repaired.query("SELECT name FROM pragma_table_info('artifacts') WHERE name = 'generation'").get())
       .toEqual({ name: "generation" });
     repaired.close();

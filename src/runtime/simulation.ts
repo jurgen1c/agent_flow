@@ -1,3 +1,4 @@
+import { executionBlockers } from "./validation";
 import { isDeepStrictEqual } from "node:util";
 import type {
   AgentFlowWorkflow,
@@ -125,6 +126,7 @@ export interface AgentFlowSimulationResult {
     style: AgentFlowWorkflow["style"];
   };
   status: AgentFlowSimulationStatus;
+  executionBlockers?: string[];
   visitedSteps: AgentFlowSimulationVisitedStep[];
   missingInputs: string[];
   availableArtifacts: string[];
@@ -358,7 +360,9 @@ export function simulateAgentFlowWorkflow(
     ? "unresolved"
     : state.status ?? "completed";
 
+  const blockers = executionBlockers(workflow);
   return {
+    ...(blockers.length ? { executionBlockers: blockers } : {}),
     workflow: { name: workflow.name, version: workflow.version, style: workflow.style },
     status,
     visitedSteps: state.visitedSteps,
@@ -376,6 +380,7 @@ export function renderAgentFlowSimulationSummary(result: AgentFlowSimulationResu
     `Agent Flow simulation: ${result.workflow.name} (version ${result.workflow.version})`,
     `Style: ${result.workflow.style}`,
     `Status: ${result.status}`,
+    ...(result.executionBlockers ?? []).map((message) => `Execution blocked: ${message}`),
     "",
     "Visited steps:"
   ];
@@ -517,6 +522,10 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
         "Approval simulation output must use a normalized static artifact path."
       );
     }
+  }
+  if (type === "external_action" && state.approvalStatuses.get(String(step.approval)) !== "approved") {
+    addUnresolved(state, id, "External action requires a successful human decision in this fixture.");
+    return { kind: "terminal", status: "unresolved" };
   }
   const unresolvedBeforeInputs = state.unresolvedBranches.length;
   const missingStepInputs = checkInputs(step, id, state);

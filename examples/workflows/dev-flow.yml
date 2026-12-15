@@ -1,0 +1,138 @@
+name: dev-flow
+version: 1
+style: collaborative
+maturity: experimental
+description: Offline development rehearsal. All model responses, checks and environment reports are fixtures.
+
+collaboration:
+  enabled: true
+  max_review_cycles: 3
+  on_disagreement:
+    strategy: ask_user
+limits:
+  max_recovery_cycles: 2
+  max_step_attempts: { revise: 2, developer: 3 }
+  max_model_calls: 14
+
+sessions:
+  planner: { provider: fixture, role: planner }
+  engineer: { provider: fixture, role: implementer }
+  logic:
+    provider: fixture
+    role: correctness_reviewer
+    resume: false
+    authority: { can_approve: true, can_request_changes: true, can_modify_files: false }
+  database:
+    provider: fixture
+    role: database_performance_reviewer
+    resume: false
+    authority: { can_approve: true, can_request_changes: true, can_modify_files: false }
+
+steps:
+  - id: plan
+    type: session_request
+    session: planner
+    prompt: examples/prompts/development-plan.md
+    inputs: [ticket.md]
+    outputs: [plan.md]
+
+  - id: plan_review
+    type: approval
+    reviewer: human
+    message: Approve the scope and acceptance criteria before starting implementation?
+    artifacts: [plan.md, ticket.md]
+    on_approve: implement
+    on_reject: cancel
+
+  - id: implement
+    type: session_request
+    session: engineer
+    prompt: examples/prompts/implement-ticket.md
+    inputs: [plan.md, ticket.md]
+    outputs: [implementation-summary.md, change.diff, tests.json]
+
+  - id: checks
+    type: condition
+    if: artifacts.tests.passed == true
+    then: reviews
+    else: fail
+
+  - id: reviews
+    type: parallel
+    strategy: fail_fast
+    max_concurrency: 2
+    steps:
+      - id: logic_review
+        type: review
+        reviewer: logic
+        subject: engineer
+        artifacts: [ticket.md, plan.md, change.diff, tests.json]
+        outputs: [logic.json]
+        overwrite: true
+
+      - id: database_review
+        type: review
+        reviewer: database
+        subject: engineer
+        artifacts: [ticket.md, plan.md, change.diff, tests.json]
+        outputs: [database.json]
+        overwrite: true
+
+  - id: findings
+    type: condition
+    if: artifacts.logic.status == "approved" && artifacts.database.status == "approved"
+    then: developer
+    else: judgment
+
+  - id: judgment
+    type: input_request
+    question: Review logic.json and database.json. Which findings are in scope and what business rule should apply?
+    save_as: clarification.md
+    overwrite: true
+
+  - id: resolve_findings
+    type: session_request
+    session: engineer
+    prompt: examples/prompts/address-review.md
+    inputs: [clarification.md, logic.json, database.json, implementation-summary.md]
+    outputs: [implementation-summary.md, change.diff, tests.json]
+    overwrite: true
+    then: checks
+
+  - id: developer
+    type: approval
+    reviewer: human
+    message: Accept this change for the release rehearsal or request a revision with a decision note?
+    artifacts: [change.diff, tests.json, logic.json, database.json, implementation-summary.md]
+    require_change_reason: true
+    on_reject: revise
+    on_approve: staging
+
+  - id: revise
+    type: session_request
+    session: engineer
+    prompt: examples/prompts/address-review.md
+    inputs: [approvals/developer.json, implementation-summary.md, change.diff, tests.json]
+    outputs: [implementation-summary.md, change.diff, tests.json]
+    overwrite: true
+    then: checks
+
+  - id: staging
+    type: approval
+    reviewer: human
+    message: Accept the simulated staging checklist and review the production proposal?
+    artifacts: [staging.md, change.diff, approvals/developer.json]
+    on_approve: production
+
+  - id: production
+    type: approval
+    reviewer: human
+    message: Sign off on the production rehearsal and the monitoring and communications plan? Nothing will be deployed or sent.
+    artifacts: [release.md, approvals/staging.json, change.diff]
+    on_approve: complete
+
+approvals:
+  plan_review:
+    invalidated_by: [plan.md, ticket.md]
+  developer:
+    invalidated_by: [change.diff, tests.json, logic.json, database.json]

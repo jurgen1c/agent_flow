@@ -1,3 +1,16 @@
+import { hash, ready, checkBoundaries } from "../runtime/integrations";
+import { executionBlockers } from "../runtime/validation";
+import {
+  resolveResumeRuntime,
+  persistedProviderOverrides,
+  readRunFixture,
+  collectSessionRequestSteps,
+  collectRequiredWorkflowProviders,
+  duplicateFixtureSessionStep,
+  collectWorkflowSteps,
+  reachableWorkflowRegistry,
+  providerForSessionRequestStep
+} from "../runtime/resume_runtime";
 import fs from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -7,6 +20,7 @@ import {
   type AgentFlowSkillDestination
 } from "../skills";
 import {
+  startAgentFlowRunInspectionApi,
   AgentFlowWorkflowGraphError,
   AgentFlowRunStateError,
   applyAgentFlowRetention,
@@ -14,7 +28,6 @@ import {
   createAgentFlowNotificationRegistry,
   createAgentFlowFixtureSessionProvider,
   createAgentFlowConfiguredProviderRegistry,
-  collectAgentFlowReviewCycleStepIds,
   executeAgentFlowCommandPipeline,
   defaultAgentFlowArchivePath,
   defaultAgentFlowExportPath,
@@ -26,10 +39,8 @@ import {
   loadAgentFlowRepositoryProviderAliases,
   lintAgentFlowWorkflow,
   loadAgentFlowWorkflowRegistry,
-  normalizeAgentFlowArtifactPath,
   providerBindingsForWorkflow,
   parseAgentFlowWorkflow,
-  parseAgentFlowDisagreementPolicy,
   parseAgentFlowSimulationFixture,
   openAgentFlowRunState,
   plannedAgentFlowRuntimeCommands,
@@ -37,7 +48,8 @@ import {
   renderAgentFlowProviderCatalog,
   renderAgentFlowWorkflowGraph,
   resumeAgentFlowCommandPipeline,
-  createAgentFlowWorkflowRegistry,
+  buildAgentFlowRunActionSnapshot,
+  executeAgentFlowRunAction,
   createAgentFlowWorkflowRegistryFromSnapshot,
   serializeAgentFlowWorkflowRegistry,
   simulateAgentFlowWorkflow,
@@ -77,6 +89,7 @@ export async function runCli(
   streams: AgentFlowCliStreams = process,
   options: AgentFlowCliOptions = {}
 ): Promise<number> {
+  if (args[0] === "inspect") return inspectRuns(args.slice(1), streams, options);
   const result = isActiveLifecycleCommand(args[0])
     ? await runLifecycleCommand(args[0], args.slice(1), options)
     : dispatch(args, options);
@@ -92,6 +105,42 @@ export async function runCli(
   return result.exitCode;
 }
 
+const inspectionUsage = "Usage: agent-flow inspect [--port <0-65535>] [--actions] [--config <file>]";
+
+async function inspectRuns(args: string[], streams: AgentFlowCliStreams, options: AgentFlowCliOptions): Promise<number> {
+  if (args.length === 1 && ["--help", "-h"].includes(args[0]!)) {
+    streams.stdout.write(inspectionUsage + "\n");
+    return 0;
+  }
+  let port: number | undefined;
+  let configPath: string | undefined;
+  let actions = false;
+  for (let i = 0; i < args.length; i++) {
+    const flag = args[i];
+    if (flag === "--actions" && !actions) actions = true;
+    else if (flag === "--port" && port === undefined && /^\d+$/.test(args[i+1] ?? "") && Number(args[i+1]) <= 65535) {
+      port = Number(args[++i]);
+    } else if (flag === "--config" && !configPath && args[i+1] && !args[i+1].startsWith("--")) {
+      configPath = args[++i];
+    } else {
+      streams.stderr.write(inspectionUsage + "\n");
+      return 1;
+    }
+  }
+  try {
+    const server = await startAgentFlowRunInspectionApi({
+      cwd: options.cwd, port, readOnly: !actions,
+      actionRuntime: { config: { configPath, env: options.env, homeDir: options.homeDir } }
+    });
+    streams.stdout.write(`Run inspector (${actions ? "actions enabled" : "read-only"})\n${server.uiUrl}\n`);
+    // The listening socket keeps the CLI alive until the process receives a signal.
+    return 0;
+  } catch (error) {
+    streams.stderr.write(`Could not start inspector: ${error instanceof Error ? error.message : String(error)}\n`);
+    return 2;
+  }
+}
+
 export function dispatch(args: string[], options: AgentFlowCliOptions = {}): AgentFlowCliResult {
   const [command, ...rest] = args;
 
@@ -105,7 +154,8 @@ export function dispatch(args: string[], options: AgentFlowCliOptions = {}): Age
   if (command === "help") {
     const topic = rest[0];
 
-    if (topic && !["help", "version", "skills", "config", "providers", "validate", "lint", "explain", "graph", "simulate"].includes(topic)
+    if (topic === "inspect") return { exitCode: 0, stdout: inspectionUsage };
+    if (topic && !["help", "version", "skills", "config", "providers", "integrations", "validate", "lint", "explain", "graph", "simulate"].includes(topic)
         && !isActiveLifecycleCommand(topic) && !isPlannedRuntimeCommand(topic)) {
       return {
         exitCode: 7,
@@ -131,6 +181,22 @@ export function dispatch(args: string[], options: AgentFlowCliOptions = {}): Age
   }
 
   if (command === "config") return manageConfig(rest, options);
+  if (command === "integrations") {
+    const action = rest[0];
+    if (action !== "list" && action !== "doctor") return { exitCode: 1, stderr: "Usage: agent-flow integrations <list|doctor> [--config <file>]" };
+    const parsed = parseCatalogCommandArgs(rest, action, "Invalid integrations arguments.");
+    if ("exitCode" in parsed) return parsed;
+    try {
+      const catalog = loadAgentFlowProviderCatalog({ ...options, configPath: parsed.configPath });
+      let exitCode = 0;
+      const lines = Object.entries(catalog.integrations ?? {}).map(([alias,target]) => {
+        const ok = ready(target,options.env ?? process.env);
+        if (!ok && action === "doctor") exitCode = 2;
+        return alias + " " + target.driver + (action === "doctor" ? (ok ? " ready" : " unavailable") : "");
+      });
+      return { exitCode, stdout: lines.join("\n") || "No integrations configured." };
+    } catch (e) { return { exitCode: 2, stderr: String(e) }; }
+  }
   if (command === "providers") return manageProviders(rest, options);
 
   if (command === "validate" || command === "lint" || command === "explain" || command === "graph") {
@@ -176,6 +242,7 @@ function renderHelp(topic?: string): string {
     return "agent-flow config\n\nUsage: agent-flow config validate [--config <file>]";
   }
 
+  if (topic === "integrations") return "Usage: agent-flow integrations <list|doctor> [--config <file>]";
   if (topic === "providers") {
     return "agent-flow providers\n\nUsage: agent-flow providers <list|doctor> [--config <file>]";
   }
@@ -197,11 +264,13 @@ function renderHelp(topic?: string): string {
     "",
     "Usage:",
     "  agent-flow help",
+    "  agent-flow inspect [--port <0-65535>] [--actions] [--config <file>]",
     "  agent-flow --version",
     "  agent-flow skills list",
     "  agent-flow skills install --destination <agents|codex>",
     "  agent-flow config validate [--config <file>]",
     "  agent-flow providers list [--config <file>]",
+    "  agent-flow integrations <list|doctor> [--config <file>]",
     "  agent-flow providers doctor [--config <file>]",
     "  agent-flow validate <workflow>",
     "  agent-flow lint <workflow>",
@@ -211,7 +280,9 @@ function renderHelp(topic?: string): string {
     "  agent-flow run <workflow> --id <run-id> [--input <key=value>] [--input-file <json>] [--provider <alias=target>]",
     "  agent-flow run <workflow> --id <run-id> [--profile <name>] [--model <name>] [--reasoning-effort <level>]",
     "  agent-flow run <workflow> --id <run-id> --fixture <file>",
-    "  agent-flow resume <run-id> --outcome <choice> [--fixture <file>]",
+    "  agent-flow run <workflow> --id <run-id> --live [--config <file>]",
+    "  agent-flow resume <run-id>",
+    "  agent-flow resume <run-id> --outcome <choice> [--reason <text>] [--fixture <file>]",
     "  agent-flow resume <run-id> --answer <value> [--fixture <file>]",
     "  agent-flow resume <run-id> --reset-session <session-name> [--fixture <file>] [--config <file>]",
     "  agent-flow inject <run-id> <session-name> <context>",
@@ -237,7 +308,8 @@ function renderHelp(topic?: string): string {
     "  graph <workflow>     Print a deterministic workflow graph.",
     "  simulate <workflow> --fixture <file>  Traverse a workflow from fixture data without executing steps.",
     "  run <workflow> --id <run-id> [--fixture <file>]  Execute command, artifact-transform, session-request, and review steps.",
-    "  resume <run-id> (--outcome <choice> | --answer <value> | --reset-session <name>) [--fixture <file>]  Resume a paused interaction.",
+    "  resume <run-id> [--outcome <choice> | --answer <value> | --reset-session <name>]  Continue a paused run.",
+    "  inspect [--port <number>] [--actions]  Start the local run inspector. Controls are opt-in.",
     "  inject <run-id> <session-name> <context>  Inject context into active recovery remediation.",
     "  status <run-id>       Inspect persistent run state.",
     "  logs <run-id>         List ordered lifecycle events.",
@@ -520,6 +592,8 @@ async function runLifecycleCommand(
           stderr: `Agent Flow run failed: ${workflowPath} (${invalidConfiguredWorkflow.workflow.name})\n${formatAgentFlowWorkflowIssues(invalidConfiguredWorkflow.validation.errors)}`
         };
       }
+      const blockers = configuredValidations.flatMap(({ workflow }) => executionBlockers(workflow));
+      if (blockers.length) return { exitCode: 2, stderr: blockers.join("\n") };
       if (usesFixtureProvider && fixture === null) {
         return {
           exitCode: 1,
@@ -561,8 +635,11 @@ async function runLifecycleCommand(
           providerBindingsForWorkflow(registeredWorkflow, catalog).map((binding) => [binding.alias, binding] as const)
         )).values()]
       );
+      const livePin = existingRun ? existingRun.context.livePin : runArgs.live ? hash(catalog.integrations ?? {}) : undefined;
+      if (livePin !== undefined && fixture !== null) throw new Error("Fixtures cannot authorize live actions.");
       const initialContext = existingRun === null
         ? {
+            ...(livePin === undefined ? {} : { livePin }),
             ...(Object.keys(serializedBindings).length === 0 ? {} : { providerBindings: serializedBindings }),
             ...(runArgs.codexOptions === undefined ? {} : { codexOptions: runArgs.codexOptions }),
             workflowRegistry: workflowSnapshot as unknown as import("../runtime/index").AgentFlowRunStateValue
@@ -572,6 +649,9 @@ async function runLifecycleCommand(
             && !Array.isArray(existingRun.context.agentFlowInitialContext)
           ? existingRun.context.agentFlowInitialContext
           : {};
+      const providers = createAgentFlowConfiguredProviderRegistry(catalog, { env: options.env });
+      if (livePin !== undefined || workflowResult!.workflow.steps.some(s => s.type === "external_action"))
+        checkBoundaries(workflowResult!.workflow,providers,livePin);
       const result = createAgentFlowLifecycleRun(store, {
         id: runArgs.runId,
         workflow: workflowResult!.workflow,
@@ -579,7 +659,6 @@ async function runLifecycleCommand(
         context: initialContext,
         allowInterruptedRecovery: true
       });
-      const providers = createAgentFlowConfiguredProviderRegistry(catalog, { env: options.env });
       if (fixture !== null) providers.register("fixture", createAgentFlowFixtureSessionProvider(
         fixture.responses,
         fixture.outcomes,
@@ -634,7 +713,7 @@ async function runLifecycleCommand(
       return {
         exitCode: execution.status === "completed" ? 0 : execution.status === "paused" ? 3 : 1,
         stdout: lines.join("\n"),
-        stderr: execution.message
+        stderr: execution.message ?? undefined
       };
     }
 
@@ -684,99 +763,26 @@ async function runLifecycleCommand(
         );
       }
       const response = resumeArgs.responseKind === "outcome"
-        ? { outcome: resumeArgs.responseValue }
+        ? { outcome: resumeArgs.responseValue, reason: resumeArgs.reason }
         : resumeArgs.responseKind === "answer"
           ? { answer: parseCliAnswer(resumeArgs.responseValue) }
           : { resetSession: resumeArgs.responseValue };
-      const persistedFixturePath = typeof run.context.cliFixturePath === "string"
-        ? run.context.cliFixturePath
-        : undefined;
-      const fixturePath = resumeArgs.fixturePath ?? persistedFixturePath;
-      const fixture = fixturePath === undefined ? null : readRunFixture(fixturePath, options.cwd);
-      if (fixture !== null && "exitCode" in fixture) return fixture;
-      const persistedWorkflow = workflow as unknown as import("../runtime/index").AgentFlowWorkflow;
-      const workflowRegistryName = typeof run.context.workflowRegistryName === "string"
-        && run.context.workflowRegistryName.trim().length > 0
-        ? run.context.workflowRegistryName.trim()
-        : persistedWorkflow.name;
-      const workflows = reachableWorkflowRegistry(
-        createAgentFlowWorkflowRegistryFromSnapshot(
-          run.context.workflowRegistry ?? { [workflowRegistryName]: persistedWorkflow } as unknown as import("../runtime/index").AgentFlowRunStateValue
-        ),
-        workflowRegistryName
-      );
-      const registeredWorkflows = workflows.names().map((name) => workflows.get(name)!);
-      const directMcp = registeredWorkflows.flatMap((registeredWorkflow) =>
-        collectWorkflowSteps(registeredWorkflow.steps).map((step) => ({ workflow: registeredWorkflow, step }))
-      ).find(({ step }) => String(step.type ?? "").trim() === "mcp_call"
-        && (step.via === undefined || String(step.via).trim() === "direct"));
-      if (directMcp !== undefined) {
-        return {
-          exitCode: 1,
-          stderr: `Stock Agent Flow CLI cannot execute direct MCP step ${String(directMcp.step.id)} in workflow ${directMcp.workflow.name}; use via: codex with a named Codex session or run through a host that registers MCP adapters.`
-        };
-      }
-      if (fixture !== null) {
-        const sessionRequestSteps = workflows.names().flatMap((registryName) => {
-          const registeredWorkflow = workflows.get(registryName)!;
-          return collectSessionRequestSteps(registeredWorkflow.steps)
-            .map((step) => ({ registryName, workflow: registeredWorkflow, step }));
-        });
-        const duplicateFixtureStep = duplicateFixtureSessionStep(sessionRequestSteps);
-        if (duplicateFixtureStep !== undefined) {
-          return {
-            exitCode: 2,
-            stderr: `Run fixture step ID ${JSON.stringify(duplicateFixtureStep.stepId)} is used by multiple reachable workflows (${duplicateFixtureStep.workflows.join(", ")}); fixture-backed session step IDs must be unique across the reachable workflow registry.`
-          };
-        }
-        const unsupportedOutputStep = sessionRequestSteps.find(({ workflow: registeredWorkflow, step }) =>
-          fixture.arrayOutputSteps.has(String(step.id ?? "").trim())
-          && providerForSessionRequestStep(registeredWorkflow, step) === "fixture"
-        );
-        if (unsupportedOutputStep !== undefined) {
-          return {
-            exitCode: 2,
-            stderr: `Run fixture step ${String(unsupportedOutputStep.step.id).trim()}.outputs must be an object with materializable output values; array-form outputs are simulation-only.`
-          };
-        }
-      }
-      const usesFixtureProvider = registeredWorkflows.some((registeredWorkflow) =>
-        collectRequiredWorkflowProviders(registeredWorkflow).includes("fixture")
-      );
-      const pinnedOverrides = persistedProviderOverrides(run.context.providerBindings, runId);
-      const catalog = loadAgentFlowProviderCatalog({
-        cwd: options.cwd,
-        env: options.env,
-        homeDir: options.homeDir,
-        ...(resumeArgs.configPath === undefined ? {} : { configPath: resumeArgs.configPath }),
-        overrides: pinnedOverrides,
-        aliases: pinnedOverrides.map((override) => override.slice(0, override.indexOf("=")))
-      });
-      const providers = createAgentFlowConfiguredProviderRegistry(catalog, { env: options.env });
-      if (fixture !== null) {
-        providers.register("fixture", createAgentFlowFixtureSessionProvider(
-          fixture.responses,
-          fixture.outcomes,
-          fixture.disagreements
-        ));
-      }
+      const resolved = resolveResumeRuntime(run, { ...options, ...resumeArgs });
+      if ("exitCode" in resolved) return resolved;
+      const { providers, workflows, persistedWorkflow, usesFixtureProvider } = resolved;
       const terminalNotifications: string[] = [];
       const notifications = createAgentFlowNotificationRegistry({
         terminal: (notification) => {
           terminalNotifications.push(notification.message);
         }
       });
-      const execution = await resumeAgentFlowCommandPipeline(
-        store,
-        runId,
-        persistedWorkflow,
-        response,
-        undefined,
-        providers,
-        undefined,
-        notifications,
-        workflows
-      );
+      const execution = resumeArgs.responseKind === "resume"
+        ? await executeAgentFlowRunAction(store, runId, {
+            action: "resume", guard: buildAgentFlowRunActionSnapshot(store, runId).guard
+          }, { sessionProviders: providers, workflows, notifications })
+        : await resumeAgentFlowCommandPipeline(
+            store, runId, persistedWorkflow, response, undefined, providers, undefined, notifications, workflows
+          );
       if (usesFixtureProvider && resumeArgs.fixturePath !== undefined && execution.status === "paused") {
         const resumedRun = requireRun(store, runId);
         store.updateRun(runId, {
@@ -795,7 +801,7 @@ async function runLifecycleCommand(
       return {
         exitCode: execution.status === "completed" ? 0 : execution.status === "paused" ? 3 : 1,
         stdout: lines.join("\n"),
-        stderr: execution.message
+        stderr: execution.message ?? undefined
       };
     }
 
@@ -838,6 +844,7 @@ async function runLifecycleCommand(
 }
 
 interface ParsedRunLifecycleArgs {
+  live: boolean;
   workflowPath: string;
   runId: string;
   fixturePath?: string;
@@ -854,7 +861,8 @@ interface ParsedRunLifecycleArgs {
 
 interface ParsedResumeLifecycleArgs {
   runId: string;
-  responseKind: "outcome" | "answer" | "reset_session";
+  responseKind: "outcome" | "answer" | "reset_session" | "resume";
+  reason?: string;
   responseValue: string;
   fixturePath?: string;
   configPath?: string;
@@ -870,9 +878,11 @@ function parseRunLifecycleArgs(args: string[]): ParsedRunLifecycleArgs | AgentFl
   let model: string | undefined;
   let reasoningEffort: string | undefined;
   const inputValues: string[] = [];
+  let live = false;
   const providerOverrides: string[] = [];
   for (let index = 1; index < args.length; index += 2) {
     const flag = args[index];
+    if (flag === "--live" && !live) { live = true; index--; continue; }
     const value = args[index + 1];
     if (!value) return { exitCode: 1 };
     if (flag === "--id" && runId === undefined) runId = value;
@@ -894,7 +904,7 @@ function parseRunLifecycleArgs(args: string[]): ParsedRunLifecycleArgs | AgentFl
       && !["minimal", "low", "medium", "high", "xhigh"].includes(reasoningEffort)) return { exitCode: 1 };
   return {
     workflowPath: args[0],
-    runId,
+    live, runId,
     inputValues,
     providerOverrides,
     ...(fixturePath === undefined ? {} : { fixturePath }),
@@ -970,48 +980,28 @@ function validateRunInputs(
 }
 
 function parseResumeLifecycleArgs(args: string[]): ParsedResumeLifecycleArgs | AgentFlowCliResult {
+  if (args[0] && args.length === 1) return { runId: args[0], responseKind: "resume", responseValue: "" };
   if (!args[0] || (args[1] !== "--outcome" && args[1] !== "--answer" && args[1] !== "--reset-session") || args[2] === undefined) return { exitCode: 1 };
   if ((args[1] === "--outcome" || args[1] === "--reset-session") && args[2].length === 0) return { exitCode: 1 };
   let fixturePath: string | undefined;
   let configPath: string | undefined;
+  let reason: string | undefined;
   for (let index = 3; index < args.length; index += 2) {
     const flag = args[index];
     const value = args[index + 1];
     if (!value) return { exitCode: 1 };
-    if (flag === "--fixture" && fixturePath === undefined) fixturePath = value;
+    if (flag === "--reason" && args[1] === "--outcome" && !reason && value.trim() && value.length <= 4096) reason = value;
+    else if (flag === "--fixture" && fixturePath === undefined) fixturePath = value;
     else if (flag === "--config" && configPath === undefined) configPath = value;
     else return { exitCode: 1 };
   }
   return {
     runId: args[0],
     responseKind: args[1] === "--outcome" ? "outcome" : args[1] === "--answer" ? "answer" : "reset_session",
-    responseValue: args[2],
+    responseValue: args[2], reason,
     ...(fixturePath === undefined ? {} : { fixturePath }),
     ...(configPath === undefined ? {} : { configPath })
   };
-}
-
-function persistedProviderOverrides(
-  value: import("../runtime/index").AgentFlowRunStateValue | undefined,
-  runId: string
-): string[] {
-  if (value === undefined) return [];
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    throw new AgentFlowRunStateError(
-      `Agent Flow run ${runId} has invalid pinned provider configuration.`,
-      "AGENT_FLOW_PROVIDER_CONFIG_STATE"
-    );
-  }
-  return Object.entries(value).sort(([left], [right]) => left.localeCompare(right)).map(([alias, binding]) => {
-    if (binding === null || typeof binding !== "object" || Array.isArray(binding)
-        || typeof binding.target !== "string") {
-      throw new AgentFlowRunStateError(
-        `Agent Flow run ${runId} has invalid pinned provider configuration for alias ${JSON.stringify(alias)}.`,
-        "AGENT_FLOW_PROVIDER_CONFIG_STATE"
-      );
-    }
-    return `${alias}=${binding.target}`;
-  });
 }
 
 function reconcilePinnedProviderOverrides(
@@ -1055,8 +1045,8 @@ function validLifecycleArgs(command: ActiveLifecycleCommand, args: string[]): bo
 }
 
 function lifecycleUsage(topic: string): string | null {
-  if (topic === "run") return "Usage: agent-flow run <workflow> --id <run-id> [--fixture <file>] [--input <key=value>] [--input-file <json>] [--profile <name>] [--model <name>] [--reasoning-effort <level>]";
-  if (topic === "resume") return "Usage: agent-flow resume <run-id> (--outcome <choice> | --answer <value> | --reset-session <session-name>) [--fixture <file>] [--config <file>]";
+  if (topic === "run") return "Usage: agent-flow run <workflow> --id <run-id> [--live | --fixture <file>] [--input <key=value>] [--input-file <json>] [--profile <name>] [--model <name>] [--reasoning-effort <level>]";
+  if (topic === "resume") return "Usage: agent-flow resume <run-id> [--outcome <choice> [--reason <text>] | --answer <value> | --reset-session <session-name>] [--fixture <file>] [--config <file>]";
   if (topic === "inject") return "Usage: agent-flow inject <run-id> <session-name> <context>";
   if (topic === "cleanup") return "Usage: agent-flow cleanup ([--] <run-id> | --older-than <duration> [--status <status>]) [--approve]";
   if (topic === "archive") return "Usage: agent-flow archive [--] <run-id> [--output <file>]";
@@ -1243,86 +1233,6 @@ function isRunStateValue(value: unknown): value is import("../runtime/index").Ag
     && Object.values(value as Record<string, unknown>).every(isRunStateValue);
 }
 
-function readRunFixture(
-  fixturePath: string,
-  cwd?: string
-): {
-  inputs: Record<string, import("../runtime/index").AgentFlowRunStateValue>;
-  artifacts: Record<string, import("../runtime/index").AgentFlowRunStateValue>;
-  responses: Record<string, import("../runtime/index").AgentFlowSessionProviderResponse>;
-  outcomes: Record<string, "succeeded" | "failed" | Array<"succeeded" | "failed">>;
-  disagreements: Record<
-    string,
-    import("../runtime/index").AgentFlowDisagreementDecision | "unresolved" | "failed"
-      | Array<import("../runtime/index").AgentFlowDisagreementDecision | "unresolved" | "failed">
-  >;
-  arrayOutputSteps: Set<string>;
-} | AgentFlowCliResult {
-  const resolvedPath = cwd === undefined ? fixturePath : path.resolve(cwd, fixturePath);
-  let source: string;
-  try {
-    source = fs.readFileSync(resolvedPath, "utf8");
-  } catch (error) {
-    return { exitCode: 1, stderr: `Could not read Agent Flow run fixture ${fixturePath}: ${error instanceof Error ? error.message : String(error)}` };
-  }
-  const parsed = parseAgentFlowSimulationFixture(source);
-  if (!parsed.ok) return { exitCode: 2, stderr: `Could not parse Agent Flow run fixture ${fixturePath}: ${parsed.error}` };
-  const responses: Record<string, import("../runtime/index").AgentFlowSessionProviderResponse> = {};
-  const outcomes: Record<string, "succeeded" | "failed" | Array<"succeeded" | "failed">> = {};
-  const disagreements: Record<
-    string,
-    import("../runtime/index").AgentFlowDisagreementDecision | "unresolved" | "failed"
-      | Array<import("../runtime/index").AgentFlowDisagreementDecision | "unresolved" | "failed">
-  > = {};
-  const arrayOutputSteps = new Set<string>();
-  for (const [stepId, fixture] of Object.entries(parsed.fixture.steps ?? {})) {
-    if (fixture.outcome !== undefined) outcomes[stepId] = fixture.outcome;
-    if (fixture.disagreement !== undefined) disagreements[stepId] = fixture.disagreement;
-    if (Array.isArray(fixture.outputs)) {
-      arrayOutputSteps.add(stepId);
-      continue;
-    }
-    if (fixture.outputs === undefined) continue;
-    const outputs: Record<string, string> = {};
-    for (const [declaredPath, value] of Object.entries(fixture.outputs)) {
-      let canonicalPath: string;
-      try {
-        canonicalPath = normalizeAgentFlowArtifactPath(declaredPath);
-      } catch (error) {
-        return { exitCode: 2, stderr: `Run fixture step ${stepId} output ${JSON.stringify(declaredPath)} is invalid: ${error instanceof Error ? error.message : String(error)}` };
-      }
-      if (Object.hasOwn(outputs, canonicalPath)) {
-        return { exitCode: 2, stderr: `Run fixture step ${stepId} output keys collide at canonical path ${canonicalPath}.` };
-      }
-      outputs[canonicalPath] = typeof value === "string" ? value : `${JSON.stringify(value)}\n`;
-    }
-    responses[stepId] = {
-      outputs
-    };
-  }
-  const artifacts: Record<string, import("../runtime/index").AgentFlowRunStateValue> = {};
-  for (const [declaredPath, value] of Object.entries(parsed.fixture.artifacts ?? {})) {
-    let canonicalPath: string;
-    try {
-      canonicalPath = normalizeAgentFlowArtifactPath(declaredPath);
-    } catch (error) {
-      return { exitCode: 2, stderr: `Run fixture artifact ${JSON.stringify(declaredPath)} is invalid: ${error instanceof Error ? error.message : String(error)}` };
-    }
-    if (Object.hasOwn(artifacts, canonicalPath)) {
-      return { exitCode: 2, stderr: `Run fixture artifact keys collide at canonical path ${canonicalPath}.` };
-    }
-    artifacts[canonicalPath] = value as import("../runtime/index").AgentFlowRunStateValue;
-  }
-  return {
-    inputs: (parsed.fixture.inputs ?? {}) as unknown as Record<string, import("../runtime/index").AgentFlowRunStateValue>,
-    artifacts,
-    responses,
-    outcomes,
-    disagreements,
-    arrayOutputSteps
-  };
-}
-
 function requireRun(
   store: Awaited<ReturnType<typeof openAgentFlowRunState>>,
   runId: string
@@ -1417,6 +1327,8 @@ function simulateWorkflow(args: string[], options: AgentFlowCliOptions): AgentFl
     undefined,
     providerKind
   );
+  const blockers = workflows.flatMap(executionBlockers);
+  if (blockers.length) result.executionBlockers = blockers;
   return {
     exitCode: result.status === "unresolved" ? 2 : 0,
     stdout: renderAgentFlowSimulationSummary(result)
@@ -1603,210 +1515,6 @@ function readWorkflow(
   }
 
   return { workflow: parsed.workflow };
-}
-
-function collectSessionRequestSteps(
-  steps: import("../runtime/index").AgentFlowWorkflowStep[]
-): import("../runtime/index").AgentFlowWorkflowStep[] {
-  const requests: import("../runtime/index").AgentFlowWorkflowStep[] = [];
-  const visit = (step: import("../runtime/index").AgentFlowWorkflowStep): void => {
-    if (typeof step.type === "string" && (
-      ["challenge", "consult", "review", "session_request"].includes(step.type.trim())
-      || (step.type.trim() === "approval" && String(step.reviewer ?? "").trim() !== "human")
-    )) requests.push(step);
-    for (const field of ["body", "steps", "branches"] as const) {
-      const nested = step[field];
-      if (!Array.isArray(nested)) continue;
-      for (const entry of nested) {
-        if (entry !== null && typeof entry === "object" && !Array.isArray(entry)) {
-          visit(entry as import("../runtime/index").AgentFlowWorkflowStep);
-        }
-      }
-    }
-  };
-  steps.forEach(visit);
-  return requests;
-}
-
-function collectRequiredWorkflowProviders(
-  workflow: import("../runtime/index").AgentFlowWorkflow,
-  sessionRequestSteps = collectSessionRequestSteps(workflow.steps)
-): string[] {
-  const configuredSessionNames = [
-    ...sessionRequestSteps.map((step) => {
-      const type = typeof step.type === "string" ? step.type.trim() : "";
-      return type === "review" || type === "approval" ? step.reviewer
-        : type === "consult" || type === "challenge" ? step.to : step.session;
-    })
-      .filter((session): session is string => typeof session === "string"),
-    ...collectDisagreementResolverSessions(workflow, sessionRequestSteps),
-    ...collectRecoveryRouteSessions(workflow.steps)
-    , ...collectWorkflowSteps(workflow.steps)
-      .filter((step) => String(step.type ?? "").trim() === "mcp_call" && String(step.via ?? "direct").trim() === "codex")
-      .flatMap((step) => typeof step.session === "string" ? [step.session] : [])
-  ];
-  return configuredSessionNames
-    .map((session) => workflow.sessions?.[session.trim()])
-    .flatMap((session) => session !== null && typeof session === "object" && !Array.isArray(session)
-      ? [String((session as Record<string, unknown>).provider ?? "").trim()]
-      : []);
-}
-
-function duplicateFixtureSessionStep(
-  entries: Array<{
-    registryName: string;
-    workflow: import("../runtime/index").AgentFlowWorkflow;
-    step: import("../runtime/index").AgentFlowWorkflowStep;
-  }>
-): { stepId: string; workflows: string[] } | undefined {
-  const workflowsByStep = new Map<string, Set<string>>();
-  for (const { registryName, workflow, step } of entries) {
-    if (!fixtureProviderHandlesSessionStep(workflow, step)) continue;
-    const stepId = String(step.id ?? "").trim();
-    if (stepId.length === 0) continue;
-    const workflows = workflowsByStep.get(stepId) ?? new Set<string>();
-    workflows.add(registryName);
-    workflowsByStep.set(stepId, workflows);
-  }
-  for (const [stepId, workflows] of [...workflowsByStep].sort(([left], [right]) => left.localeCompare(right))) {
-    if (workflows.size > 1) return { stepId, workflows: [...workflows].sort() };
-  }
-  return undefined;
-}
-
-function fixtureProviderHandlesSessionStep(
-  workflow: import("../runtime/index").AgentFlowWorkflow,
-  step: import("../runtime/index").AgentFlowWorkflowStep
-): boolean {
-  if (providerForSessionRequestStep(workflow, step) === "fixture") return true;
-  if (String(step.type ?? "").trim() !== "review") return false;
-  const stepId = String(step.id ?? "").trim();
-  if (!collectAgentFlowReviewCycleStepIds(workflow.steps).has(stepId)) return false;
-  const collaboration = workflow.collaboration;
-  if (collaboration === null || typeof collaboration !== "object" || Array.isArray(collaboration)
-      || collaboration.on_disagreement === undefined) return false;
-  const policy = parseAgentFlowDisagreementPolicy(collaboration.on_disagreement);
-  const resolver = policy.arbiter
-    ?? (policy.strategy === "owner_decides" ? String(step.subject ?? "").trim() : "");
-  if (resolver.length === 0) return false;
-  const session = workflow.sessions?.[resolver];
-  return session !== null && typeof session === "object" && !Array.isArray(session)
-    && String((session as Record<string, unknown>).provider ?? "").trim() === "fixture";
-}
-
-function collectWorkflowSteps(
-  steps: import("../runtime/index").AgentFlowWorkflowStep[]
-): import("../runtime/index").AgentFlowWorkflowStep[] {
-  const collected: import("../runtime/index").AgentFlowWorkflowStep[] = [];
-  const visit = (step: import("../runtime/index").AgentFlowWorkflowStep): void => {
-    collected.push(step);
-    for (const field of ["body", "steps", "branches"] as const) {
-      const nested = step[field];
-      if (!Array.isArray(nested)) continue;
-      for (const candidate of nested) {
-        if (candidate !== null && typeof candidate === "object" && !Array.isArray(candidate)) {
-          visit(candidate as import("../runtime/index").AgentFlowWorkflowStep);
-        }
-      }
-    }
-  };
-  steps.forEach(visit);
-  return collected;
-}
-
-function reachableWorkflowRegistry(
-  available: import("../runtime/index").AgentFlowWorkflowRegistry,
-  entryName: string
-): import("../runtime/index").AgentFlowWorkflowRegistry {
-  const reachable = createAgentFlowWorkflowRegistry();
-  const visit = (name: string): void => {
-    if (reachable.get(name) !== undefined) return;
-    const workflow = available.get(name);
-    if (workflow === undefined) throw new Error(`Referenced workflow ${name} is not registered.`);
-    reachable.register(name, workflow);
-    for (const referenced of referencedWorkflowNames(workflow.steps)) visit(referenced);
-  };
-  visit(entryName);
-  return reachable;
-}
-
-function referencedWorkflowNames(
-  steps: import("../runtime/index").AgentFlowWorkflowStep[]
-): string[] {
-  const names = new Set<string>();
-  for (const step of collectWorkflowSteps(steps)) {
-    if (String(step.type ?? "").trim() === "workflow" && typeof step.workflow === "string"
-        && step.workflow.trim().length > 0) {
-      names.add(step.workflow.trim());
-    }
-    const onFailure = step.on_failure;
-    if (onFailure === null || typeof onFailure !== "object" || Array.isArray(onFailure)) continue;
-    const route = onFailure.route_to;
-    if (route === null || typeof route !== "object" || Array.isArray(route)) continue;
-    if (typeof route.workflow === "string" && route.workflow.trim().length > 0) {
-      names.add(route.workflow.trim());
-    }
-  }
-  return [...names].sort();
-}
-
-function providerForSessionRequestStep(
-  workflow: import("../runtime/index").AgentFlowWorkflow,
-  step: import("../runtime/index").AgentFlowWorkflowStep
-): string | undefined {
-  const type = typeof step.type === "string" ? step.type.trim() : "";
-  const sessionName = type === "review" || type === "approval" ? step.reviewer
-    : type === "consult" || type === "challenge" ? step.to : step.session;
-  if (typeof sessionName !== "string") return undefined;
-  const session = workflow.sessions?.[sessionName.trim()];
-  if (session === null || typeof session !== "object" || Array.isArray(session)) return undefined;
-  const provider = (session as Record<string, unknown>).provider;
-  return typeof provider === "string" ? provider.trim() : undefined;
-}
-
-function collectDisagreementResolverSessions(
-  workflow: import("../runtime/index").AgentFlowWorkflow,
-  sessionRequestSteps: import("../runtime/index").AgentFlowWorkflowStep[]
-): string[] {
-  const collaboration = workflow.collaboration;
-  if (collaboration === null || typeof collaboration !== "object" || Array.isArray(collaboration)
-      || collaboration.on_disagreement === undefined) return [];
-  const policy = parseAgentFlowDisagreementPolicy(collaboration.on_disagreement);
-  if (policy.arbiter !== undefined) return [policy.arbiter];
-  if (policy.strategy !== "owner_decides") return [];
-  const reviewCycleIds = collectAgentFlowReviewCycleStepIds(workflow.steps);
-  return sessionRequestSteps
-    .filter((step) => typeof step.type === "string" && step.type.trim() === "review"
-      && reviewCycleIds.has(String(step.id ?? "").trim()))
-    .map((step) => String(step.subject ?? "").trim())
-    .filter((session) => session.length > 0);
-}
-
-function collectRecoveryRouteSessions(
-  steps: import("../runtime/index").AgentFlowWorkflowStep[]
-): string[] {
-  const sessions: string[] = [];
-  const visit = (step: import("../runtime/index").AgentFlowWorkflowStep): void => {
-    const onFailure = step.on_failure;
-    if (onFailure !== null && typeof onFailure === "object" && !Array.isArray(onFailure)) {
-      const route = (onFailure as Record<string, unknown>).route_to;
-      if (route !== null && typeof route === "object" && !Array.isArray(route)) {
-        const session = (route as Record<string, unknown>).session;
-        if (typeof session === "string" && session.trim().length > 0) sessions.push(session.trim());
-      }
-    }
-    for (const field of ["body", "steps", "branches"] as const) {
-      const nested = step[field];
-      if (!Array.isArray(nested)) continue;
-      for (const entry of nested) {
-        if (entry !== null && typeof entry === "object" && !Array.isArray(entry)) {
-          visit(entry as import("../runtime/index").AgentFlowWorkflowStep);
-        }
-      }
-    }
-  };
-  steps.forEach(visit);
-  return sessions;
 }
 
 function isPlannedRuntimeCommand(command: string): boolean {

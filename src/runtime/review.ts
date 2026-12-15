@@ -43,12 +43,14 @@ export function createAgentFlowReviewPrompt(
   reviewer: string,
   subject: string,
   artifacts: string[],
-  outputs: string[]
+  outputs: string[],
+  focus?: string
 ): ReviewPrompt {
   const path = `agent-flow/reviews/${safeSegment(stepId)}.md`;
   const content = [
     `Perform a formal review of session ${JSON.stringify(subject)} as reviewer ${JSON.stringify(reviewer)}.`,
     "",
+    ...(focus ? [focus, ""] : []),
     "Review these input artifacts:",
     ...artifacts.map((artifact) => `- ${artifact}`),
     "",

@@ -1,0 +1,390 @@
+import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import type { AgentFlowRunStateStore, AgentFlowRunStateValue } from "./run_state";
+import type { AgentFlowWorkflow, AgentFlowWorkflowStep } from "./workflow";
+import type { AgentFlowSessionProviderRegistry, AgentFlowSessionProviderAdapter } from "./session_request";
+import { redactAgentFlowSensitiveText } from "./failure_payload";
+import { latestStaleApprovalStepIds } from "./approval_state";
+import { deliver } from "./delivery";
+
+export const drivers = [
+  "program",
+  "isolated",
+  "workspace",
+  "slack",
+  "gmail",
+  "calendar",
+  "jira.create",
+  "jira.comment",
+  "jira.update",
+  "github.pr",
+  "github.merge",
+  "github.deploy"
+] as const;
+export interface Target {
+  driver: (typeof drivers)[number];
+  program?: string;
+  reconcile_program?: string;
+  token_env?: string;
+  endpoint?: string;
+  settings: Record<string, string>;
+}
+export type Targets = Record<string, Target>;
+type Environment = Readonly<Record<string, string | undefined>>;
+const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+export const hash = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
+
+export function integrationTargets(global: unknown = {}, repo: unknown = {}): Targets {
+  if (!record(global) || !record(repo)) throw new Error("Expected integration mappings.");
+  const targets: Targets = Object.create(null);
+  for (const [name, value] of Object.entries(global)) {
+    if (
+      !record(value) ||
+      !drivers.some((driver) => driver === value.driver) ||
+      Object.keys(value).some(
+        (k) => !["driver", "program", "reconcile_program", "token_env", "settings", "endpoint"].includes(k)
+      )
+    )
+      throw new Error("Invalid integration target " + name);
+    const settings = value.settings ?? {};
+    if (
+      !record(settings) ||
+      Object.entries(settings).some(
+        ([k, v]) =>
+          /secret|token|password|authorization|api_key/i.test(k) || typeof v !== "string" || /[\r\n]/.test(v)
+      )
+    )
+      throw new Error("Integration settings must be non-secret single-line strings.");
+    const target = { ...value, settings } as Target;
+    if (redactAgentFlowSensitiveText(JSON.stringify(settings)) !== JSON.stringify(settings))
+      throw new Error("Sensitive integration settings are not allowed.");
+    if (target.endpoint !== undefined) {
+      const url = new URL(target.endpoint);
+      if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash)
+        throw new Error("Expected HTTPS integration base URL.");
+    }
+    if (target.reconcile_program !== undefined && !path.isAbsolute(target.reconcile_program))
+      throw new Error("Reconciliation requires an absolute installer program.");
+    const local = ["isolated", "workspace", "program"].includes(target.driver);
+    if (local && (typeof target.program !== "string" || !path.isAbsolute(target.program)))
+      throw new Error("Expected absolute installer program for " + name);
+    if (
+      (!local || target.token_env !== undefined) &&
+      (typeof target.token_env !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(target.token_env))
+    )
+      throw new Error("Expected credential environment name for " + name);
+    if (target.driver !== "program" && local && target.token_env)
+      throw new Error("Isolated tools cannot receive integration credentials.");
+    const required: Partial<Record<Target["driver"], string[]>> = {
+      "jira.create": ["project", "type", "summary"],
+      "jira.update": ["issue"],
+      "jira.comment": ["issue"],
+      "github.pr": ["repository", "base", "head", "title"],
+      "github.merge": ["repository", "base", "method"],
+      "github.deploy": ["repository", "ref", "workflow", "environment", "from_environment", "revision_input"],
+      slack: ["channel"],
+      gmail: ["to", "subject"],
+      calendar: ["calendar", "subject", "start", "end", "to"],
+      workspace: ["base_sha", "message"]
+    };
+    if (
+      (target.driver.startsWith("jira.") && !target.endpoint) ||
+      required[target.driver]?.some((field) => !target.settings[field]?.trim())
+    )
+      throw new Error("Missing integration settings for " + name);
+    targets[name] = target;
+  }
+  const resolved: Targets = Object.create(null);
+  for (const [alias, key] of Object.entries(repo)) {
+    if (typeof key !== "string" || !targets[key]) throw new Error("Unknown integration target for " + alias);
+    resolved[alias] = targets[key];
+  }
+  return resolved;
+}
+
+export function ready(t: Target, env: Environment) {
+  try {
+    if (t.program) fs.accessSync(t.program, fs.constants.X_OK);
+    return !t.token_env || !!env[t.token_env];
+  } catch {
+    return false;
+  }
+}
+
+export function program(
+  executable: string,
+  input: unknown,
+  cwd: string,
+  signal: AbortSignal,
+  token?: string
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(executable, [], {
+      cwd,
+      signal,
+      timeout: 600_000,
+      killSignal: "SIGKILL",
+      stdio: ["pipe", "pipe", "ignore"],
+      env: { PATH: process.env.PATH, ...(token ? { AGENT_FLOW_CREDENTIAL: token } : {}) }
+    });
+    const chunks: Buffer[] = [];
+    let size = 0;
+    const failed = () => reject(new Error("Integration program failed or was interrupted."));
+    child.on("error", failed);
+    child.stdin.on("error", failed);
+    child.stdout.on("data", (buf: Buffer) => {
+      if ((size += buf.length) > 8_388_608) child.kill("SIGKILL");
+      else chunks.push(buf);
+    });
+    child.on("close", (code) =>
+      code === 0 && size <= 8_388_608 ? resolve(Buffer.concat(chunks).toString()) : failed()
+    );
+    child.stdin.end(JSON.stringify(input));
+  });
+}
+
+const isolated = new WeakSet<AgentFlowSessionProviderAdapter>();
+export function isolatedAdapter(target: Target, model: string): AgentFlowSessionProviderAdapter {
+  const adapter: AgentFlowSessionProviderAdapter = async (request) => {
+    const inputs = request.inputs.map((item) => ({
+      path: item.path,
+      checksum: item.checksum,
+      content: Buffer.from(item.content).toString()
+    }));
+    const raw = await program(
+      target.program!,
+      {
+        model,
+        driver: request.providerDriver,
+        prompt: request.prompt.content,
+        inputs,
+        outputs: request.outputs,
+        settings: target.settings
+      },
+      "/",
+      request.signal
+    );
+    return JSON.parse(raw);
+  };
+  isolated.add(adapter);
+  return adapter;
+}
+
+const runtimes = new WeakMap<AgentFlowSessionProviderRegistry, { targets: Targets; env: Environment }>();
+export function bindIntegrations(registry: AgentFlowSessionProviderRegistry, targets: Targets, env: Environment) {
+  runtimes.set(registry, { targets, env });
+}
+
+export function checkBoundaries(
+  workflow: AgentFlowWorkflow,
+  registry: AgentFlowSessionProviderRegistry,
+  pin: unknown
+) {
+  const runtime = runtimes.get(registry);
+  const live = pin !== undefined;
+  const groups = new Set<string>();
+  function scan(steps: AgentFlowWorkflowStep[], nested = false) {
+    for (const step of steps) {
+      if (!record(step)) continue;
+      const type = String(step.type).trim();
+      if (live && record(step.on_failure) && step.on_failure.route_to)
+        throw new Error("Guarded workflows cannot invoke recovery adapters.");
+      if (type === "external_action") {
+        if (!live || nested) throw new Error("External actions require --live and top-level execution.");
+        const t = runtime?.targets[String(step.integration)];
+        if (!runtime || !t || t.driver === "isolated" || !ready(t, runtime.env))
+          throw new Error("Integration unavailable: " + step.integration);
+        if (t.driver === "github.deploy") {
+          const producer = steps.find(
+            (s) => s.type === "external_action" && Array.isArray(step.artifacts) && s.output === step.artifacts[0]
+          );
+          const verifier = runtime.targets[String(producer?.integration)];
+          if (
+            !producer ||
+            verifier?.driver !== "program" ||
+            !verifier.settings.environment ||
+            verifier.settings.environment !== t.settings.from_environment
+          )
+            throw new Error("Deployment requires a configured environment verifier receipt.");
+        }
+        if (t.driver === "github.merge") {
+          const consent = steps.find((s) => s.id === step.staging_consent);
+          if (
+            consent?.type !== "approval" ||
+            consent.reviewer !== "human" ||
+            consent.id === step.approval ||
+            consent.on_approve !== step.approval ||
+            JSON.stringify(consent.artifacts) !== JSON.stringify(step.artifacts)
+          )
+            throw new Error("Merge requires separate pre-merge staging consent on the PR evidence.");
+        }
+        const gate = steps.find((s) => s.id === step.approval);
+        if (
+          !gate ||
+          gate.type !== "approval" ||
+          gate.reviewer !== "human" ||
+          gate.on_approve !== step.id ||
+          steps.filter((s) => s.type === "external_action" && s.approval === gate.id).length !== 1 ||
+          !Array.isArray(gate.artifacts) ||
+          JSON.stringify(gate.artifacts) !== JSON.stringify(step.artifacts)
+        )
+          throw new Error("Each external action needs its own human approval over the same ordered artifacts.");
+      }
+      if (live && ["workflow", "command", "mcp_call", "artifact_transform"].includes(type))
+        throw new Error("Guarded runs cannot execute unrestricted command, MCP, transform or child workflow steps.");
+      for (const field of ["body", "steps", "branches"]) {
+        const children = step[field];
+        if (!Array.isArray(children)) continue;
+        if (type === "parallel")
+          for (const member of children as AgentFlowWorkflowStep[])
+            if (record(member) && member.type === "review") groups.add(String(member.reviewer).trim());
+        scan(children as AgentFlowWorkflowStep[], true);
+      }
+    }
+  }
+  scan(workflow.steps);
+  if (live && (!runtime || pin !== hash(runtime.targets) || workflow.notify?.length))
+    throw new Error("Integration bindings changed or workflow enables unguarded notifications.");
+  for (const [name, session] of Object.entries(workflow.sessions ?? {})) {
+    if ((!live && !groups.has(name)) || !record(session)) continue;
+    const alias = String(session.provider);
+    const descriptor = registry.describe(alias);
+    if (
+      (!live && descriptor?.kind === "fixture") ||
+      isolated.has(registry.get(alias)!) ||
+      ["openai-compatible", "openai-responses", "anthropic-messages"].includes(descriptor?.driver ?? "")
+    )
+      continue;
+    throw new Error("Guarded models need an artifact-only HTTP provider or installer isolation program: " + alias);
+  }
+}
+
+function proposal(
+  store: AgentFlowRunStateStore,
+  runId: string,
+  step: AgentFlowWorkflowStep,
+  registry: AgentFlowSessionProviderRegistry
+) {
+  const runtime = runtimes.get(registry)!;
+  const target = runtime.targets[String(step.integration)]!;
+  let total = 0;
+  const inputs = (step.artifacts as string[]).map((path) => {
+    const { artifact, content } = store.readArtifact(runId, path, { maxBytes: 2_097_152 });
+    if ((total += content.byteLength) > 4_194_304) throw new Error("External action input limit exceeded.");
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(content);
+    if (!artifact.checksum || redactAgentFlowSensitiveText(text) !== text)
+      throw new Error("Unsafe or unverified action evidence.");
+    if (target.driver === "github.deploy" && path === (step.artifacts as string[])[0]) {
+      const workflow = store.getRun(runId)!.context.workflow as unknown as AgentFlowWorkflow;
+      const producer = workflow.steps.find((s) => s.type === "external_action" && s.output === path);
+      if (artifact.kind !== "action_receipt" || artifact.producerStepId !== producer?.id)
+        throw new Error("Expected original environment verification receipt.");
+    }
+    return { path, checksum: artifact.checksum, text };
+  });
+  const digest = hash([store.repoRoot, runId, step.id, target, inputs]);
+  const summary = JSON.stringify(
+    {
+      action: step.id,
+      driver: target.driver,
+      destination: target.settings,
+      endpoint: target.endpoint,
+      program: target.program,
+      digest
+    },
+    null,
+    2
+  );
+  return { target, inputs, digest, summary, token: target.token_env ? runtime.env[target.token_env] : undefined };
+}
+
+export function describeAction(
+  store: AgentFlowRunStateStore,
+  runId: string,
+  workflow: AgentFlowWorkflow,
+  gate: AgentFlowWorkflowStep,
+  registry: AgentFlowSessionProviderRegistry
+) {
+  const step = workflow.steps.find(
+    (s) => s.type === "external_action" && (s.approval === gate.id || s.staging_consent === gate.id)
+  );
+  if (!step) return gate;
+  const { summary } = proposal(store, runId, step, registry);
+  return { ...gate, message: String(gate.message ?? "Approve external action?") + "\n" + summary };
+}
+
+export class UncertainDelivery extends Error {}
+export async function executeExternal(
+  store: AgentFlowRunStateStore,
+  runId: string,
+  step: AgentFlowWorkflowStep,
+  registry: AgentFlowSessionProviderRegistry
+): Promise<AgentFlowRunStateValue> {
+  const { target, inputs, digest, summary, token } = proposal(store, runId, step, registry);
+  const approvals = store.listApprovals(runId);
+  if (target.driver === "github.merge") {
+    const staging = approvals.filter((a) => a.stepId === step.staging_consent).at(-1);
+    if (
+      staging?.status !== "approved" ||
+      staging.requestedBy !== "human" ||
+      !String(staging.context.message).endsWith(summary)
+    )
+      throw new Error("Staging consent is missing or stale.");
+  }
+  const gate = approvals.filter((a) => a.stepId === step.approval).at(-1);
+  if (gate?.status !== "approved" || gate.requestedBy !== "human" || !String(gate.context.message).endsWith(summary))
+    throw new Error("No matching human approval for this exact operation.");
+  const key = "external:" + hash([step.id, gate.id]);
+  if (latestStaleApprovalStepIds(store, runId).length)
+    throw new Error("Refresh stale approvals before external actions.");
+  const existing = store.receipt(runId, key);
+  if (existing?.status === "completed") return JSON.parse(existing.result!);
+  const controller = new AbortController();
+  const stop = () => store.runLockInterruption() || store.getRun(runId)?.status !== "running";
+  if (stop()) throw new Error("Executor stopped.");
+  let dispatched = !!existing;
+  const beforeDispatch = () => {
+    if (
+      dispatched ||
+      stop() ||
+      latestStaleApprovalStepIds(store, runId).length ||
+      proposal(store, runId, step, registry).digest !== digest
+    )
+      throw new Error("Delivery interrupted or evidence changed.");
+    store.beginReceipt(runId, key, String(step.id));
+    dispatched = true;
+  };
+  const timer = setInterval(() => {
+    if (stop()) controller.abort();
+  }, 100);
+  try {
+    const result = await deliver({
+      target,
+      inputs,
+      digest,
+      token,
+      root: store.repoRoot,
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(600_000)]),
+      reconcile: !!existing,
+      beforeDispatch
+    });
+    if (stop()) throw new Error("Execution interrupted.");
+    const json = JSON.stringify(result);
+    if (redactAgentFlowSensitiveText(json) !== json) throw new Error("Sensitive receipt.");
+    store.finishReceipt(runId, key, "completed", json);
+    return result;
+  } catch {
+    if (!dispatched)
+      throw new UncertainDelivery(
+        "Preflight did not pass. No dispatch attempted. Recheck configuration, revision and required reviews before resuming."
+      );
+    if (!store.runLockInterruption()) store.finishReceipt(runId, key, "uncertain");
+    throw new UncertainDelivery(
+      "Delivery unconfirmed. Reconcile with the destination before continuing. Resume only checks existing delivery."
+    );
+  } finally {
+    clearInterval(timer);
+  }
+}

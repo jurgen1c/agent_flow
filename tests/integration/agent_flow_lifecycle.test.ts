@@ -105,10 +105,10 @@ describe("Agent Flow run lifecycle", () => {
       workflow,
       parentRunId: "cancel-race-parent"
     });
-    const listRuns = store.listRuns.bind(store);
+    const childRunIds = store.childRunIds.bind(store);
     let settleAfterSnapshot = true;
-    store.listRuns = (() => {
-      const runs = listRuns();
+    store.childRunIds = ((parentId: string) => {
+      const runs = childRunIds(parentId);
       if (settleAfterSnapshot) {
         settleAfterSnapshot = false;
         store.transitionRunWithEvent("cancel-race-settled", {
@@ -118,7 +118,7 @@ describe("Agent Flow run lifecycle", () => {
         });
       }
       return runs;
-    }) as typeof store.listRuns;
+    }) as typeof store.childRunIds;
 
     expect(transitionAgentFlowLifecycleRun(store, "cancel-race-parent", "cancel"))
       .toMatchObject({ run: { status: "cancelled" } });

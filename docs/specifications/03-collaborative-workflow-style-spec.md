@@ -114,7 +114,7 @@ Collaborative workflows use normal step types plus these collaboration patterns:
 
 | Pattern | Purpose |
 |---|---|
-| `handoff` | Transfer artifact ownership/context |
+| `handoff` | Deliver checksummed artifacts to a session |
 | `consult` | Ask bounded advice from another session |
 | `review` | Formal review of artifacts or diff |
 | `challenge` | Reviewer asks implementer for rationale |
@@ -350,8 +350,9 @@ Rules:
 3. If scopes overlap, workflow validation fails unless `allow_overlap: true` and a non-empty conflict policy is set.
 4. Read-only advisory sessions may run in parallel without file scopes.
 
-This contract validates safe declarations. It does not add a concurrent runtime
-scheduler or automatically apply a declared conflict policy. Fixture simulation
+The executor supports direct read-only review groups with a shared input list,
+distinct output paths and fresh sessions. Writer declarations remain available
+for simulation. Fixture simulation
 continues to collect branch diagnostics and reports conflicting artifact values
 as unresolved.
 

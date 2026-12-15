@@ -1,0 +1,406 @@
+import fs from "node:fs";
+import path from "node:path";
+import { AgentFlowRunStateError, normalizeAgentFlowArtifactPath, type AgentFlowRunRecord, type AgentFlowRunStateValue } from "./run_state";
+import { parseAgentFlowSimulationFixture } from "./simulation";
+import type { AgentFlowWorkflow, AgentFlowWorkflowStep } from "./workflow";
+import { createAgentFlowFixtureSessionProvider, type AgentFlowSessionProviderResponse } from "./session_request";
+import { createAgentFlowConfiguredProviderRegistry } from "./provider_drivers";
+import { loadAgentFlowProviderCatalog } from "./provider_config";
+import { createAgentFlowWorkflowRegistry, createAgentFlowWorkflowRegistryFromSnapshot, type AgentFlowWorkflowRegistry } from "./recovery";
+import { collectAgentFlowReviewCycleStepIds, parseAgentFlowDisagreementPolicy, type AgentFlowDisagreementDecision } from "./disagreement";
+
+interface ResolutionError { exitCode: number; stderr?: string }
+
+export interface ResumeOptions {
+  cwd?: string;
+  homeDir?: string;
+  env?: Readonly<Record<string, string | undefined>>;
+  fixturePath?: string;
+  configPath?: string;
+}
+
+export function resolveResumeRuntime(run: AgentFlowRunRecord, options: ResumeOptions) {
+  const runId = run.id;
+  const workflow = run.context.workflow;
+  const persistedFixturePath = typeof run.context.cliFixturePath === "string"
+    ? run.context.cliFixturePath
+    : undefined;
+  const fixturePath = options.fixturePath ?? persistedFixturePath;
+  if (run.context.livePin !== undefined && fixturePath !== undefined) return { exitCode: 2, stderr: "Live runs cannot use fixtures." };
+  const fixture = fixturePath === undefined ? null : readRunFixture(fixturePath, options.cwd);
+  if (fixture !== null && "exitCode" in fixture) return fixture;
+  const persistedWorkflow = workflow as unknown as AgentFlowWorkflow;
+  const workflowRegistryName = typeof run.context.workflowRegistryName === "string"
+    && run.context.workflowRegistryName.trim().length > 0
+    ? run.context.workflowRegistryName.trim()
+    : persistedWorkflow.name;
+  const workflows = reachableWorkflowRegistry(
+    createAgentFlowWorkflowRegistryFromSnapshot(
+      run.context.workflowRegistry ?? { [workflowRegistryName]: persistedWorkflow } as unknown as AgentFlowRunStateValue
+    ),
+    workflowRegistryName
+  );
+  const registeredWorkflows = workflows.names().map((name) => workflows.get(name)!);
+  const directMcp = registeredWorkflows.flatMap((registeredWorkflow) =>
+    collectWorkflowSteps(registeredWorkflow.steps).map((step) => ({ workflow: registeredWorkflow, step }))
+  ).find(({ step }) => String(step.type ?? "").trim() === "mcp_call"
+    && (step.via === undefined || String(step.via).trim() === "direct"));
+  if (directMcp !== undefined) {
+    return {
+      exitCode: 1,
+      stderr: `Stock Agent Flow CLI cannot execute direct MCP step ${String(directMcp.step.id)} in workflow ${directMcp.workflow.name}; use via: codex with a named Codex session or run through a host that registers MCP adapters.`
+    };
+  }
+  if (fixture !== null) {
+    const sessionRequestSteps = workflows.names().flatMap((registryName) => {
+      const registeredWorkflow = workflows.get(registryName)!;
+      return collectSessionRequestSteps(registeredWorkflow.steps)
+        .map((step) => ({ registryName, workflow: registeredWorkflow, step }));
+    });
+    const duplicateFixtureStep = duplicateFixtureSessionStep(sessionRequestSteps);
+    if (duplicateFixtureStep !== undefined) {
+      return {
+        exitCode: 2,
+        stderr: `Run fixture step ID ${JSON.stringify(duplicateFixtureStep.stepId)} is used by multiple reachable workflows (${duplicateFixtureStep.workflows.join(", ")}); fixture-backed session step IDs must be unique across the reachable workflow registry.`
+      };
+    }
+    const unsupportedOutputStep = sessionRequestSteps.find(({ workflow: registeredWorkflow, step }) =>
+      fixture.arrayOutputSteps.has(String(step.id ?? "").trim())
+      && providerForSessionRequestStep(registeredWorkflow, step) === "fixture"
+    );
+    if (unsupportedOutputStep !== undefined) {
+      return {
+        exitCode: 2,
+        stderr: `Run fixture step ${String(unsupportedOutputStep.step.id).trim()}.outputs must be an object with materializable output values; array-form outputs are simulation-only.`
+      };
+    }
+  }
+  const usesFixtureProvider = registeredWorkflows.some((registeredWorkflow) =>
+    collectRequiredWorkflowProviders(registeredWorkflow).includes("fixture")
+  );
+  const pinnedOverrides = persistedProviderOverrides(run.context.providerBindings, runId);
+  const catalog = loadAgentFlowProviderCatalog({
+    cwd: options.cwd,
+    env: options.env,
+    homeDir: options.homeDir,
+    ...(options.configPath === undefined ? {} : { configPath: options.configPath }),
+    overrides: pinnedOverrides,
+    aliases: pinnedOverrides.map((override) => override.slice(0, override.indexOf("=")))
+  });
+  const providers = createAgentFlowConfiguredProviderRegistry(catalog, { env: options.env });
+  if (fixture !== null) {
+    providers.register("fixture", createAgentFlowFixtureSessionProvider(
+      fixture.responses,
+      fixture.outcomes,
+      fixture.disagreements
+    ));
+  }
+  return { providers, workflows, persistedWorkflow, usesFixtureProvider };
+}
+
+export function persistedProviderOverrides(
+  value: AgentFlowRunStateValue | undefined,
+  runId: string
+): string[] {
+  if (value === undefined) return [];
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new AgentFlowRunStateError(
+      `Agent Flow run ${runId} has invalid pinned provider configuration.`,
+      "AGENT_FLOW_PROVIDER_CONFIG_STATE"
+    );
+  }
+  return Object.entries(value).sort(([left], [right]) => left.localeCompare(right)).map(([alias, binding]) => {
+    if (binding === null || typeof binding !== "object" || Array.isArray(binding)
+        || typeof binding.target !== "string") {
+      throw new AgentFlowRunStateError(
+        `Agent Flow run ${runId} has invalid pinned provider configuration for alias ${JSON.stringify(alias)}.`,
+        "AGENT_FLOW_PROVIDER_CONFIG_STATE"
+      );
+    }
+    return `${alias}=${binding.target}`;
+  });
+}
+
+export function readRunFixture(
+  fixturePath: string,
+  cwd?: string
+): {
+  inputs: Record<string, AgentFlowRunStateValue>;
+  artifacts: Record<string, AgentFlowRunStateValue>;
+  responses: Record<string, AgentFlowSessionProviderResponse>;
+  outcomes: Record<string, "succeeded" | "failed" | Array<"succeeded" | "failed">>;
+  disagreements: Record<
+    string,
+    AgentFlowDisagreementDecision | "unresolved" | "failed"
+      | Array<AgentFlowDisagreementDecision | "unresolved" | "failed">
+  >;
+  arrayOutputSteps: Set<string>;
+} | ResolutionError {
+  const resolvedPath = cwd === undefined ? fixturePath : path.resolve(cwd, fixturePath);
+  let source: string;
+  try {
+    source = fs.readFileSync(resolvedPath, "utf8");
+  } catch (error) {
+    return { exitCode: 1, stderr: `Could not read Agent Flow run fixture ${fixturePath}: ${error instanceof Error ? error.message : String(error)}` };
+  }
+  const parsed = parseAgentFlowSimulationFixture(source);
+  if (!parsed.ok) return { exitCode: 2, stderr: `Could not parse Agent Flow run fixture ${fixturePath}: ${parsed.error}` };
+  const responses: Record<string, AgentFlowSessionProviderResponse> = {};
+  const outcomes: Record<string, "succeeded" | "failed" | Array<"succeeded" | "failed">> = {};
+  const disagreements: Record<
+    string,
+    AgentFlowDisagreementDecision | "unresolved" | "failed"
+      | Array<AgentFlowDisagreementDecision | "unresolved" | "failed">
+  > = {};
+  const arrayOutputSteps = new Set<string>();
+  for (const [stepId, fixture] of Object.entries(parsed.fixture.steps ?? {})) {
+    if (fixture.outcome !== undefined) outcomes[stepId] = fixture.outcome;
+    if (fixture.disagreement !== undefined) disagreements[stepId] = fixture.disagreement;
+    if (Array.isArray(fixture.outputs)) {
+      arrayOutputSteps.add(stepId);
+      continue;
+    }
+    if (fixture.outputs === undefined) continue;
+    const outputs: Record<string, string> = {};
+    for (const [declaredPath, value] of Object.entries(fixture.outputs)) {
+      let canonicalPath: string;
+      try {
+        canonicalPath = normalizeAgentFlowArtifactPath(declaredPath);
+      } catch (error) {
+        return { exitCode: 2, stderr: `Run fixture step ${stepId} output ${JSON.stringify(declaredPath)} is invalid: ${error instanceof Error ? error.message : String(error)}` };
+      }
+      if (Object.hasOwn(outputs, canonicalPath)) {
+        return { exitCode: 2, stderr: `Run fixture step ${stepId} output keys collide at canonical path ${canonicalPath}.` };
+      }
+      outputs[canonicalPath] = typeof value === "string" ? value : `${JSON.stringify(value)}\n`;
+    }
+    responses[stepId] = {
+      outputs
+    };
+  }
+  const artifacts: Record<string, AgentFlowRunStateValue> = {};
+  for (const [declaredPath, value] of Object.entries(parsed.fixture.artifacts ?? {})) {
+    let canonicalPath: string;
+    try {
+      canonicalPath = normalizeAgentFlowArtifactPath(declaredPath);
+    } catch (error) {
+      return { exitCode: 2, stderr: `Run fixture artifact ${JSON.stringify(declaredPath)} is invalid: ${error instanceof Error ? error.message : String(error)}` };
+    }
+    if (Object.hasOwn(artifacts, canonicalPath)) {
+      return { exitCode: 2, stderr: `Run fixture artifact keys collide at canonical path ${canonicalPath}.` };
+    }
+    artifacts[canonicalPath] = value as AgentFlowRunStateValue;
+  }
+  return {
+    inputs: (parsed.fixture.inputs ?? {}) as unknown as Record<string, AgentFlowRunStateValue>,
+    artifacts,
+    responses,
+    outcomes,
+    disagreements,
+    arrayOutputSteps
+  };
+}
+
+export function collectSessionRequestSteps(
+  steps: AgentFlowWorkflowStep[]
+): AgentFlowWorkflowStep[] {
+  const requests: AgentFlowWorkflowStep[] = [];
+  const visit = (step: AgentFlowWorkflowStep): void => {
+    if (typeof step.type === "string" && (
+      ["challenge", "consult", "review", "session_request"].includes(step.type.trim())
+      || (step.type.trim() === "approval" && String(step.reviewer ?? "").trim() !== "human")
+    )) requests.push(step);
+    for (const field of ["body", "steps", "branches"] as const) {
+      const nested = step[field];
+      if (!Array.isArray(nested)) continue;
+      for (const entry of nested) {
+        if (entry !== null && typeof entry === "object" && !Array.isArray(entry)) {
+          visit(entry as AgentFlowWorkflowStep);
+        }
+      }
+    }
+  };
+  steps.forEach(visit);
+  return requests;
+}
+
+export function collectRequiredWorkflowProviders(
+  workflow: AgentFlowWorkflow,
+  sessionRequestSteps = collectSessionRequestSteps(workflow.steps)
+): string[] {
+  const configuredSessionNames = [
+    ...sessionRequestSteps.map((step) => {
+      const type = typeof step.type === "string" ? step.type.trim() : "";
+      return type === "review" || type === "approval" ? step.reviewer
+        : type === "consult" || type === "challenge" ? step.to : step.session;
+    })
+      .filter((session): session is string => typeof session === "string"),
+    ...collectDisagreementResolverSessions(workflow, sessionRequestSteps),
+    ...collectRecoveryRouteSessions(workflow.steps)
+    , ...collectWorkflowSteps(workflow.steps)
+      .filter((step) => String(step.type ?? "").trim() === "mcp_call" && String(step.via ?? "direct").trim() === "codex")
+      .flatMap((step) => typeof step.session === "string" ? [step.session] : [])
+  ];
+  return configuredSessionNames
+    .map((session) => workflow.sessions?.[session.trim()])
+    .flatMap((session) => session !== null && typeof session === "object" && !Array.isArray(session)
+      ? [String((session as Record<string, unknown>).provider ?? "").trim()]
+      : []);
+}
+
+export function duplicateFixtureSessionStep(
+  entries: Array<{
+    registryName: string;
+    workflow: AgentFlowWorkflow;
+    step: AgentFlowWorkflowStep;
+  }>
+): { stepId: string; workflows: string[] } | undefined {
+  const workflowsByStep = new Map<string, Set<string>>();
+  for (const { registryName, workflow, step } of entries) {
+    if (!fixtureProviderHandlesSessionStep(workflow, step)) continue;
+    const stepId = String(step.id ?? "").trim();
+    if (stepId.length === 0) continue;
+    const workflows = workflowsByStep.get(stepId) ?? new Set<string>();
+    workflows.add(registryName);
+    workflowsByStep.set(stepId, workflows);
+  }
+  for (const [stepId, workflows] of [...workflowsByStep].sort(([left], [right]) => left.localeCompare(right))) {
+    if (workflows.size > 1) return { stepId, workflows: [...workflows].sort() };
+  }
+  return undefined;
+}
+
+function fixtureProviderHandlesSessionStep(
+  workflow: AgentFlowWorkflow,
+  step: AgentFlowWorkflowStep
+): boolean {
+  if (providerForSessionRequestStep(workflow, step) === "fixture") return true;
+  if (String(step.type ?? "").trim() !== "review") return false;
+  const stepId = String(step.id ?? "").trim();
+  if (!collectAgentFlowReviewCycleStepIds(workflow.steps).has(stepId)) return false;
+  const collaboration = workflow.collaboration;
+  if (collaboration === null || typeof collaboration !== "object" || Array.isArray(collaboration)
+      || collaboration.on_disagreement === undefined) return false;
+  const policy = parseAgentFlowDisagreementPolicy(collaboration.on_disagreement);
+  const resolver = policy.arbiter
+    ?? (policy.strategy === "owner_decides" ? String(step.subject ?? "").trim() : "");
+  if (resolver.length === 0) return false;
+  const session = workflow.sessions?.[resolver];
+  return session !== null && typeof session === "object" && !Array.isArray(session)
+    && String((session as Record<string, unknown>).provider ?? "").trim() === "fixture";
+}
+
+export function collectWorkflowSteps(
+  steps: AgentFlowWorkflowStep[]
+): AgentFlowWorkflowStep[] {
+  const collected: AgentFlowWorkflowStep[] = [];
+  const visit = (step: AgentFlowWorkflowStep): void => {
+    collected.push(step);
+    for (const field of ["body", "steps", "branches"] as const) {
+      const nested = step[field];
+      if (!Array.isArray(nested)) continue;
+      for (const candidate of nested) {
+        if (candidate !== null && typeof candidate === "object" && !Array.isArray(candidate)) {
+          visit(candidate as AgentFlowWorkflowStep);
+        }
+      }
+    }
+  };
+  steps.forEach(visit);
+  return collected;
+}
+
+export function reachableWorkflowRegistry(
+  available: AgentFlowWorkflowRegistry,
+  entryName: string
+): AgentFlowWorkflowRegistry {
+  const reachable = createAgentFlowWorkflowRegistry();
+  const visit = (name: string): void => {
+    if (reachable.get(name) !== undefined) return;
+    const workflow = available.get(name);
+    if (workflow === undefined) throw new Error(`Referenced workflow ${name} is not registered.`);
+    reachable.register(name, workflow);
+    for (const referenced of referencedWorkflowNames(workflow.steps)) visit(referenced);
+  };
+  visit(entryName);
+  return reachable;
+}
+
+function referencedWorkflowNames(
+  steps: AgentFlowWorkflowStep[]
+): string[] {
+  const names = new Set<string>();
+  for (const step of collectWorkflowSteps(steps)) {
+    if (String(step.type ?? "").trim() === "workflow" && typeof step.workflow === "string"
+        && step.workflow.trim().length > 0) {
+      names.add(step.workflow.trim());
+    }
+    const onFailure = step.on_failure;
+    if (onFailure === null || typeof onFailure !== "object" || Array.isArray(onFailure)) continue;
+    const route = onFailure.route_to;
+    if (route === null || typeof route !== "object" || Array.isArray(route)) continue;
+    if (typeof route.workflow === "string" && route.workflow.trim().length > 0) {
+      names.add(route.workflow.trim());
+    }
+  }
+  return [...names].sort();
+}
+
+export function providerForSessionRequestStep(
+  workflow: AgentFlowWorkflow,
+  step: AgentFlowWorkflowStep
+): string | undefined {
+  const type = typeof step.type === "string" ? step.type.trim() : "";
+  const sessionName = type === "review" || type === "approval" ? step.reviewer
+    : type === "consult" || type === "challenge" ? step.to : step.session;
+  if (typeof sessionName !== "string") return undefined;
+  const session = workflow.sessions?.[sessionName.trim()];
+  if (session === null || typeof session !== "object" || Array.isArray(session)) return undefined;
+  const provider = (session as Record<string, unknown>).provider;
+  return typeof provider === "string" ? provider.trim() : undefined;
+}
+
+function collectDisagreementResolverSessions(
+  workflow: AgentFlowWorkflow,
+  sessionRequestSteps: AgentFlowWorkflowStep[]
+): string[] {
+  const collaboration = workflow.collaboration;
+  if (collaboration === null || typeof collaboration !== "object" || Array.isArray(collaboration)
+      || collaboration.on_disagreement === undefined) return [];
+  const policy = parseAgentFlowDisagreementPolicy(collaboration.on_disagreement);
+  if (policy.arbiter !== undefined) return [policy.arbiter];
+  if (policy.strategy !== "owner_decides") return [];
+  const reviewCycleIds = collectAgentFlowReviewCycleStepIds(workflow.steps);
+  return sessionRequestSteps
+    .filter((step) => typeof step.type === "string" && step.type.trim() === "review"
+      && reviewCycleIds.has(String(step.id ?? "").trim()))
+    .map((step) => String(step.subject ?? "").trim())
+    .filter((session) => session.length > 0);
+}
+
+function collectRecoveryRouteSessions(
+  steps: AgentFlowWorkflowStep[]
+): string[] {
+  const sessions: string[] = [];
+  const visit = (step: AgentFlowWorkflowStep): void => {
+    const onFailure = step.on_failure;
+    if (onFailure !== null && typeof onFailure === "object" && !Array.isArray(onFailure)) {
+      const route = (onFailure as Record<string, unknown>).route_to;
+      if (route !== null && typeof route === "object" && !Array.isArray(route)) {
+        const session = (route as Record<string, unknown>).session;
+        if (typeof session === "string" && session.trim().length > 0) sessions.push(session.trim());
+      }
+    }
+    for (const field of ["body", "steps", "branches"] as const) {
+      const nested = step[field];
+      if (!Array.isArray(nested)) continue;
+      for (const entry of nested) {
+        if (entry !== null && typeof entry === "object" && !Array.isArray(entry)) {
+          visit(entry as AgentFlowWorkflowStep);
+        }
+      }
+    }
+  };
+  steps.forEach(visit);
+  return sessions;
+}

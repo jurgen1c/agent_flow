@@ -148,6 +148,8 @@
         "body": { "type": "array", "items": { "$ref": "#/$defs/step" } },
         "steps": { "type": "array", "items": { "$ref": "#/$defs/step" } },
         "branches": { "type": "array", "items": { "$ref": "#/$defs/step" } },
+        "max_concurrency": { "type": "integer", "minimum": 1 },
+        "focus": { "type": "string", "minLength": 1 },
         "allow_overlap": { "type": "boolean" },
         "conflict_policy": {
           "oneOf": [
@@ -159,6 +161,20 @@
         "codex": { "$ref": "#/$defs/codexOptions" }
       },
       "allOf": [
+        {
+          "if": { "properties": { "type": { "const": "handoff" } }, "required": ["type"] },
+          "then": { "required": ["from", "to", "artifacts"], "properties": {
+            "artifacts": { "type": "array", "minItems": 1, "items": { "type": "string" } }
+          } }
+        },
+        {
+          "if": { "properties": { "type": { "const": "external_action" } }, "required": ["type"] },
+          "then": { "required": ["integration", "approval", "artifacts"], "properties": {
+            "integration": { "type": "string", "minLength": 1 },
+            "approval": { "type": "string", "minLength": 1 },
+            "artifacts": { "type": "array", "minItems": 1, "items": { "type": "string" } }
+          } }
+        },
         {
           "if": { "properties": { "type": { "const": "approval" } }, "required": ["type"] },
           "then": { "$ref": "#/$defs/approvalStep" }
@@ -273,7 +289,8 @@
       "allOf": [
         {
           "if": { "properties": { "reviewer": { "const": "human" } }, "required": ["reviewer"] },
-          "then": { "properties": { "on_failure": false } }
+          "then": { "properties": { "on_failure": false, "require_change_reason": { "type": "boolean" } } },
+          "else": { "properties": { "require_change_reason": false } }
         }
       ]
     },

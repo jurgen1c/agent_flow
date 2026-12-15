@@ -9,6 +9,21 @@
     "prompts": { "type": "string" },
     "templates": { "type": "string" },
     "runs": { "type": "string" },
+    "integrations": { "type": "object", "additionalProperties": { "type": "string", "minLength": 1 } },
+    "integration_targets": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object", "required": ["driver"], "additionalProperties": false,
+        "properties": {
+          "driver": { "enum": ["isolated", "workspace", "program", "github.pr", "github.merge", "github.deploy", "jira.create", "jira.comment", "jira.update", "slack", "gmail", "calendar"] },
+          "program": { "type": "string", "minLength": 1 },
+          "reconcile_program": { "type": "string", "minLength": 1 },
+          "endpoint": { "type": "string", "pattern": "^https://" },
+          "token_env": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
+          "settings": { "type": "object", "additionalProperties": { "type": "string" } }
+        }
+      }
+    },
     "targets": {
       "type": "object",
       "propertyNames": { "pattern": "^(?!__proto__$|prototype$|constructor$)[^\\s=\\u0000-\\u001F\\u007F-\\u009F]+$" },

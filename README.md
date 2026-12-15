@@ -4,9 +4,41 @@ Agent Flow is a standalone, persistent workflow runtime and CLI for
 policy-aware agent pipelines.
 
 It validates and simulates workflow YAML, runs command, MCP, session-request,
-formal review, approval, decision-record, condition, and artifact-transform
+formal review, approval, decision-record, condition, bounded loop, and artifact-transform
 steps, persists lifecycle state in SQLite, and records artifacts, failures,
 notifications, and retention outcomes.
+
+## Inspect a run
+
+Run `agent-flow inspect` in a repository and open the private URL it prints.
+The default view is read-only. Use `agent-flow inspect --actions` when you
+intend to respond to a request, pause, resume, or cancel work. Keep the
+process running during execution. Anyone with the URL can use its permissions.
+
+To try human review from this checkout after installing dependencies, run
+
+```sh
+bun run build
+node dist/agent-flow.js run examples/workflows/dev-flow.yml --id dev-demo --fixture examples/fixtures/dev-flow/offline.json
+node dist/agent-flow.js inspect --actions --port 0
+```
+
+The run deliberately pauses with exit code 3. Open **Needs review**, select
+**dev-demo** and approve the plan. Inspect the diff, test cases and two
+independent reviews. Try **Request changes** with a note asking for historical
+report coverage. The engineer receives the note in `approvals/developer.json`.
+Review the revised evidence and decide separately on staging and production.
+
+The [development rehearsal](examples/workflows/dev-flow.yml) uses canned
+responses, test results and environment checklists. No model, ticket service,
+deployment or messaging system is contacted. Reviewers run concurrently with
+separate sessions. The example allows two revisions and asks for human
+judgment on review findings. Its fixture supplies the ticket and checklists,
+so lint reports those external inputs and the workflow length. Use a new run
+ID for another rehearsal.
+
+For a configurable workflow with real checks and individually approved actions,
+see [Live Dev Flow](docs/dev-flow.md). Each inspector serves one repository.
 
 ## Install
 
@@ -300,8 +332,25 @@ fresh attempt is required before workflow completion or a `can_merge` session.
 Decision-record steps publish durable JSON under `decision-records/` by
 default, validate every referenced artifact at execution time, and are exempt
 from default retention deletion.
+A `loop` executes its body before evaluating `until`. Set a positive
+`max_iterations`, `max_duration_seconds`, or `max_duration_minutes`.
+Without `until`, an iteration count runs exactly that many passes. Reaching
+the deadline or exhausting the count with an unmet condition fails the run.
+`every_seconds` waits between passes. Deadlines are checked at step boundaries
+and while waiting. Set individual command timeouts to limit in-flight work.
+A human pause preserves the iteration and consumes wall-clock time.
+A body result of `continue` ends that pass. Ordinary attempt budgets
+still apply across iterations.
+
+`parallel` executes independent read-only reviews over the same evidence.
+`max_concurrency` defaults to two. Each session starts fresh and writes a
+distinct result. A branch failure prevents publication of the entire group.
+`handoff` delivers checksummed artifacts to the named recipient's next model
+request without transferring authority. Other parallel shapes remain
+simulation-only. Execution checks referenced workflows before starting commands.
+
 Collaborative `parallel` steps must declare `strategy: fail_fast`. Read-only
-sessions may share scopes, while writers need non-overlapping effective
+sessions may share scopes. Simulation of writers requires non-overlapping effective
 `file_scope` declarations unless `allow_overlap: true` and a non-empty
 `conflict_policy` explicitly authorize reconciliation.
 Collaborative review loops declare both `max_review_cycles` and an

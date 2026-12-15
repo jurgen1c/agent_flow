@@ -1,3 +1,4 @@
+import { integrationTargets, type Targets } from "./integrations";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -43,6 +44,7 @@ export interface AgentFlowResolvedProviderBinding extends AgentFlowProviderAlias
 }
 
 export interface AgentFlowProviderCatalog {
+  integrations?: Targets;
   globalConfigPath: string;
   repoConfigPath: string;
   targets: Readonly<Record<string, AgentFlowConfiguredTarget>>;
@@ -79,7 +81,7 @@ const TARGET_FIELDS = new Set([
   "kind", "driver", "model", "enabled", "base_url", "api_key_env", "max_output_tokens",
   "profile", "reasoning_effort"
 ]);
-const ROOT_FIELDS = new Set(["version", "workflows", "prompts", "templates", "runs", "targets", "providers"]);
+const ROOT_FIELDS = new Set(["version", "workflows", "prompts", "templates", "runs", "targets", "providers", "integration_targets", "integrations"]);
 const ALIAS_FIELDS = new Set(["kind", "target"]);
 const RESERVED_ALIASES = new Set(["fixture", "local", "frontier", "codex"]);
 const RESERVED_OBJECT_NAMES = new Set(["__proto__", "prototype", "constructor"]);
@@ -118,8 +120,11 @@ export function loadAgentFlowProviderCatalog(
   const selectedAliases = options.aliases === undefined
     ? Object.keys(providers)
     : [...new Set([...options.aliases, ...Object.keys(overrides)])];
-  const needsTargets = options.aliases === undefined || selectedAliases.length > 0;
+  if (repository?.integration_targets !== undefined) throw new Error("Integration targets belong in global config.");
+  const needsTargets = repository?.integrations !== undefined || options.aliases === undefined || selectedAliases.length > 0;
   const global = needsTargets ? readConfig(globalConfigPath, "global", globalConfigRequired) : undefined;
+  if (global?.integrations !== undefined) throw new Error("Integration aliases belong in repository config.");
+  const integrations = integrationTargets(global?.integration_targets,repository?.integrations);
   const targets = parseTargets(global, globalConfigPath);
   if (global !== undefined && Object.hasOwn(global, "providers")) {
     throw configError(globalConfigPath, "providers", "Provider aliases belong in the repository .agent-flow.yml file.");
@@ -154,6 +159,7 @@ export function loadAgentFlowProviderCatalog(
   return Object.freeze({
     globalConfigPath,
     repoConfigPath,
+    ...(Object.keys(integrations).length ? { integrations } : {}),
     targets: Object.freeze(targets),
     providers: Object.freeze(providers),
     bindings: Object.freeze(bindings)

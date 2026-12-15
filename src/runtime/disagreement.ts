@@ -227,6 +227,16 @@ function collectReviewCycleGraph(steps: AgentFlowWorkflowStep[]): {
     if (next !== undefined && locations.has(next)) graph.get(id)!.add(next);
   }
 
+  for (const [id, location] of locations) {
+    const group = location.steps[location.index]!;
+    const members = group.steps ?? group.branches;
+    if (group.type !== "parallel" || !Array.isArray(members) ||
+        !members.every(member => isRecord(member) && member.type === "review")) continue;
+    const after = graph.get(id)!;
+    const children = members as AgentFlowWorkflowStep[];
+    graph.set(id, new Set(children.map(member => String(member.id))));
+    for (const member of children) graph.set(String(member.id), new Set(after));
+  }
   const reviewIds = [...locations]
     .filter(([, location]) => nonEmptyString(location.steps[location.index]?.type) === "review")
     .map(([id]) => id);

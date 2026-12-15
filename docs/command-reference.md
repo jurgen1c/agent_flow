@@ -14,6 +14,8 @@ for a future runtime surface and is not active.
 | `agent-flow skills install --destination agents` | Install skills under the current repository's `.agents/skills/`. Existing skill directories are not replaced. |
 | `agent-flow skills install --destination codex` | Install skills under `$CODEX_HOME/skills`, falling back to `~/.codex/skills`. Existing skill directories are not replaced. |
 | `agent-flow config validate [--config <file>]` | Validate global targets, repository aliases, kinds, endpoints, and references without contacting a model. |
+| `agent-flow integrations list [--config <file>]` | Show active repository aliases and drivers. |
+| `agent-flow integrations doctor [--config <file>]` | Check installer programs and credential variables without dispatching anything. |
 | `agent-flow providers list [--config <file>]` | Print the redacted resolved alias-to-target catalog. |
 | `agent-flow providers doctor [--config <file>]` | Check credential environment variables and target readiness without generating model output. |
 | `agent-flow validate <workflow>` | Validate YAML structure, references, policies, and safety constraints. |
@@ -29,9 +31,12 @@ lifecycle commands.
 
 | Command | Purpose |
 |---|---|
+| `agent-flow run <workflow> --id <run-id> --live [--config <file>]` | Enable [individually approved actions](dev-flow.md) for a new run. |
 | `agent-flow run <workflow> --id <run-id> [--fixture <file>] [--input-file <json>] [--input <key=value>]... [--config <file>] [--provider <alias=target>]...` | Create or reuse a persistent run, merge validated inputs, load configured providers, and execute supported steps. Input and provider flags are repeatable; provider overrides are new-run only. |
 | `agent-flow run <workflow> --id <run-id> [--profile <name>] [--model <name>] [--reasoning-effort <level>]` | Start a run with optional Codex overrides. The selected values are persisted and reused when the run resumes. |
-| `agent-flow resume <run-id> --outcome <choice> [--fixture <file>] [--config <file>]` | Continue a paused approval or other choice-based interaction, or settle/resume a linked child workflow, after verifying pinned provider bindings. |
+| `agent-flow inspect [--port <0-65535>] [--actions] [--config <file>]` | Open a loopback inspector. Port 0 selects an available port. Controls require `--actions`. |
+| `agent-flow resume <run-id>` | Use the guarded continuation for an ordinary pause. A successful `then: pause` continues at the following step. |
+| `agent-flow resume <run-id> --outcome <choice> [--reason <text>] [--fixture <file>] [--config <file>]` | Provide a decision and optional note for a paused approval or gate, or settle/resume a linked child workflow, after verifying pinned provider bindings. |
 | `agent-flow resume <run-id> --answer <value> [--fixture <file>] [--config <file>]` | Continue a paused input request after verifying pinned provider bindings. JSON scalar, array, and object values are parsed; other input remains text. |
 | `agent-flow resume <run-id> --reset-session <session-name> [--fixture <file>] [--config <file>]` | Explicitly discard a missing native CLI session ID and retry the waiting step in a fresh Codex or Claude session. |
 | `agent-flow inject <run-id> <session-name> <context>` | Persist additional context for an active recovery session and mark it dirty for rerun. |

@@ -10,7 +10,8 @@ import {
   buildAgentFlowRunInspectionOverview,
   buildAgentFlowRunInspectionPage,
   buildAgentFlowRunInspectionState,
-  listAgentFlowRunInspectionSummaries
+  inspectionGraph,
+  inspectionPreview
 } from "./run_inspection";
 import type { AgentFlowRunInspectionSection } from "./run_inspection";
 import {
@@ -24,6 +25,7 @@ import {
   AgentFlowRunActionError,
   buildAgentFlowRunActionSnapshot,
   executeAgentFlowRunAction,
+  resolveActionProviders,
   type AgentFlowRunAction,
   type AgentFlowRunActionRuntime
 } from "./run_actions";
@@ -44,6 +46,8 @@ const AGENT_FLOW_ACTION_CONFLICT_CODES = new Set([
   "AGENT_FLOW_ARTIFACT_STALE",
   "AGENT_FLOW_ARTIFACT_UNAVAILABLE",
   "AGENT_FLOW_CONCURRENT_MUTATION",
+  "AGENT_FLOW_EXECUTION_UNSUPPORTED",
+  "AGENT_FLOW_PROVIDER_CONFIG_DRIFT",
   "AGENT_FLOW_GATE_OUTCOME_INVALID",
   "AGENT_FLOW_GATE_OUTCOME_REQUIRED",
   "AGENT_FLOW_INPUT_ANSWER_REQUIRED",
@@ -63,6 +67,7 @@ export interface AgentFlowRunInspectionApiOptions {
   host?: string;
   port?: number;
   token?: string;
+  readOnly?: boolean;
   actionRuntime?: AgentFlowRunActionRuntime;
 }
 
@@ -99,6 +104,7 @@ export async function startAgentFlowRunInspectionApi(
     cwd: inspectionTarget.repoRoot,
     databasePath: inspectionTarget.databasePath,
     token,
+    readOnly: options.readOnly,
     actionRuntime: options.actionRuntime
   };
   const server = http.createServer((request, response) => {
@@ -136,6 +142,7 @@ async function handleInspectionRequest(
     cwd?: string;
     databasePath?: string;
     token: string;
+    readOnly?: boolean;
     actionRuntime?: AgentFlowRunActionRuntime;
   }
 ): Promise<void> {
@@ -151,26 +158,62 @@ async function handleInspectionRequest(
           databasePath: context.databasePath
         });
         try {
-          sendJson(response, 200, buildAgentFlowRunActionSnapshot(store, runId));
+          const snapshot = store.withRunStateReadTransaction(() => buildAgentFlowRunActionSnapshot(store, runId));
+          if (context.readOnly) {
+            snapshot.actions = [];
+          } else if (snapshot.status === "paused" && snapshot.actions.some((a) => a.enabled && a.action !== "cancel")) {
+            try {
+              resolveActionProviders(store, store.getRun(runId)!, context.actionRuntime ?? {});
+            } catch {
+              const reason = "Could not restore the provider configuration or fixture. Check the CLI configuration before continuing.";
+              snapshot.warnings.push({ code: "action.runtime", message: reason, severity: "danger" });
+              for (const action of snapshot.actions) {
+                if (action.action !== "cancel") Object.assign(action, { enabled: false, reason });
+              }
+            }
+          }
+          sendJson(response, 200, { ...snapshot, receipts: store.recentReceipts(runId), readOnly: context.readOnly === true });
         } finally {
           store.close();
         }
         return;
       }
       if (request.method === "POST") {
+        if (context.readOnly) {
+          throw new AgentFlowRunInspectionApiError("Run controls are disabled.", 403, "AGENT_FLOW_READ_ONLY");
+        }
         const input = await readActionInput(request);
         const store = await openAgentFlowRunState({
           cwd: context.cwd,
           databasePath: context.databasePath
         });
+        // Keep the connection and lease owned by this invocation until the
+        // executor settles. Only acknowledge a committed transition to running.
+        const id = crypto.randomUUID();
+        store.actionRequest = { id, action: input.action, runId };
+        const earlyResponse = request.headers.prefer === "respond-async"
+          && !["pause", "cancel"].includes(input.action)
+          ? setTimeout(() => {
+              if (response.destroyed || response.headersSent) return;
+              try {
+                if (store.receipt(runId, id)?.status !== "running" || store.getRun(runId)?.status !== "running") return;
+              } catch {
+                // A busy database can defer acknowledgement to the normal response.
+                return;
+              }
+              response.setHeader("Preference-Applied", "respond-async");
+              sendJson(response, 202, { accepted: true, receiptId: id, runId, status: "running" });
+            }, 75)
+          : undefined;
         try {
-          sendJson(response, 200, await executeAgentFlowRunAction(
-            store,
-            runId,
-            input,
-            context.actionRuntime ?? {}
-          ));
+          const result = await executeAgentFlowRunAction(store, runId, input, context.actionRuntime ?? {});
+          store.finishReceipt(runId, id, result.status === "failed" ? "failed" : "completed");
+          if (!response.headersSent) sendJson(response, 200, { ...result, receiptId: id });
+        } catch (error) {
+          store.finishReceipt(runId, id, "failed");
+          throw error;
         } finally {
+          clearTimeout(earlyResponse);
           store.close();
         }
         return;
@@ -200,13 +243,53 @@ async function handleInspectionRequest(
       databasePath: context.databasePath
     });
     try {
+      const parameters = new URLSearchParams((request.url ?? "").split("?")[1] ?? "");
       if (route.kind === "list") {
-        sendJson(response, 200, { runs: listAgentFlowRunInspectionSummaries(store) });
+        const limit = integerQueryParameter(parameters, "limit", 100, 1, 200);
+        let before: [string, string] | undefined;
+        if (parameters.has("before")) {
+          try {
+            const pair = JSON.parse(Buffer.from(parameters.get("before")!, "base64url").toString("utf8"));
+            if (!Array.isArray(pair) || pair.length !== 2 || pair.some((v) => typeof v !== "string")) throw new Error();
+            before = [pair[0], pair[1]];
+          } catch {
+            throw new AgentFlowRunInspectionApiError("Invalid run cursor.", 400, "AGENT_FLOW_INSPECTION_BAD_REQUEST");
+          }
+        }
+        const rows = store.runSummaries({
+          limit: limit + 1, before, query: parameters.get("q") ?? "", review: parameters.get("review") === "1"
+        });
+        const last = rows[limit - 1];
+        const nextCursor = rows.length > limit
+          ? Buffer.from(JSON.stringify([last.createdAt, last.id])).toString("base64url") : null;
+        sendJson(response, 200, { runs: rows.slice(0, limit), nextCursor });
+        return;
+      }
+      if (parameters.get("section") === "graph") {
+        sendJson(response, 200, inspectionGraph(store, route.runId));
+        return;
+      }
+      if (parameters.get("section") === "preview") {
+        const preview = inspectionPreview(store, route.runId, parameters.get("path") ?? "", parameters.get("checksum") ?? "");
+        if (!preview) {
+          throw new AgentFlowRunInspectionApiError(
+            "Preview unavailable. Check for changed, sensitive, binary or large evidence.", 409, "AGENT_FLOW_PREVIEW_UNAVAILABLE"
+          );
+        }
+        sendJson(response, 200, preview);
+        return;
+      }
+      if (parameters.get("section") === "events" && parameters.has("after")) {
+        const sortValue = integerQueryParameter(parameters, "after", 0, 0, Number.MAX_SAFE_INTEGER);
+        const limit = integerQueryParameter(parameters, "limit", 100, 1, 200);
+        const events = store.listEvents(route.runId, { after: { sortValue }, limit: limit + 1 });
+        const items = events.slice(0, limit);
+        sendJson(response, 200, { items, more: events.length > limit, lastSequence: items.at(-1)?.sequence ?? sortValue });
         return;
       }
       const query = inspectionQuery(request.url ?? "/");
       if (query.section === "overview") {
-        sendJson(response, 200, buildAgentFlowRunInspectionOverview(store, route.runId));
+        sendJson(response, 200, store.withRunStateReadTransaction(() => buildAgentFlowRunInspectionOverview(store, route.runId)));
         return;
       }
       if (query.section === "state") {
@@ -272,6 +355,8 @@ async function readActionInput(request: http.IncomingMessage): Promise<{
   action: AgentFlowRunAction;
   guard: string;
   answer?: AgentFlowRunStateValue;
+  outcome?: string;
+  reason?: string;
 }> {
   const contentType = request.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase();
   if (contentType !== "application/json") {
@@ -323,9 +408,11 @@ async function readActionInput(request: http.IncomingMessage): Promise<{
   }
   const record = value as Record<string, unknown>;
   const keys = Object.keys(record);
-  if (keys.some((key) => !["action", "guard", "answer"].includes(key))
+  if (keys.some((key) => !["action", "guard", "answer", "outcome", "reason"].includes(key))
       || typeof record.action !== "string"
       || !(AGENT_FLOW_RUN_ACTIONS as readonly string[]).includes(record.action)
+      || ("outcome" in record && typeof record.outcome !== "string")
+      || ("reason" in record && typeof record.reason !== "string")
       || typeof record.guard !== "string") {
     throw new AgentFlowRunInspectionApiError(
       "Run action request body requires a supported action and its latest guard.",
@@ -357,6 +444,8 @@ async function readActionInput(request: http.IncomingMessage): Promise<{
   return {
     action: record.action as AgentFlowRunAction,
     guard: record.guard,
+    ...(typeof record.outcome === "string" ? { outcome: record.outcome } : {}),
+    ...(typeof record.reason === "string" ? { reason: record.reason } : {}),
     ...(record.action === "provide_input"
       ? { answer: record.answer as AgentFlowRunStateValue }
       : {})
