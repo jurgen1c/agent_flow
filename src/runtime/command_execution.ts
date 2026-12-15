@@ -786,8 +786,10 @@ async function runAgentFlowCommandPipeline(
           stepIndex += 1;
         } else {
           recoveredCompletedCursorPayload = recoveredExecution?.completedCursorPayload;
+          // A guard can pause a new visit before its execution checkpoint is written.
+          const priorAttempts = executionCheckpointCompletedAttempts(existing.context.executionCheckpoint, cursorStepId);
           if (recoveredExecution === undefined && latest?.status === "completed"
-              && !isPendingExecutionCheckpoint(existing.context.executionCheckpoint, cursorStepId, latest.attempt)
+              && priorAttempts !== undefined && latest.attempt > priorAttempts
               && priorOutput?.resultStatus !== "blocked") {
             recoveredCompletedCursorPayload = latest.output;
           }
@@ -955,7 +957,7 @@ async function runAgentFlowCommandPipeline(
     if (recoveredRetryAttemptIndex === undefined
         && isReviewBoundary(step) && routingBudget.reviewCycleStepIds.has(stepId)
         && routingBudget.maxReviewCycles !== undefined
-        && (routingBudget.attempts.get(stepId) ?? 0) >= routingBudget.maxReviewCycles) {
+        && store.completedReviewCycles(runId, stepId) >= routingBudget.maxReviewCycles) {
       const disagreement = await resolveReviewDisagreement(
         store,
         runId,
@@ -2191,7 +2193,8 @@ async function resolveReviewDisagreement(
   const subject = requiredStaticString(reviewStep.subject, `Review ${stepId} subject`);
   const collaboration = mapping(workflow.collaboration);
   const policy = parseAgentFlowDisagreementPolicy(collaboration?.on_disagreement);
-  const completedReviewCycles = routingBudget.attempts.get(stepId) ?? 0;
+  const completedReviewCycles = store.completedReviewCycles(runId, stepId);
+  const attemptBase = routingBudget.attempts.get(stepId) ?? 0;
   const persistedRound = routingBudget.disagreementRounds.get(stepId) ?? 0;
   const resumingRound = resumePersistedRound || persistedRound > 0;
   if (!resumingRound) {
@@ -2257,7 +2260,7 @@ async function resolveReviewDisagreement(
         runId,
         completedSteps,
         stepId,
-        Math.max(1, completedReviewCycles + 1),
+        Math.max(1, attemptBase + 1),
         "review",
         disagreementNotification.requiredFailure,
         routingBudget.terminalEffects
@@ -2307,7 +2310,7 @@ async function resolveReviewDisagreement(
         runId,
         reviewStep,
         routingBudget,
-        completedReviewCycles,
+        attemptBase,
         persistedOutcome.result,
         persistedOutcome.evidence,
         resolver,
@@ -2399,7 +2402,7 @@ async function resolveReviewDisagreement(
         runId,
         reviewStep,
         routingBudget,
-        completedReviewCycles,
+        attemptBase,
         result,
         evidence,
         resolver,
@@ -2417,7 +2420,7 @@ async function resolveReviewDisagreement(
       const message = redactAgentFlowSensitiveText(error instanceof Error ? error.message : String(error));
       if (error instanceof AgentFlowSessionRequestError
           && error.code === "AGENT_FLOW_PROVIDER_SESSION_UNAVAILABLE") {
-        const attempt = completedReviewCycles + round;
+        const attempt = attemptBase + round;
         persistSessionRequestFailure(
           store, runId, stepId, resolver, message, false, "pause", false, attempt
         );
@@ -2428,7 +2431,7 @@ async function resolveReviewDisagreement(
         };
       }
       if (error instanceof AgentFlowSessionPolicyError) {
-        const attempt = completedReviewCycles + round;
+        const attempt = attemptBase + round;
         const outcome = error.status === "pause" ? "pause" : "fail";
         persistSessionRequestFailure(
           store, runId, stepId, resolver, message, false, outcome, true, attempt,
@@ -2541,7 +2544,7 @@ function completeReviewDisagreementResolution(
   runId: string,
   reviewStep: AgentFlowWorkflowStep,
   routingBudget: SuccessfulRoutingBudget,
-  completedReviewCycles: number,
+  attemptBase: number,
   result: AgentFlowDisagreementResult,
   evidence: AgentFlowWaitingEvidence[],
   resolver: string,
@@ -2550,7 +2553,7 @@ function completeReviewDisagreementResolution(
   round: number
 ): void {
   const stepId = requiredStepId(reviewStep);
-  const attempt = completedReviewCycles + round;
+  const attempt = attemptBase + round;
   const outputPath = defaultAgentFlowDisagreementOutputPath(stepId, round, episode);
   store.withRunFinalizationTransaction(runId, () => {
     publishReviewDisagreementDecision(
@@ -7135,7 +7138,7 @@ function successfulTransitionFailure(
 ): AgentFlowCommandPipelineResult | undefined {
   const entersDisagreement = budget.reviewCycleStepIds.has(target)
     && budget.maxReviewCycles !== undefined
-    && (budget.attempts.get(target) ?? 0) >= budget.maxReviewCycles;
+    && store.completedReviewCycles(runId, target) >= budget.maxReviewCycles;
   const attemptLimit = budget.stepAttemptLimits.get(target);
   // External dispatch budgets require the latest approval and its durable receipt at step entry.
   if (!entersDisagreement && attemptLimit !== undefined && (budget.attempts.get(target) ?? 0) + 1 > attemptLimit

@@ -8,7 +8,7 @@ import {
   buildAgentFlowRunActionSnapshot, createAgentFlowLifecycleRun, createAgentFlowSessionProviderRegistry,
   executeAgentFlowCommandPipeline, executeAgentFlowRunAction, openAgentFlowRunState,
   parseAgentFlowWorkflowOrThrow, simulateAgentFlowWorkflow, validateAgentFlowWorkflow,
-  type AgentFlowRunStateStore
+  createAgentFlowWorkflowRegistry, startAgentFlowRunInspectionApi, type AgentFlowRunStateStore
 } from "../../src/runtime";
 
 let cwd: string;
@@ -605,4 +605,121 @@ test("a zero-delay synchronous loop yields to a pending pause", async () => {
   } finally {
     clearTimeout(timer);
   }
+});
+
+const gate = (id: string) => ({ id, type: "manual_gate", message: "Proceed?", options: ["approve", "cancel"] });
+
+test("a new loop visit rechecks the guard instead of replaying a previous completion", async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "repeat", type: "loop", max_iterations: 2, body: [
+      gate("a"), { ...gate("b"), short_circuit_if: ["budget.model_calls_remaining == 0"] }, gate("c")
+    ] }
+  ], { style: "recovery_pipeline", limits: { max_model_calls: 1 } })));
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  const act = (action: "approve" | "resume") => executeAgentFlowRunAction(store, id, { action, guard: snapshot().guard });
+  await executeAgentFlowCommandPipeline(store, id, workflow);
+  for (const next of ["b", "c", "a"]) expect((await act("approve")).snapshot.waiting?.stepId).toBe(next);
+  store.upsertBudget({ runId: id, id: "model:model_calls", kind: "model_calls", unit: "calls", used: 1, scope: "run", limit: 1 });
+  expect((await act("approve")).snapshot.waiting).toBeNull();
+  const retried = await act("resume");
+  expect(retried.snapshot.waiting).toBeNull();
+  expect(store.getRun(id)?.currentStepId).toBe("b");
+  expect(store.listFailures(id).filter(failure => failure.classification === "recovery_short_circuit")).toHaveLength(2);
+});
+
+test("an interrupted review group retries before consuming a review cycle", async () => {
+  const workflow = reviewCycle("revise");
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  store.writeArtifact({ id: "patch", runId: id, path: "patch.md", kind: "fixture", contentType: "text/plain", content: "diff" });
+  const started = Promise.withResolvers<void>();
+  let calls = 0;
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", async request => {
+    if (++calls <= 2) {
+      if (calls === 2) started.resolve();
+      await new Promise<void>(resolve => request.signal.addEventListener("abort", () => resolve(), { once: true }));
+    }
+    return { outputs: { [request.outputs[0]!]: JSON.stringify({ status: "approved", findings: [] }) } };
+  });
+  const running = executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers);
+  await started.promise;
+  await executeAgentFlowRunAction(store, id, { action: "pause", guard: snapshot().guard });
+  expect((await running).status).toBe("paused");
+  const runtime = { sessionProviders: providers };
+  const resumed = await executeAgentFlowRunAction(store, id, { action: "resume", guard: snapshot().guard }, runtime);
+  expect(resumed.snapshot.waiting?.stepId).toBe("gate");
+  expect(calls).toBe(4);
+  const rejected = await executeAgentFlowRunAction(store, id, { action: "reject", reason: "Revise", guard: snapshot().guard }, runtime);
+  expect(rejected.snapshot.waiting?.kind).toBe("disagreement");
+  expect(store.listEvents(id).find(e => e.type === "collaboration.disagreement")?.payload).toMatchObject({ completedReviewCycles: 1 });
+});
+
+for (const handler of ["on_remediated", "on_unresolved"]) test(handler + " fallthrough reaches the unsupported sibling", () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "before", type: "command", command: "exit 1", then: "complete", on_failure: {
+      route_to: { workflow: "repair" }, on_remediated: { then: "complete" }, on_unresolved: { then: "fail" },
+      [handler]: { then: handler === "on_remediated" ? "continue" : "ignore" }
+    } },
+    { id: "split", type: "parallel", strategy: "fail_fast", steps: [{ id: "worker", type: "command", command: "true" }] }
+  ], { style: "recovery_pipeline" })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  expect(simulateAgentFlowWorkflow(workflow, {}).executionBlockers?.[0]).toContain("split");
+});
+
+test("the parent inspector receipt survives a decision that pauses at the next child gate", async () => {
+  const parse = (steps: unknown[], name: string) => parseAgentFlowWorkflowOrThrow(JSON.stringify(definition(steps, { name })));
+  const child = parse([gate("a"), gate("b"), { id: "save", type: "input_request", question: "Text?", save_as: "x.md" }], "child");
+  const parent = parse([{ id: "call", type: "workflow", workflow: "child", inputs: {}, outputs: ["x.md"] }], "parent");
+  const workflows = createAgentFlowWorkflowRegistry().register(parent.name, parent).register(child.name, child);
+  createAgentFlowLifecycleRun(store, { id, workflow: parent });
+  await executeAgentFlowCommandPipeline(store, id, parent, undefined, undefined, undefined, undefined, workflows);
+  const server = await startAgentFlowRunInspectionApi({ cwd, port: 0, actionRuntime: { workflows } });
+  try {
+    const response = await fetch(server.url + "/api/run/actions", { method: "POST",
+      headers: { "x-agent-flow-token": server.token, "x-agent-flow-run-id": id, "content-type": "application/json" },
+      body: JSON.stringify({ action: "approve", guard: snapshot().guard }) });
+    const result = await response.json();
+    expect(result).toMatchObject({ status: "paused", changed: true });
+    expect(store.receipt(id, result.receiptId)?.status).toBe("completed");
+    expect(store.recentReceipts(snapshot().waiting!.childRunId!)).toHaveLength(0);
+  } finally {
+    await server.close();
+  }
+});
+
+test("external actions reject plural receipt outputs", () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "ask", type: "input_request", question: "Text?", save_as: "x.md" },
+    { id: "consent", type: "approval", reviewer: "human", artifacts: ["x.md"], on_approve: "send" },
+    { id: "send", type: "external_action", integration: "post", approval: "consent", artifacts: ["x.md"], outputs: ["receipt.json"] }
+  ])));
+  expect(validateAgentFlowWorkflow(workflow).errors.map(e => e.code)).toContain("workflow.external.outputs");
+});
+
+test("integration readiness requires executable reconciliation files", async () => {
+  write(".agent-flow.yml", { version: 1, integrations: { notify: "adapter" } });
+  const check = () => cli("integrations", "doctor", "--config", file("installer.yml"));
+  fs.writeFileSync(file("publish"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  for (const lookup of ["missing", ".", "lookup"]) {
+    write("installer.yml", { version: 1, integration_targets: { adapter: {
+      driver: "program", program: file("publish"), reconcile_program: file(lookup)
+    } } });
+    if (lookup === "lookup") fs.writeFileSync(file("lookup"), "exit 0", { mode: 0o600 });
+    expect((await check()).code).toBe(2);
+  }
+  fs.chmodSync(file("lookup"), 0o700);
+  expect((await check()).code).toBe(0);
+});
+
+test("model disagreement limits include the shared inputs and all review outputs", () => {
+  const workflow = reviewCycle("revise");
+  const members = workflow.steps[0]!.steps as { artifacts: string[] }[];
+  const shared = Array.from({ length: 63 }, (_, i) => "evidence" + i + ".md");
+  for (const member of members) member.artifacts = shared;
+  const issues = () => validateAgentFlowWorkflow(workflow).errors.map(e => e.code);
+  expect(issues()).not.toContain("workflow.review.disagreement.inputs.limit");
+  Object.assign(workflow.sessions!.author, { authority: reviewer.authority });
+  Object.assign(workflow.collaboration!, { on_disagreement: { strategy: "owner_decides" } });
+  expect(issues()).toContain("workflow.review.disagreement.inputs.limit");
+  shared.pop();
+  expect(issues()).toEqual([]);
 });

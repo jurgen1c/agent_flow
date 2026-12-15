@@ -111,7 +111,11 @@ export function integrationTargets(global: unknown = {}, repo: unknown = {}, ali
 
 export function ready(t: Target, env: Environment) {
   try {
-    if (t.program) fs.accessSync(t.program, fs.constants.X_OK);
+    for (const executable of [t.program, t.reconcile_program]) {
+      if (executable === undefined) continue;
+      if (!fs.statSync(executable).isFile()) return false;
+      fs.accessSync(executable, fs.constants.X_OK);
+    }
     return !t.token_env || !!env[t.token_env];
   } catch {
     return false;
@@ -198,6 +202,7 @@ export function checkBoundaries(
         throw new Error("Guarded workflows cannot invoke recovery adapters.");
       if (type === "external_action") {
         if (!live || nested) throw new Error("External actions require --live and top-level execution.");
+        if (step.outputs !== undefined) throw new Error("External actions use a single output receipt.");
         const t = runtime?.targets[String(step.integration)];
         if (!runtime || !t || t.driver === "isolated" || !ready(t, runtime.env))
           throw new Error("Integration unavailable: " + step.integration);

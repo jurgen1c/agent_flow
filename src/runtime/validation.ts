@@ -182,6 +182,8 @@ export function validateAgentFlowWorkflow(
         ((step.steps ?? step.branches) as AgentFlowWorkflowStep[]).some(child => jumps.has(String(child.id).trim())))
       addStepIssue(errors, context, "workflow.parallel.branch.route", "steps", "Route to the review group instead of a single member.");
     if (type === "external_action") {
+      if (step.outputs !== undefined)
+        addStepIssue(errors, context, "workflow.external.outputs", "outputs", "Use output for the single action receipt.");
       const gate = workflow.steps.find(candidate => candidate.id === step.approval);
       if (context.depth !== 0 || gate?.type !== "approval" || gate.reviewer !== "human" || gate.on_approve !== step.id ||
           JSON.stringify(gate.artifacts) !== JSON.stringify(step.artifacts) ||
@@ -2343,8 +2345,16 @@ function validateReviewArtifactPaths(
   } catch {
     // The collaboration validator reports missing or malformed disagreement policies.
   }
-  const graph = buildControlFlowGraph(contexts);
+  const cyclicReviews = disagreementUsesResolver ? collectAgentFlowReviewCycleStepIds(workflow.steps) : new Set<string>();
   for (const context of contexts) {
+    if (context.type === "parallel" && context.id && cyclicReviews.has(context.id)) {
+      const paths = reviewMembers(context.step).flatMap(member =>
+        [...stringList(member.artifacts), ...stringList(member.outputs)]);
+      if (new Set(paths).size > MAX_AGENT_FLOW_SESSION_INPUTS) {
+        addStepIssue(errors, context, "workflow.review.disagreement.inputs.limit", "artifacts",
+          `The group resolver may receive at most ${MAX_AGENT_FLOW_SESSION_INPUTS} shared inputs and review outputs.`);
+      }
+    }
     if (context.type !== "review") continue;
     if (context.step.on_failure !== undefined) {
       addStepIssue(
@@ -2359,8 +2369,7 @@ function validateReviewArtifactPaths(
       ...stringList(context.step.artifacts),
       ...stringList(context.step.outputs)
     ]).size;
-    if (disagreementUsesResolver && context.id !== undefined
-        && nodeParticipatesInCycle(context.id, graph)
+    if (context.id !== undefined && cyclicReviews.has(context.id)
         && disagreementInputCount > MAX_AGENT_FLOW_SESSION_INPUTS) {
       addStepIssue(
         errors,
@@ -3488,9 +3497,13 @@ export function executionBlockers(workflow: AgentFlowWorkflow): string[] {
     pending.push(...(graph.get(id) ?? []));
     // Execution can resume at the next sibling even when a terminal pause
     // or an interaction route suppresses the ordinary success edge.
+    const failure = step.on_failure;
+    const handlers = isRecord(failure) ? [failure, failure.on_remediated, failure.on_unresolved] : [failure];
     if (directTargets(step).includes("pause") || type === "manual_gate"
-        || (isRecord(step.on_failure) && ["continue", "ignore"].includes(String(step.on_failure.then)))
-        || step.on_failure === "continue") {
+        || handlers.some(handler => {
+          const target = nonEmptyString(isRecord(handler) ? handler.then : handler);
+          return target !== undefined && ["continue", "ignore"].includes(target) && !byId.has(target);
+        })) {
       const next = context.path.replace(/\[(\d+)\]$/, (_, index) => `[${Number(index) + 1}]`);
       pending.push(contexts.find((candidate) => candidate.path === next)?.id);
     }

@@ -923,6 +923,15 @@ export class AgentFlowRunStateStore {
     return row === null ? null : hydrateRun(row);
   }
 
+  completedReviewCycles(runId: string, stepId: string): number {
+    this.assertOpen();
+    return this.database.get<{ count: number }>(
+      `SELECT COUNT(*) AS count FROM run_steps WHERE run_id = ? AND step_id = ? AND status = 'completed'
+       AND (json_extract(input_json, '$.type') IN ('review', 'parallel')
+         OR (input_json IS NULL AND json_type(output_json, '$.outputs') = 'array'))`, [runId, stepId]
+    )!.count;
+  }
+
   receiptRecoveryCount(runId: string, stepId: string): number {
     this.assertOpen();
     return this.database.get<{ count: number }>(
@@ -1149,8 +1158,16 @@ export class AgentFlowRunStateStore {
   actionRequest?: { runId: string; id: string; action: string };
 
   acceptActionRequest(runId: string) {
-    if (this.actionRequest?.runId === runId && !this.receipt(runId, this.actionRequest.id))
-      this.beginReceipt(runId, this.actionRequest.id, this.actionRequest.action);
+    const request = this.actionRequest;
+    if (!request || this.receipt(request.runId, request.id)) return;
+    // The child can commit the decision while every ancestor stays paused.
+    const visited = new Set<string>();
+    let current: string | null = runId;
+    while (current && current !== request.runId && !visited.has(current)) {
+      visited.add(current);
+      current = this.getRun(current)?.parentRunId ?? null;
+    }
+    if (current === request.runId) this.beginReceipt(request.runId, request.id, request.action);
   }
 
   receipt(runId: string, id: string) {
