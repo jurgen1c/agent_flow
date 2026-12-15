@@ -180,7 +180,9 @@ and `loop_termination` to state whether the loop condition matched or a bound
 was exhausted. Supported termination values are `condition_met`,
 `max_iterations`, and `max_duration`. Bound exhaustion produces a
 `timed_out` simulation result and records the exhausted bound as the loop's
-terminal state; it never falls through to later completion steps.
+terminal state. A duration-only loop without an `until` condition requires
+`max_duration` termination unless the body exits explicitly. Declare output
+artifacts on the loop body steps or parallel reviewers that produce them.
 
 Validation should catch:
 

@@ -930,14 +930,14 @@ async function runAgentFlowCommandPipeline(
         currentSteps = routed.steps;
         stepIndex = routed.nextIndex;
       } else {
-        const failure = latestPersistedStepFailure(store, runId, stepId);
+        const { outcome, ...failure } = latestPersistedStepFailure(store, runId, stepId);
         return finishFailure(
           store,
           runId,
           completedSteps,
           stepId,
           failure,
-          failureStatus(step),
+          outcome === "fail" ? "failed" : outcome === "pause" ? "paused" : failureStatus(step),
           routingBudget.terminalEffects
         );
       }
@@ -2138,7 +2138,9 @@ async function advanceLoop(
 ): Promise<SuccessfulRoute> {
   const step = parent.steps[parent.index]!;
   const stepId = requiredStepId(step);
-  const fail = (message: string, timedOut: boolean): SuccessfulRoute => {
+  // Keep the frame active until its terminal transition commits. A crash
+  // must leave recovery able to check the same bound again.
+  const fail = (message: string, timedOut: boolean): SuccessfulRoute => store.withRunFinalizationTransaction(runId, () => {
     const error = { attempt, iteration, message, timedOut };
     store.upsertStep({ runId, stepId, attempt, status: "failed", error });
     persistAgentFlowFailurePayload(store, {
@@ -2148,7 +2150,7 @@ async function advanceLoop(
     });
     return { result: finishFailure(store, runId, completed, stepId, { exitCode: null, message, timedOut },
       "failed", budget.terminalEffects) };
-  };
+  });
   const stopped = stoppedPipelineResult(store, runId, completed);
   if (stopped) return { result: stopped };
   const timeout = () => fail(`Loop ${stepId} exceeded its duration bound.`, true);
@@ -3974,8 +3976,9 @@ function latestPersistedStepFailure(
   store: AgentFlowRunStateStore,
   runId: string,
   stepId: string
-): { exitCode: number | null; timedOut: boolean; message: string } {
-  const failure = [...store.listFailures(runId)].reverse().find((entry) => entry.stepId === stepId);
+) {
+  const attempt = store.latestStepRecoveryState(runId, stepId)?.attempt;
+  const failure = [...store.listFailures(runId)].reverse().find((entry) => entry.stepId === stepId && entry.attempt === attempt);
   if (failure === undefined) {
     throw new AgentFlowRunStateError(
       `Agent Flow run ${runId} cannot recover failed step ${stepId} because its persisted failure was not found.`,
@@ -3986,6 +3989,7 @@ function latestPersistedStepFailure(
   return {
     exitCode: payload?.exitCode === null || typeof payload?.exitCode === "number" ? payload.exitCode : null,
     timedOut: payload?.timedOut === true,
+    outcome: failure.outcome,
     message: failure.message
   };
 }

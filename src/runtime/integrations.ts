@@ -464,6 +464,7 @@ export async function executeExternal(
   const beforeDispatch = () => {
     if (
       dispatched ||
+      controller.signal.aborted ||
       stop() ||
       latestStaleApprovalStepIds(store, runId).length ||
       proposal(store, runId, step, registry).digest !== digest
@@ -474,7 +475,13 @@ export async function executeExternal(
     dispatched = true;
   };
   const timer = setInterval(() => {
-    if (stop()) controller.abort();
+    try {
+      if (stop()) controller.abort();
+    } catch {
+      // Lost visibility into the run. Abort and settle through the same
+      // receipt path as cancellation, even if the next read succeeds.
+      controller.abort();
+    }
   }, 100);
   try {
     const result = await deliver({
@@ -488,7 +495,7 @@ export async function executeExternal(
       reconcile: !!existing,
       beforeDispatch
     });
-    if (stop()) throw new Error("Execution interrupted.");
+    if (controller.signal.aborted || stop()) throw new Error("Execution interrupted.");
     const json = JSON.stringify(result);
     if (redactAgentFlowSensitiveText(json) !== json) throw new Error("Sensitive receipt.");
     store.finishReceipt(runId, key, "completed", json);

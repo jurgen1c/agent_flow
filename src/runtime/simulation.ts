@@ -572,6 +572,11 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
     state.terminalStates.push({ stepId: id, status: "failed" });
     return { kind: "terminal", status: "failed" };
   }
+  if ((type === "loop" || (type === "parallel" && isReviewBoundary(step))) &&
+      (step.output !== undefined || step.outputs !== undefined)) {
+    addUnresolved(state, id, "Declare outputs on the steps inside this container.");
+    return { kind: "terminal", status: "unresolved" };
+  }
   if (type === "external_action" && typeof step.output === "string") {
     const receipt = canonicalArtifactName(step.output);
     if (state.artifacts.has(receipt) && (state.artifactProducers.get(receipt) !== id || step.overwrite !== true)) {
@@ -1866,6 +1871,10 @@ function loopControl(
     const control = runSequence(body, state, true);
     if (control.kind === "break_loop") continue;
     if (control.kind !== "done") return control;
+  }
+  if (termination === "condition_met" && step.until === undefined && step.max_iterations === undefined) {
+    addUnresolved(state, id, "A duration-only loop needs a body exit or max_duration termination.");
+    return { kind: "terminal", status: "unresolved" };
   }
   if (termination !== "condition_met") {
     state.terminalStates.push({ stepId: id, status: termination });

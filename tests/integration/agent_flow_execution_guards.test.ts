@@ -1983,3 +1983,76 @@ test("pause receipt reflects required notification failure", async () => {
   expect(result.status).toBe("failed");
   expect(store.receipt(id, "pause")?.status).toBe("failed");
 });
+
+for (const type of ["loop", "handoff"]) test("a crash during finalization preserves failed " + type, async () => {
+  const step = type === "loop"
+    ? { id: "repeat", type, max_iterations: 1, until: "artifacts.ready.done == true",
+        body: [{ id: "work", type: "command", command: "echo first >> trace" }] }
+    : { id: "pass", type, from: "author", to: "reader", artifacts: ["missing.json"] };
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([step, done],
+    { sessions: { author, reader: reviewer } })));
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  store.writeArtifact({ id: "ready", runId: id, path: "ready.json", kind: "fixture",
+    contentType: "application/json", content: '{"done":false}' });
+  const transition = store.transitionRunWithEvent.bind(store);
+  store.transitionRunWithEvent = (run, input) => {
+    if (input.status === "failed") throw new Error("finalization interrupted");
+    return transition(run, input);
+  };
+  await expect(executeAgentFlowCommandPipeline(store, id, workflow)).rejects.toThrow("finalization interrupted");
+  store.acquireRunLock(id, "run", { ttlMs: 60_000 });
+  store.close();
+  store = await openAgentFlowRunState({ cwd });
+  const result = await executeAgentFlowCommandPipeline(store, id, workflow);
+  expect(result.status).toBe("failed");
+  expect(store.listFailures(id)[0]).toMatchObject({ stepId: step.id, outcome: "fail" });
+  if (type === "loop") expect(fs.readFileSync(file("trace"), "utf8")).toBe("first\n");
+});
+
+test("executable containers cannot manufacture output artifacts from fixtures", () => {
+  const workflow = reviewCycle("revise");
+  const group = workflow.steps[0]!;
+  workflow.steps = [{ id: "timer", type: "loop", max_iterations: 1, body: [group] }];
+  for (const field of ["output", "outputs"]) {
+    for (const container of [workflow.steps[0]!, group]) {
+      container[field] = field === "output" ? "joined.json" : ["joined.json"];
+      expect(validateAgentFlowWorkflow(workflow).errors.map(e => e.code)).toContain("workflow." + container.type + ".outputs");
+      const simulation = simulateAgentFlowWorkflow(workflow, { artifacts: { "patch.md": "ok" }, steps: {
+        timer: { iterations: 1 }, [String(container.id)]: { outputs: { "joined.json": { ok: true } } }
+      } });
+      expect(simulation.status).toBe("unresolved");
+      expect(simulation.availableArtifacts).not.toContain("joined.json");
+      delete container[field];
+    }
+  }
+});
+
+test("duration-only rehearsal needs a timeout or a body exit", () => {
+  const repeat = { id: "timer", type: "loop", max_duration_seconds: 60,
+    body: [{ id: "work", type: "command", command: "true" }] };
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([repeat, done])));
+  expect(simulateAgentFlowWorkflow(workflow, { steps: { timer: { iterations: 1 } } }).status).toBe("unresolved");
+  expect(simulateAgentFlowWorkflow(workflow, { steps: { timer: { iterations: 1, loop_termination: "max_duration" } } }).status).toBe("timed_out");
+  workflow.steps[0]!.body = [{ id: "exit", type: "result", status: "completed" }];
+  expect(simulateAgentFlowWorkflow(workflow, { steps: { timer: { iterations: 1 } } }).status).toBe("completed");
+});
+
+test("delivery monitor aborts safely on a transient state read error", async () => {
+  expect((await delivery("message.md", "deny", "cat >> trace; sleep 0.4; echo '{\"verified\":true,\"id\":\"one\"}'")).code).toBe(3);
+  const runtime = { config: { configPath: file("installer.yml") } };
+  await executeAgentFlowRunAction(store, id, { action: "provide_input", answer: "hello", guard: snapshot().guard }, runtime);
+  const get = store.getRun.bind(store);
+  let failed = false;
+  store.getRun = run => {
+    if (!failed && fs.existsSync(file("trace"))) {
+      failed = true;
+      throw new Error("database temporarily unavailable");
+    }
+    return get(run);
+  };
+  const result = await executeAgentFlowRunAction(store, id, { action: "approve", guard: snapshot().guard }, runtime);
+  expect(failed).toBe(true);
+  expect(result.status).toBe("paused");
+  expect(store.getArtifact(id, "sent.json")).toBeNull();
+  expect(store.recentReceipts(id)[0]?.status).toBe("uncertain");
+});

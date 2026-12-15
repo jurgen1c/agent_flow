@@ -178,6 +178,12 @@ export function validateAgentFlowWorkflow(
   const jumps = new Set(executableContexts.flatMap(c => directTargets(c.step)));
   for (const context of executableContexts) {
     const { step, type } = context;
+    if (type === "loop" || (type === "parallel" && executableReviewGroup(workflow, step))) {
+      for (const field of ["output", "outputs"]) {
+        if (step[field] !== undefined) addStepIssue(errors, context, `workflow.${type}.outputs`, field,
+          "Declare outputs on the steps inside this container.");
+      }
+    }
     if (type === "handoff") {
       for (const field of ["output", "outputs"]) {
         if (step[field] !== undefined) addStepIssue(errors, context, "workflow.handoff.outputs", field,
