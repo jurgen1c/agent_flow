@@ -3,6 +3,7 @@ import fs from "node:fs";
 import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
+import { collectSessionRequestSteps, duplicateFixtureSessionStep } from "../../src/runtime/resume_runtime";
 import { runCli } from "../../src/cli/router";
 import {
   buildAgentFlowRunActionSnapshot, buildAgentFlowWorkflowGraph, createAgentFlowLifecycleRun, createAgentFlowSessionProviderRegistry,
@@ -1626,11 +1627,13 @@ for (const staged of [false, true]) test("program-backed merges enforce staging 
   expect(result.status).toBe(staged ? "completed" : "failed");
 });
 
-test("a late loop answer is discarded before artifact publication", async () => {
+for (const jump of [false, true]) test("a late loop answer is discarded before artifact publication, jump=" + jump, async () => {
+  const ask = { id: "ask", type: "input_request", question: "Text?", save_as: "answer.md" };
   const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
-    { id: "timer", type: "loop", max_duration_seconds: 60, max_iterations: 1, body: [
-      { id: "ask", type: "input_request", question: "Text?", save_as: "answer.md" }
-    ] }
+    { id: "timer", type: "loop", max_duration_seconds: 60, max_iterations: 1, body: jump ? [
+      { id: "skip", type: "command", command: "true", then: "ask" },
+      { id: "inner", type: "loop", max_iterations: 1, body: [ask, { id: "late", type: "command", command: "touch late" }] }
+    ] : [ask] }
   ])));
   createAgentFlowLifecycleRun(store, { id, workflow });
   await executeAgentFlowCommandPipeline(store, id, workflow);
@@ -1639,6 +1642,7 @@ test("a late loop answer is discarded before artifact publication", async () => 
   const result = await executeAgentFlowRunAction(store, id, { action: "provide_input", answer: "late", guard: snapshot().guard });
   expect(result.status).toBe("failed");
   expect(store.getArtifact(id, "answer.md")).toBeNull();
+  expect(fs.existsSync(file("late"))).toBe(false);
   expect(store.latestStepRecoveryState(id, "ask")?.status).toBe("cancelled");
 });
 
@@ -1683,4 +1687,33 @@ test("direct child actions inherit the parent's fixture path", async () => {
   const result = await executeAgentFlowRunAction(store, childId, { action: "approve", guard: direct.guard });
   expect(result.status).toBe("completed");
   expect(store.readArtifact(id, "x.md").content.toString().trim()).toBe("inherited");
+});
+
+test("simulation blocks external actions after unrelated approval evidence changes", () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "plan", type: "approval", reviewer: "human", artifacts: ["plan.md"], on_approve: "edit" },
+    { id: "edit", type: "command", command: "true", overwrite: true, outputs: ["plan.md"] },
+    { id: "consent", type: "approval", reviewer: "human", artifacts: ["message.md"], on_approve: "send" },
+    { id: "send", type: "external_action", integration: "post", approval: "consent", artifacts: ["message.md"], output: "sent.json" },
+    { id: "after", type: "input_request", question: "Text?", save_as: "answer.md" }
+  ])));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const result = simulateAgentFlowWorkflow(workflow, { artifacts: { "plan.md": "old", "message.md": "hello" }, steps: {
+    plan: { input: "approve" }, edit: { outputs: { "plan.md": "updated" } }, consent: { input: "approve" },
+    send: { outputs: { "sent.json": "ok" } }
+  } });
+  expect(result.availableArtifacts).not.toContain("sent.json");
+  expect(result.status).toBe("failed");
+});
+
+for (const strategy of ["arbiter", "owner_decides"]) test("parallel disagreement fixture IDs are unique for " + strategy, () => {
+  const entries = ["a", "b"].flatMap(registryName => {
+    const workflow = reviewCycle("revise");
+    workflow.collaboration = { enabled: true, max_review_cycles: 1, on_disagreement: strategy === "arbiter"
+      ? { strategy, arbiter: "judge", max_rounds: 1 } : { strategy } };
+    workflow.sessions!.judge = { role: "arbiter", provider: "fixture" };
+    for (const member of workflow.steps[0]!.steps as { id: string }[]) member.id += registryName;
+    return collectSessionRequestSteps(workflow.steps).map(step => ({ workflow, registryName, step }));
+  });
+  expect(duplicateFixtureSessionStep(entries)).toEqual({ stepId: "reviews", workflows: ["a", "b"] });
 });

@@ -931,26 +931,21 @@ async function runAgentFlowCommandPipeline(
   }
 
   while (true) {
-    const parent = loops.get(currentSteps);
-    if (parent) {
-      const loop = parent.steps[parent.index]!;
-      const loopId = requiredStepId(loop);
-      const frame = store.latestStepRecoveryState(runId, loopId);
-      // A direct jump to a nested step does not enter its enclosing loop.
-      if (frame?.status === "running") {
-        const progress = mapping(frame.output);
-        if (typeof progress?.iteration !== "number" || typeof progress.startedAt !== "number") {
-          throw new AgentFlowRunStateError(`Invalid loop checkpoint for ${loopId}.`, "AGENT_FLOW_RESUME_STATE");
-        }
-        const deadline = enclosingDeadline(store, runId, parent, progress.startedAt);
-        if (stepIndex >= currentSteps.length || Date.now() >= deadline) {
-          const route = await advanceLoop(store, runId, workflow, completedSteps, parent, currentSteps,
-            stepLocations, routingBudget, frame.attempt, progress.iteration, progress.startedAt, deadline, progress.wakeAt);
-          if ("result" in route) return route.result;
-          currentSteps = route.steps;
-          stepIndex = route.nextIndex;
-          continue;
-        }
+    const active = activeLoopFrame(store, runId, loops.get(currentSteps));
+    if (active) {
+      const { parent, loopId, frame } = active;
+      const progress = mapping(frame.output);
+      if (typeof progress?.iteration !== "number" || typeof progress.startedAt !== "number") {
+        throw new AgentFlowRunStateError(`Invalid loop checkpoint for ${loopId}.`, "AGENT_FLOW_RESUME_STATE");
+      }
+      const deadline = enclosingDeadline(store, runId, parent, progress.startedAt);
+      if (stepIndex >= currentSteps.length || Date.now() >= deadline) {
+        const route = await advanceLoop(store, runId, workflow, completedSteps, parent, bodies.get(loopId)!,
+          stepLocations, routingBudget, frame.attempt, progress.iteration, progress.startedAt, deadline, progress.wakeAt);
+        if ("result" in route) return route.result;
+        currentSteps = route.steps;
+        stepIndex = route.nextIndex;
+        continue;
       }
     }
     if (stepIndex >= currentSteps.length) break;
@@ -1853,8 +1848,7 @@ async function runAgentFlowCommandPipeline(
     if (stepType === "result") {
       const attempt = allocateStepAttempt(routingBudget, stepId);
       if (attempt === undefined) return stepAttemptLimitResult(store, runId, completedSteps, stepId, routingBudget);
-      if (parent && normalizedTarget(step.status) === "continue"
-          && store.latestStepRecoveryState(runId, requiredStepId(parent.steps[parent.index]!))?.status === "running") {
+      if (active && normalizedTarget(step.status) === "continue") {
         const output = { attempt, resultStatus: "continue", loopContinue: true };
         store.withRunStateTransaction(runId, () => {
           store.upsertStep({ runId, stepId, attempt, status: "completed", output });
@@ -2155,12 +2149,23 @@ function enclosingDeadline(
   return Math.min(deadline, activeLoopDeadline(store, runId, parent.parentLoop));
 }
 
+// Jumping into a body skips its loop header. An inactive inner frame
+// must not hide a still-running outer iteration.
+function activeLoopFrame(store: AgentFlowRunStateStore, runId: string, location?: RuntimeStepLocation) {
+  for (let parent = location; parent; parent = parent.parentLoop) {
+    const loopId = requiredStepId(parent.steps[parent.index]!);
+    const frame = store.latestStepRecoveryState(runId, loopId);
+    if (frame?.status === "running") return { parent, loopId, frame };
+  }
+  return undefined;
+}
+
 function activeLoopDeadline(
-  store: AgentFlowRunStateStore, runId: string, parent?: RuntimeStepLocation
+  store: AgentFlowRunStateStore, runId: string, location?: RuntimeStepLocation
 ): number {
-  if (!parent) return Infinity;
-  const frame = store.latestStepRecoveryState(runId, requiredStepId(parent.steps[parent.index]!));
-  if (frame?.status !== "running") return Infinity;
+  const active = activeLoopFrame(store, runId, location);
+  if (!active) return Infinity;
+  const { parent, frame } = active;
   const started = mapping(frame.output)?.startedAt;
   if (typeof started !== "number") throw new AgentFlowRunStateError("Invalid loop timer.", "AGENT_FLOW_RESUME_STATE");
   return enclosingDeadline(store, runId, parent, started);
@@ -3188,8 +3193,8 @@ function expireWaitingStep(
   const output = { attempt: waiting.attempt, reason: "loop_timeout", ...(waiting.childRunId ? { childRunId: waiting.childRunId } : {}) };
   store.upsertStep({ runId, stepId: waiting.stepId, attempt: waiting.attempt, status: "cancelled", output });
   store.appendRunEvent(runId, { type: "step.interrupted", stepId: waiting.stepId, payload: output });
-  const parent = location.parentLoop!;
-  checkpointExecutionRouting(store, runId, routingBudget, requiredStepId(parent.steps[parent.index]!));
+  const { loopId } = activeLoopFrame(store, runId, location.parentLoop)!;
+  checkpointExecutionRouting(store, runId, routingBudget, loopId);
   return { steps: location.steps, nextIndex: location.steps.length, completedSteps: waiting.completedSteps, routingBudget };
 }
 

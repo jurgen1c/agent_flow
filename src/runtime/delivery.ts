@@ -83,6 +83,27 @@ async function workspace(d: Delivery) {
   return { id: sha, sha, base, tree, diff, report };
 }
 
+function encodedSubject(subject: string): string {
+  // 39 UTF-8 bytes become 52 base64 characters, leaving room for the
+  // encoded-word wrapper and Subject prefix on a 76-character line.
+  const words: string[] = [];
+  let chunk = "";
+  let bytes = 0;
+  const encode = (value: string) => "=?UTF-8?B?" + Buffer.from(value).toString("base64") + "?=";
+  for (const character of subject) {
+    const size = Buffer.byteLength(character);
+    if (bytes + size > 39) {
+      words.push(encode(chunk));
+      chunk = "";
+      bytes = 0;
+    }
+    chunk += character;
+    bytes += size;
+  }
+  words.push(encode(chunk));
+  return words.join("\r\n ");
+}
+
 export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
   const { driver, settings: s, endpoint } = d.target;
   const key = (name: string) => required(s[name]);
@@ -214,12 +235,12 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
     const raw = Buffer.from(
       [
         "To: " + key("to"),
-        "Subject: =?UTF-8?B?" + Buffer.from(key("subject")).toString("base64") + "?=",
+        "Subject: " + encodedSubject(key("subject")),
         "Content-Type: text/plain; charset=utf-8",
         "MIME-Version: 1.0",
         "Content-Transfer-Encoding: base64",
         "",
-        Buffer.from(text).toString("base64")
+        Buffer.from(text).toString("base64").replace(/.{76}(?=.)/g, "$&\r\n")
       ].join("\r\n")
     ).toString("base64url");
     return {
@@ -245,15 +266,20 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
           encodeURIComponent(key("type")) +
           "?maxResults=100"
       );
-      const definitions = meta.fields ?? meta.values;
-      if (
-        meta.total > definitions.length ||
-        definitions.some(
-          (f: { required: boolean; hasDefaultValue: boolean; fieldId: string }) =>
-            f.required && !f.hasDefaultValue && !Object.hasOwn(fields, f.fieldId)
-        )
-      )
-        throw new Error("Missing issue fields.");
+      const definitions = meta?.fields ?? meta?.values;
+      if (!Array.isArray(definitions) || meta.startAt !== 0 || !Number.isSafeInteger(meta.maxResults)
+          || meta.maxResults < 1 || meta.maxResults < definitions.length || meta.total !== definitions.length
+          || meta.isLast === false || meta.nextPage) throw new Error("Incomplete issue creation metadata.");
+      const seen = new Set<string>();
+      for (const definition of definitions) {
+        const field = required(definition?.fieldId);
+        if (seen.has(field) || field.trim() !== field || typeof definition.required !== "boolean" ||
+            (definition.hasDefaultValue !== undefined && typeof definition.hasDefaultValue !== "boolean"))
+          throw new Error("Invalid issue field metadata.");
+        seen.add(field);
+        if (definition.required && !definition.hasDefaultValue && (!Object.hasOwn(fields, field) || fields[field] == null))
+          throw new Error("Missing issue fields.");
+      }
       const id = required((await jira("", { fields })).key);
       if ((await jira("/" + encodeURIComponent(id))).key !== id) throw new Error("Issue unconfirmed.");
       return { id };

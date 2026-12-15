@@ -566,6 +566,11 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
     addUnresolved(state, id, "External action requires a successful human decision in this fixture.");
     return { kind: "terminal", status: "unresolved" };
   }
+  if (type === "external_action" && staleSimulationApprovalIds(state).length > 0) {
+    state.visitedSteps.at(-1)!.outcome = "failed";
+    state.terminalStates.push({ stepId: id, status: "failed" });
+    return { kind: "terminal", status: "failed" };
+  }
   if (type === "external_action" && typeof step.output === "string") {
     const receipt = canonicalArtifactName(step.output);
     if (state.artifacts.has(receipt) && (state.artifactProducers.get(receipt) !== id || step.overwrite !== true)) {

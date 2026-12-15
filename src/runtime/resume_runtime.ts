@@ -7,7 +7,7 @@ import { createAgentFlowFixtureSessionProvider, type AgentFlowSessionProviderRes
 import { createAgentFlowConfiguredProviderRegistry } from "./provider_drivers";
 import { loadAgentFlowProviderCatalog } from "./provider_config";
 import { createAgentFlowWorkflowRegistry, createAgentFlowWorkflowRegistryFromSnapshot, type AgentFlowWorkflowRegistry } from "./recovery";
-import { workflowReviewCycleStepIds, parseAgentFlowDisagreementPolicy, type AgentFlowDisagreementDecision } from "./disagreement";
+import { disagreementReview, isReviewBoundary, workflowReviewCycleStepIds, parseAgentFlowDisagreementPolicy, type AgentFlowDisagreementDecision } from "./disagreement";
 
 interface ResolutionError { exitCode: number; stderr?: string }
 
@@ -219,6 +219,7 @@ export function collectSessionRequestSteps(
   const visit = (step: AgentFlowWorkflowStep): void => {
     if (typeof step.type === "string" && (
       ["challenge", "consult", "review", "session_request"].includes(step.type.trim())
+      || (step.type.trim() === "parallel" && isReviewBoundary(step))
       || (step.type.trim() === "approval" && String(step.reviewer ?? "").trim() !== "human")
     )) requests.push(step);
     for (const field of ["body", "steps", "branches"] as const) {
@@ -286,7 +287,7 @@ function fixtureProviderHandlesSessionStep(
   step: AgentFlowWorkflowStep
 ): boolean {
   if (providerForSessionRequestStep(workflow, step) === "fixture") return true;
-  if (String(step.type ?? "").trim() !== "review") return false;
+  if (!isReviewBoundary(step)) return false;
   const stepId = String(step.id ?? "").trim();
   if (!workflowReviewCycleStepIds(workflow).has(stepId)) return false;
   const collaboration = workflow.collaboration;
@@ -294,7 +295,7 @@ function fixtureProviderHandlesSessionStep(
       || collaboration.on_disagreement === undefined) return false;
   const policy = parseAgentFlowDisagreementPolicy(collaboration.on_disagreement);
   const resolver = policy.arbiter
-    ?? (policy.strategy === "owner_decides" ? String(step.subject ?? "").trim() : "");
+    ?? (policy.strategy === "owner_decides" ? String(disagreementReview(step).subject ?? "").trim() : "");
   if (resolver.length === 0) return false;
   const session = workflow.sessions?.[resolver];
   return session !== null && typeof session === "object" && !Array.isArray(session)
@@ -383,9 +384,8 @@ function collectDisagreementResolverSessions(
   if (policy.strategy !== "owner_decides") return [];
   const reviewCycleIds = workflowReviewCycleStepIds(workflow);
   return sessionRequestSteps
-    .filter((step) => typeof step.type === "string" && step.type.trim() === "review"
-      && reviewCycleIds.has(String(step.id ?? "").trim()))
-    .map((step) => String(step.subject ?? "").trim())
+    .filter((step) => isReviewBoundary(step) && reviewCycleIds.has(String(step.id ?? "").trim()))
+    .map((step) => String(disagreementReview(step).subject ?? "").trim())
     .filter((session) => session.length > 0);
 }
 

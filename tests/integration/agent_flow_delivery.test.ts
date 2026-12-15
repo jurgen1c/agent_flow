@@ -243,7 +243,7 @@ test("communication adapters preserve destinations and never resend on uncertain
 
 test("Jira checks required fields before creation and reads the resulting ticket back", async () => {
   const settings = { project: "EX", type: "1", summary: "task" };
-  const meta = { total: 1, fields: [{ fieldId: "environment", required: true }] };
+  const meta = { startAt: 0, maxResults: 100, total: 1, fields: [{ fieldId: "environment", required: true, hasDefaultValue: false }] };
   const missing = mock("jira.create", settings, [meta]);
   await expect(missing.send()).rejects.toThrow();
   expect(missing.count()).toBe(0);
@@ -263,4 +263,33 @@ test("rejects literal credentials, insecure endpoints and inline repository exec
     integrationTargets({ bad: { driver: "gmail", token_env: "KEY", endpoint: "http://example.invalid" } })
   ).toThrow();
   expect(() => integrationTargets({}, { send: { driver: "program", program: "/bin/sh" } })).toThrow();
+});
+
+test("Jira rejects incomplete or malformed creation metadata before claiming dispatch", async () => {
+  const field = { fieldId: "summary", required: true, hasDefaultValue: false };
+  const page = { startAt: 0, maxResults: 100, total: 1, fields: [field] };
+  for (const meta of [{ fields: [] }, { ...page, startAt: 1 }, { ...page, total: 2 }, { ...page, maxResults: 0 },
+    { ...page, fields: [{}] }, { ...page, fields: [{ ...field, required: "yes" }] },
+    { ...page, total: 2, fields: [field, field] }]) {
+    const jira = mock("jira.create", { project: "EX", type: "1", summary: "task" }, [meta, { key: "EX-1" }, { key: "EX-1" }]);
+    await expect(jira.send()).rejects.toThrow();
+    expect(jira.count()).toBe(0);
+    expect(jira.requests).toHaveLength(1);
+  }
+});
+
+test("Gmail folds long MIME bodies and UTF-8 subjects without losing characters", async () => {
+  const subject = "Release 🧪 café 提交 ".repeat(17);
+  const text = "Deployment completed 👋\n".repeat(50);
+  const mail = mock("gmail", { to: "recipient@example.invalid", subject }, [{ id: "email" }], text);
+  await mail.send();
+  const [header, body] = Buffer.from((mail.requests[0]?.body as { raw: string }).raw, "base64url").toString().split("\r\n\r\n");
+  expect(body!.split("\r\n").every(line => line.length <= 76)).toBe(true);
+  expect(Buffer.from(body!, "base64").toString()).toBe(text);
+  expect(header!.split("\r\n").every(line => line.length <= 76)).toBe(true);
+  const decoded = [...header!.matchAll(/=\?UTF-8\?B\?([^?]+)\?=/g)].map(match => {
+    expect(match[0].length).toBeLessThanOrEqual(75);
+    return Buffer.from(match[1]!, "base64").toString();
+  }).join("");
+  expect(decoded).toBe(subject);
 });
