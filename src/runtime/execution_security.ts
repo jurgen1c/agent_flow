@@ -91,11 +91,13 @@ export function preflightAgentFlowTextInputPath(
   }
 }
 
+export const MAX_EXTERNAL_EVIDENCE_BYTES = 2 * 1024 * 1024;
+
 export function checkExternalEvidence(
   workflow: AgentFlowWorkflow, path: string, text: string, totalBytes: number, contentType?: string
 ): number {
   const size = Buffer.byteLength(text);
-  if (size > 2_097_152 || totalBytes + size > 4_194_304) throw new Error("External action input limit exceeded.");
+  if (size > MAX_EXTERNAL_EVIDENCE_BYTES || totalBytes + size > 4_194_304) throw new Error("External action input limit exceeded.");
   const secured = secureAgentFlowTextInput(workflow, "External action evidence", text, path, contentType);
   if (secured.redacted || secured.value !== text || redactAgentFlowSensitiveText(text) !== text)
     throw new Error("Unsafe or unverified action evidence.");

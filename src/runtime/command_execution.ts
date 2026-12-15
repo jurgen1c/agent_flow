@@ -161,6 +161,7 @@ import {
   disagreementEpisodeLimit,
   defaultAgentFlowDisagreementOutputPath,
   parseAgentFlowDisagreementPolicy,
+  userDisagreementSummary,
   parseAgentFlowDisagreementResult,
   type AgentFlowDisagreementDecision,
   type AgentFlowDisagreementPolicy,
@@ -1122,9 +1123,11 @@ async function runAgentFlowCommandPipeline(
             continue execution;
           }
           if (child.status === "paused") {
-            return pauseForNestedWorkflow(
+            // A recovered lease must see either the running call or the full
+            // parent wait, never a waiting attempt in a still-running parent.
+            return store.withRunStateTransaction(runId, () => pauseForNestedWorkflow(
               store, runId, step, attempt, attemptIndex, child.runId, completedSteps, routingBudget, child.message
-            );
+            ));
           }
           if (child.status === "completed") {
             const output = { attempt, workflow: step.workflow as string, childRunId: child.runId, outputs: child.outputs };
@@ -3547,7 +3550,7 @@ function persistWaitingStepResume(
           runId,
           step,
           decision,
-          reason ?? `User selected ${outcome} for review disagreement ${waiting.stepId}.`,
+          userDisagreementSummary(waiting.stepId, outcome, response.reason),
           response.decidedBy?.trim() || "human",
           policy.strategy,
           Math.max(1, routingBudget.disagreementRounds.get(waiting.stepId) ?? 0),

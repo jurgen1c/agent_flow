@@ -1,6 +1,12 @@
+import { redactAgentFlowSensitiveText } from "./failure_payload";
 import { normalizedTarget } from "./success_routing";
 import { createHash } from "node:crypto";
 import type { AgentFlowWorkflow, AgentFlowWorkflowStep } from "./workflow";
+
+export function userDisagreementSummary(stepId: string, outcome: string, reason?: string): string {
+  return reason?.trim() ? redactAgentFlowSensitiveText(reason.trim()) :
+    `User selected ${outcome} for review disagreement ${stepId}.`;
+}
 
 export const AGENT_FLOW_DISAGREEMENT_STRATEGIES = [
   "ask_user",

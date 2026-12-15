@@ -77,6 +77,7 @@ import {
   disagreementEpisodeLimit,
   defaultAgentFlowDisagreementOutputPath,
   parseAgentFlowDisagreementPolicy,
+  userDisagreementSummary,
   type AgentFlowDisagreementDecision
 } from "./disagreement";
 import {
@@ -1009,7 +1010,7 @@ function simulateUserDisagreement(
       stepId,
       outcome === "approve" ? "approved" : "changes_requested",
       state,
-      `User selected ${outcome}.`
+      userDisagreementSummary(stepId, outcome, fixture.reason)
     )) return { kind: "terminal", status: "unresolved" };
     state.disagreementRounds.set(stepId, 0);
     return controlAfterResolvedDisagreement(step, stepId, state);

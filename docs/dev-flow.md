@@ -126,7 +126,10 @@ credentials, agents, sockets, registries and unintended network destinations.
 - **Workspace** creates a detached Git worktree at `base_sha`, applies the
   full patch and creates a local commit. Its installer verifier receives
   `{mode, tree, base, sha}` and must return `{"passed":true,"sha":"..."}`
-  with test evidence. Run checks without publication or CI signoff. The
+  with test evidence. Keep the entire JSON receipt, including the encoded
+  diff and verifier report, within the 2 MiB limit for a publication input.
+  Oversized receipts fail verification and record the measured byte count.
+  Run checks without publication or CI signoff. The
   checkout must remain clean. Worktrees remain available for inspection.
   Use `git worktree list` to locate them and remove them after review.
   A rejected patch or failed check fails the run. The failed receipt retains

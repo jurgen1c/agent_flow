@@ -6,7 +6,7 @@ import type { AgentFlowRunStateStore, AgentFlowRunStateValue, WriteAgentFlowArti
 import type { AgentFlowWorkflow, AgentFlowWorkflowStep } from "./workflow";
 import type { AgentFlowSessionProviderRegistry, AgentFlowSessionProviderAdapter } from "./session_request";
 import { redactAgentFlowSensitiveText } from "./failure_payload";
-import { checkExternalEvidence } from "./execution_security";
+import { checkExternalEvidence, MAX_EXTERNAL_EVIDENCE_BYTES } from "./execution_security";
 import { compareApprovalRecency, latestStaleApprovalStepIds } from "./approval_state";
 import type { AgentFlowConfiguredTarget } from "./provider_config";
 import { deliver, WorkspaceVerificationFailure } from "./delivery";
@@ -389,7 +389,7 @@ function proposal(
   let total = 0;
   let publication = false;
   const inputs = (step.artifacts as string[]).map((path, index) => {
-    const { artifact, content } = store.readArtifact(runId, path, { maxBytes: 2_097_152 });
+    const { artifact, content } = store.readArtifact(runId, path, { maxBytes: MAX_EXTERNAL_EVIDENCE_BYTES });
     if (!artifact.checksum) throw new Error("Unverified action evidence.");
     const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(content);
     total = checkExternalEvidence(workflow, artifact.declaredPath, text, total, artifact.contentType);
@@ -536,6 +536,16 @@ export async function executeExternal(
       beforeDispatch
     });
     json = JSON.stringify(result);
+    if (target.driver === "workspace") {
+      // Publication receives the encoded receipt as a single input artifact.
+      const bytes = Buffer.byteLength(json);
+      if (bytes > MAX_EXTERNAL_EVIDENCE_BYTES) {
+        throw new WorkspaceVerificationFailure("Workspace receipt exceeds the 2 MiB publication limit.", {
+          stage: "oversized", bytes, limit: MAX_EXTERNAL_EVIDENCE_BYTES,
+          ...(record(result) ? { tree: result.tree, base: result.base, sha: result.sha } : {})
+        });
+      }
+    }
     if (redactAgentFlowSensitiveText(json) !== json) throw new Error("Sensitive receipt.");
   } catch (error) {
     if (error instanceof UncertainDelivery) throw error;
