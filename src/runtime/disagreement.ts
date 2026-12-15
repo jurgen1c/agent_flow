@@ -251,6 +251,27 @@ export function collectAgentFlowReviewCyclePathReviewIds(
   return reviewIdsByPathStep;
 }
 
+export function manualGateOutcomeTarget(step: AgentFlowWorkflowStep, outcome: string): string | undefined {
+  if (outcome === "approve") return nonEmptyString(step.on_approve);
+  if (outcome === "reject") return nonEmptyString(step.on_reject) ?? "cancel";
+  if (outcome === "cancel" || outcome === "cancelled") return nonEmptyString(step.on_cancel) ?? "cancel";
+  if (outcome === "fail" || outcome === "failed") return "fail";
+  if (outcome === "complete" || outcome === "completed") return "complete";
+  return undefined;
+}
+
+// A pause choice keeps the interaction open. A route *to* pause, by
+// contrast, consumes the gate and resumes at the next sibling.
+export function manualGateRoutes(step: AgentFlowWorkflowStep): string[] {
+  const routes: string[] = [];
+  for (const value of Array.isArray(step.options) ? step.options : []) {
+    const option = nonEmptyString(value);
+    if (!option || option === "pause" || option === "paused") continue;
+    routes.push(manualGateOutcomeTarget(step, option) ?? nonEmptyString(step.then) ?? nonEmptyString(step.goto) ?? "");
+  }
+  return routes;
+}
+
 // Rejection and cancellation default to cancellation. An explicit continue or
 // ignore still advances to the next sibling unless it names a real step.
 export function approvalCanFallThrough(step: AgentFlowWorkflowStep, ids: { has(id: string): boolean }): boolean {
@@ -260,20 +281,9 @@ export function approvalCanFallThrough(step: AgentFlowWorkflowStep, ids: { has(i
 }
 
 export function implicitInteractionTargets(step: AgentFlowWorkflowStep): string[] {
-  const targets: string[] = [];
-  // Named steps have precedence over built-in terminal routes, even when the
-  // route was selected by a default interaction outcome.
-  const type = nonEmptyString(step.type);
-  if (type === "manual_gate" || type === "approval") {
-    const options = type === "manual_gate" ? (Array.isArray(step.options) ? step.options.map(nonEmptyString) : []) : ["reject", "cancel"];
-    if ((options.includes("reject") && !nonEmptyString(step.on_reject)) ||
-        (options.some(option => option === "cancel" || option === "cancelled") && !nonEmptyString(step.on_cancel))) {
-      targets.push("cancel");
-    }
-    if (options.some(option => option === "fail" || option === "failed")) targets.push("fail");
-    if (options.some(option => option === "complete" || option === "completed")) targets.push("complete");
-  }
-  return targets;
+  // Named steps take precedence over default cancellation.
+  return nonEmptyString(step.type) === "approval" && (!nonEmptyString(step.on_reject) || !nonEmptyString(step.on_cancel))
+    ? ["cancel"] : [];
 }
 
 export function conditionHasExplicitRoutes(step: AgentFlowWorkflowStep, ids: { has(id: string): boolean }): boolean {
@@ -297,8 +307,9 @@ function collectReviewCycleGraph(steps: AgentFlowWorkflowStep[]): {
   const fallsThrough = new Set<string>();
   for (const [id, location] of locations) {
     const step = location.steps[location.index]!;
-    const targets = [step.then, step.goto, step.else, step.on_approve, step.on_reject, step.on_cancel,
-      ...implicitInteractionTargets(step)];
+    const type = nonEmptyString(step.type);
+    const targets = type === "manual_gate" ? manualGateRoutes(step)
+      : [step.then, step.goto, step.else, step.on_approve, step.on_reject, step.on_cancel, ...implicitInteractionTargets(step)];
     if (Array.isArray(step.branches)) {
       for (const branch of step.branches) {
         if (isRecord(branch)) targets.push(branch.then);
@@ -308,8 +319,8 @@ function collectReviewCycleGraph(steps: AgentFlowWorkflowStep[]): {
       const normalized = nonEmptyString(target);
       if (normalized !== undefined && locations.has(normalized)) graph.get(id)!.add(normalized);
     }
-    const type = nonEmptyString(step.type);
-    const hasExplicitSuccess = type === "condition"
+    const hasExplicitSuccess = type === "manual_gate" ? targets.every(target => hasStaticSuccessTarget(target, locations))
+      : type === "condition"
       ? conditionHasExplicitRoutes(step, locations)
       : type === "approval"
         ? !approvalCanFallThrough(step, locations)
@@ -327,14 +338,14 @@ function collectReviewCycleGraph(steps: AgentFlowWorkflowStep[]): {
   // unconditional back edge for a bounded loop's internal iterations.
   for (const [id, location] of locations) {
     const loop = location.steps[location.index]!;
-    if (loop.type !== "loop" || !Array.isArray(loop.body)) continue;
+    if (nonEmptyString(loop.type) !== "loop" || !Array.isArray(loop.body)) continue;
     const members = loop.body.filter(isRecord) as AgentFlowWorkflowStep[];
     const first = nonEmptyString(members[0]?.id);
     const last = nonEmptyString(members.at(-1)?.id);
     if (!first || !last || !graph.has(first) || !graph.has(last)) continue;
     for (const member of members) {
       const memberId = nonEmptyString(member.id);
-      const endsPass = member.type === "result" && nonEmptyString(member.status) === "continue";
+      const endsPass = nonEmptyString(member.type) === "result" && nonEmptyString(member.status) === "continue";
       if (memberId && graph.has(memberId) && (endsPass || (memberId === last && fallsThrough.has(last)))) {
         for (const target of graph.get(id)!) graph.get(memberId)!.add(target);
       }
@@ -344,8 +355,7 @@ function collectReviewCycleGraph(steps: AgentFlowWorkflowStep[]): {
   for (const [id, location] of locations) {
     const group = location.steps[location.index]!;
     const members = group.steps ?? group.branches;
-    if (group.type !== "parallel" || !Array.isArray(members) ||
-        !members.every(member => isRecord(member) && member.type === "review")) continue;
+    if (nonEmptyString(group.type) !== "parallel" || !Array.isArray(members) || !isReviewBoundary(group)) continue;
     const after = graph.get(id)!;
     const children = (members as AgentFlowWorkflowStep[]).flatMap(member => nonEmptyString(member.id) ?? []);
     graph.set(id, new Set(children));

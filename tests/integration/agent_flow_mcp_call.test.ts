@@ -49,7 +49,7 @@ function completedCodexMcpCall(
 }
 
 describe("Agent Flow MCP call steps", () => {
-  test("Codex-mediated MCP consumes the next session handoff", async () => {
+  for (const mutate of [false, true]) test("Codex-mediated MCP consumes the next session handoff, changed=" + mutate, async () => {
     const root = temporaryRepo();
     const workflow = parseAgentFlowWorkflowOrThrow(`name: codex-handoff
 version: 1
@@ -72,13 +72,23 @@ steps:
     const seen: string[] = [];
     const providers = createAgentFlowSessionProviderRegistry().register("codex", request => {
       seen.push(...request.inputs.map(input => input.checksum));
+      if (mutate) store.writeArtifact({ id: "audit", runId: "mcp", path: "audit.md", kind: "fixture",
+        content: "changed", contentType: "text/plain", overwrite: true });
       expect(request.canModifyFiles).toBe(false);
       return { externalSessionId: "thread", outputs: { "ticket.json": "{}" },
         metadata: { mcpCalls: [completedCodexMcpCall("jira", "get", { key: "AF-1" }, "{}")] } };
     });
     const result = await executeAgentFlowCommandPipeline(store, "mcp", workflow, undefined, providers);
+    const output = store.getArtifact("mcp", "ticket.json");
+    const pending = store.getRun("mcp")!.context.handoffs;
     store.close();
     expect(seen).toEqual([evidence.checksum!]);
+    if (mutate) {
+      expect(output).toBeNull();
+      expect(pending).toHaveProperty("agent");
+      expect(result.status).not.toBe("completed");
+      return;
+    }
     expect(result.status).toBe("completed");
     expect(simulateAgentFlowWorkflow(workflow, { artifacts: { "audit.md": "note" },
       steps: { fetch: { outputs: { "ticket.json": {} } } } }).status).toBe("completed");

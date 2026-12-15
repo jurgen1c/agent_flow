@@ -59,6 +59,7 @@ export interface AgentFlowMcpCallExecutionResult {
 export interface ExecuteAgentFlowMcpCallOptions {
   attempt?: number;
   beforePublish?: () => void;
+  requiredArtifacts?: Array<{ path: string; checksum: string }>;
   finalize?: (result: AgentFlowMcpCallExecutionResult) => void;
   stopStatus?: () => AgentFlowRunStopStatus | undefined;
   interruptError?: () => Error | undefined;
@@ -278,6 +279,7 @@ export async function executeAgentFlowMcpCall(
       overwrite: existingRequestArtifact !== null,
       requiredRunStatus: "running" as const,
       requiredCurrentArtifact: artifactSnapshots.request.required,
+      requiredArtifacts: options.requiredArtifacts,
       metadata: {
         server,
         tool,

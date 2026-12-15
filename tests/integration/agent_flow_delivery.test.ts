@@ -3,13 +3,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { deliver } from "../../src/runtime/delivery";
-import { integrationTargets, type Target } from "../../src/runtime/integrations";
+import { integrationTargets, ready, type Target } from "../../src/runtime/integrations";
 
 const sha = "f".repeat(40);
 const base = "a".repeat(40);
 const repository = "example/project";
 
-function mock(driver: Target["driver"], settings: Record<string, string>, replies: unknown[], text = "message") {
+function mock(driver: Target["driver"], settings: Record<string, string>, replies: unknown[], text = "message", token = "mock") {
   const requests: Array<{ url: string; method: string; body: unknown; version: string | null }> = [];
   const transport = async (url: string, options: RequestInit) => {
     requests.push({ url, version: new Headers(options.headers).get("X-GitHub-Api-Version"), method: options.method!, body: options.body ? JSON.parse(String(options.body)) : null });
@@ -23,7 +23,7 @@ function mock(driver: Target["driver"], settings: Record<string, string>, replie
       inputs: [{ path: "request", text, checksum: "test" }],
       root: ".",
       signal: new AbortController().signal,
-      token: "mock",
+      token,
       digest: sha,
       reconcile,
       transport: transport as unknown as typeof fetch,
@@ -33,6 +33,14 @@ function mock(driver: Target["driver"], settings: Record<string, string>, replie
     });
   return { requests, send, count: () => writes };
 }
+
+test("empty credentials cannot claim a dispatch", async () => {
+  const { send, requests, count } = mock("slack", { channel: "team" }, [], "message", "  ");
+  await expect(send()).rejects.toThrow();
+  expect(requests).toHaveLength(0);
+  expect(count()).toBe(0);
+  expect(ready({ driver: "slack", settings: { channel: "team" }, token_env: "KEY" }, { KEY: "  " })).toBe(false);
+});
 
 test("merge requires current head, base, review, resolved conversations and successful checks", async () => {
   const pr = {

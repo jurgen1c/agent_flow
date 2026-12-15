@@ -557,8 +557,13 @@ async function runLifecycleCommand(
         return collectSessionRequestSteps(registeredWorkflow.steps)
           .map((step) => ({ registryName, workflow: registeredWorkflow, step }));
       });
-      const requiredProviders = registeredWorkflows.flatMap((registeredWorkflow) =>
-        collectRequiredWorkflowProviders(registeredWorkflow)
+      const live = existingRun ? existingRun.context.livePin !== undefined : runArgs.live;
+      // Guarded preflight checks every declared session, including review subjects.
+      const requiredProviders = registeredWorkflows.flatMap((registeredWorkflow) => live
+        ? Object.values(registeredWorkflow.sessions ?? {}).flatMap(session =>
+          session && typeof session === "object" && !Array.isArray(session) && typeof session.provider === "string"
+            ? [session.provider.trim()] : [])
+        : collectRequiredWorkflowProviders(registeredWorkflow)
       );
       const usesFixtureProvider = requiredProviders.includes("fixture");
       const repositoryAliases = loadAgentFlowRepositoryProviderAliases({ cwd: options.cwd });
@@ -575,7 +580,7 @@ async function runLifecycleCommand(
         homeDir: options.homeDir,
         ...(runArgs.configPath === undefined ? {} : { configPath: runArgs.configPath }),
         overrides: providerOverrides,
-        allIntegrations: existingRun ? existingRun.context.livePin !== undefined : runArgs.live,
+        allIntegrations: live,
         aliases: requiredProviders.filter((provider) => provider !== "fixture" && provider !== "codex")
       });
       const configuredValidations = registeredWorkflows.map((registeredWorkflow) => ({

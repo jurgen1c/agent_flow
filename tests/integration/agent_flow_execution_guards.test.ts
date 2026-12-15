@@ -1431,10 +1431,11 @@ for (const route of ["complete", "continue", "ignore", "gate"]) test("graph join
   expect(joins.every(edge => graph.nodes.some(node => node.id === edge.to))).toBe(true);
 });
 
-async function pausedChild(steps: unknown[]) {
+async function pausedChild(steps: unknown[], timed = false) {
   const parse = (steps: unknown[], name: string) => parseAgentFlowWorkflowOrThrow(JSON.stringify(definition(steps, { name })));
   const child = parse([...steps, { id: "save", type: "input_request", question: "Text?", save_as: "x.md" }], "child");
-  const parent = parse([{ id: "call", type: "workflow", workflow: "child", inputs: {}, outputs: ["x.md"] }], "parent");
+  const call = { id: "call", type: "workflow", workflow: "child", inputs: {}, outputs: ["x.md"] };
+  const parent = parse(timed ? [{ id: "timer", type: "loop", max_duration_seconds: 60, max_iterations: 1, body: [call] }] : [call], "parent");
   const workflows = createAgentFlowWorkflowRegistry().register(parent.name, parent).register(child.name, child);
   createAgentFlowLifecycleRun(store, { id, workflow: parent });
   await executeAgentFlowCommandPipeline(store, id, parent, undefined, undefined, undefined, undefined, workflows);
@@ -1502,4 +1503,68 @@ test("simulation requires and publishes human change reasons", () => {
   expect(simulate().status).toBe("unresolved");
   expect(simulate("  ").availableArtifacts).not.toContain("choice.json");
   expect(simulate("  Add tests  ").artifactValues["choice.json"]).toEqual({ status: "rejected", decision: "Add tests" });
+});
+
+test("an expired loop stops a paused child before accepting another decision", async () => {
+  const { childId, workflows } = await pausedChild([gate("first"), gate("second")], true);
+  const frame = store.latestStepRecoveryState(id, "timer")!;
+  store.upsertStep({ runId: id, stepId: "timer", attempt: frame.attempt, status: "running",
+    input: { type: "loop" }, output: { iteration: 1, startedAt: Date.now() - 90_000 } });
+  const result = await executeAgentFlowRunAction(store, id, { action: "approve", guard: snapshot().guard }, { workflows });
+  expect(result.status).toBe("failed");
+  expect(store.getRun(childId)?.status).toBe("cancelled");
+  expect(store.listSteps(childId).some(step => step.stepId === "second")).toBe(false);
+  expect(store.listFailures(id).some(failure => failure.classification === "loop_limit")).toBe(true);
+});
+
+test("a manual gate overrides then and enforces the parallel review budget", async () => {
+  const workflow = reviewCycle("cancel");
+  workflow.steps[1] = { ...gate("gate"), on_approve: "continue", then: "complete" };
+  for (const member of workflow.steps[0]!.steps as object[]) Object.assign(member, { overwrite: true });
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  store.writeArtifact({ id: "patch", runId: id, path: "patch.md", kind: "fixture", contentType: "text/plain", content: "diff" });
+  let calls = 0;
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", request => {
+    calls++;
+    return { outputs: { [request.outputs[0]!]: JSON.stringify({ status: "approved", findings: [] }) } };
+  });
+  await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers);
+  const result = await executeAgentFlowRunAction(store, id, { action: "approve", guard: snapshot().guard }, { sessionProviders: providers });
+  expect(calls).toBe(2);
+  expect(result.snapshot.waiting?.kind).toBe("disagreement");
+});
+
+test("manual gate preflight visits only reachable successors", () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { ...gate("ask"), options: ["approve", "reject"], on_approve: "done" },
+    { id: "split", type: "parallel", strategy: "fail_fast", steps: [{ id: "worker", type: "command", command: "true" }] }, done
+  ])));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  expect(simulateAgentFlowWorkflow(workflow, {}).executionBlockers ?? []).toEqual([]);
+  workflow.steps[0]!.on_reject = "continue";
+  expect(simulateAgentFlowWorkflow(workflow, {}).executionBlockers?.[0]).toContain("split");
+});
+
+test("whitespace around a parallel type cannot hide a review cycle", () => {
+  const workflow = reviewCycle("revise");
+  workflow.steps[0]!.type = " parallel ";
+  workflow.collaboration = { enabled: true, max_review_cycles: 1 };
+  expect(validateAgentFlowWorkflow(workflow).errors.map(e => e.code)).toContain("workflow.collaboration.on_disagreement.required");
+});
+
+test("live preflight resolves review subject aliases on startup and resume", async () => {
+  const target = { kind: "local", driver: "openai-compatible", model: "mock", base_url: "http://127.0.0.1:11434/v1", enabled: true };
+  write("config.yml", { version: 1, targets: { writer: target, reader: target } });
+  write(".agent-flow.yml", { version: 1, providers: { writer: { target: "writer", kind: "local" }, reader: { target: "reader", kind: "local" } } });
+  write("flow.yml", definition([gate("before"), gate("later"),
+    { id: "draft", type: "input_request", question: "Text?", save_as: "draft.md" },
+    { id: "review", type: "review", reviewer: "critic", subject: "author", artifacts: ["draft.md"], outputs: ["comments.json"] }
+  ], { style: "collaborative", collaboration: { enabled: true },
+    sessions: { author: { ...author, provider: "writer" }, critic: { ...reviewer, provider: "reader" } } }));
+  const start = await cli("run", "flow.yml", "--id", id, "--live", "--config", file("config.yml"));
+  expect(start.code, start.output).toBe(3);
+  expect(store.getRun(id)?.context.providerBindings).toHaveProperty("writer");
+  const result = await executeAgentFlowRunAction(store, id, { action: "approve", guard: snapshot().guard }, { config: { configPath: file("config.yml") } });
+  expect(result.snapshot.waiting?.stepId).toBe("later");
 });

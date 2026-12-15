@@ -90,22 +90,25 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
   // Ignore a BOM only for local JSON parsing. Programs receive the original input bytes.
   const data = () => JSON.parse(text.startsWith("\uFEFF") ? text.slice(1) : text);
   const request = async (base: string, suffix: string, body?: unknown, method = body ? "POST" : "GET") => {
-    if (body !== undefined && suffix !== "/graphql") d.beforeDispatch?.();
-    const response = await (d.transport ?? fetch)((endpoint ?? base).replace(/\/$/, "") + suffix, {
+    const url = new URL((endpoint ?? base).replace(/\/$/, "") + suffix);
+    const options: RequestInit = {
       redirect: "error",
       signal: d.signal,
       method,
-      headers: {
-        authorization: "Bearer " + required(d.token),
+      headers: new Headers({
+        authorization: "Bearer " + required(d.token).trim(),
         "content-type": "application/json",
         ...(driver === "github.deploy" ? { "X-GitHub-Api-Version": "2022-11-28" } : {})
-      },
+      }),
       body: body === undefined ? undefined : JSON.stringify(body)
-    });
+    };
+    if (body !== undefined && suffix !== "/graphql") d.beforeDispatch?.();
+    const response = await (d.transport ?? fetch)(url.href, options);
     if (!response.ok) throw new Error("Service rejected request.");
     return response.status === 204 ? {} : await response.json();
   };
   validateReconciliation(d.target);
+  if (d.target.token_env) required(d.token);
   // Apply the same approved staging checks before dispatch and before a lookup.
   const deployment = driver === "github.deploy" ? data() : undefined;
   if (driver === "github.deploy" && (

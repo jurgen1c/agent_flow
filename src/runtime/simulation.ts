@@ -68,6 +68,7 @@ import {
   canReplaceReviewOutput,
   disagreementReview,
   isReviewBoundary,
+  manualGateOutcomeTarget,
   collectAgentFlowReviewCyclePathReviewIds,
   workflowReviewCycleStepIds,
   disagreementEpisodeLimit,
@@ -1790,20 +1791,12 @@ function gateControl(
     return { kind: "terminal", status: "unresolved" };
   }
 
-  const field = choice === "approve"
-    ? "on_approve"
-    : choice === "cancel" || choice === "cancelled"
-      ? "on_cancel"
-      : choice === "reject"
-        ? "on_reject"
-        : undefined;
-  const target = field === undefined ? undefined : nonEmptyString(step[field]);
-  if (target !== undefined) return controlForTarget(target, id, state);
-  if (choice === "reject") return controlForTarget("cancel", id, state);
-  if (["pause", "cancel", "cancelled", "fail", "failed", "complete", "completed"].includes(choice)) {
-    return controlForTarget(choice, id, state);
+  if (choice === "pause" || choice === "paused") {
+    state.terminalStates.push({ stepId: id, status: "paused" });
+    return { kind: "terminal", status: "paused" };
   }
-  return { kind: "done" };
+  const target = manualGateOutcomeTarget(step, choice) ?? staticTarget(step.then) ?? staticTarget(step.goto);
+  return target === undefined ? { kind: "done" } : controlForTarget(target, id, state);
 }
 
 function loopControl(

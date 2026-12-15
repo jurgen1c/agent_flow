@@ -153,6 +153,7 @@ import { defaultAgentFlowDecisionRecordPath, executeAgentFlowDecisionRecord } fr
 import {
   disagreementReview,
   isReviewBoundary,
+  manualGateOutcomeTarget,
   canReplaceReviewOutput,
   collectAgentFlowReviewCyclePathReviewIds,
   workflowReviewCycleStepIds,
@@ -1317,6 +1318,8 @@ async function runAgentFlowCommandPipeline(
             : mcpCalls;
           await executeAgentFlowMcpCall(store, runId, workflow, step, effectiveMcpCalls, {
             attempt,
+            // These are the source digests verified before redaction, not the provider-facing bytes.
+            requiredArtifacts: handoff && Array.from(handoff.paths, ([path, checksum]) => ({ path, checksum })),
             stopStatus: () => activeStopStatus(store, runId),
             interruptError: () => store.runLockInterruption(),
             beforePublish: () => {
@@ -3606,15 +3609,6 @@ function persistWaitingStepResume(
     completedSteps,
     routingBudget
   };
-}
-
-function manualGateOutcomeTarget(step: AgentFlowWorkflowStep, outcome: string): string | undefined {
-  if (outcome === "approve") return normalizedTarget(step.on_approve);
-  if (outcome === "reject") return normalizedTarget(step.on_reject) ?? "cancel";
-  if (outcome === "cancel" || outcome === "cancelled") return normalizedTarget(step.on_cancel) ?? "cancel";
-  if (outcome === "fail" || outcome === "failed") return "fail";
-  if (outcome === "complete" || outcome === "completed") return "complete";
-  return undefined;
 }
 
 function serializeRoutingBudget(budget: SuccessfulRoutingBudget): SerializedSuccessfulRoutingBudget {
@@ -9441,6 +9435,27 @@ async function resumeNestedWorkflowWaitingStep(
     throw new AgentFlowRunStateError("Paused child workflow no longer matches the persisted registry.", "AGENT_FLOW_RESUME_STATE");
   }
   const persistedChild = assertPersistedWorkflowIdentity(store, waiting.childRunId, childWorkflow);
+  if (persistedChild.parentRunId !== runId) {
+    throw new AgentFlowRunStateError("Paused child workflow has a different parent.", "AGENT_FLOW_RESUME_STATE");
+  }
+  if (Date.now() >= activeLoopDeadline(store, runId, location.parentLoop)) {
+    const routingBudget = deserializeRoutingBudget(waiting.routing, workflow, notifications, beforeSuccessfulFinalization);
+    // Discard the late response and return to the expired loop's timeout path.
+    store.withRunStateTransaction(runId, () => {
+      prepareResume?.();
+      store.transitionRunWithEvent(runId, {
+        status: "running", allowedFrom: ["paused"],
+        event: { type: "run.resume", stepId: waiting.stepId, payload: { reason: "loop_timeout" } }
+      });
+      if (persistedChild.status === "paused") transitionAgentFlowLifecycleRun(store, persistedChild.id, "cancel", notifications);
+      const { waiting: _waiting, ...resumedContext } = store.getRun(runId)!.context;
+      store.updateRun(runId, { context: resumedContext, error: null });
+      const output = { attempt: waiting.attempt, reason: "loop_timeout", childRunId: persistedChild.id };
+      store.upsertStep({ runId, stepId: waiting.stepId, attempt: waiting.attempt, status: "cancelled", output });
+      store.appendRunEvent(runId, { type: "step.cancelled", stepId: waiting.stepId, payload: output });
+    });
+    return { steps: location.steps, nextIndex: location.steps.length, completedSteps: waiting.completedSteps, routingBudget };
+  }
   let promotedOutputs: string[] | undefined;
   const promoteOutputs = (): void => {
     promotedOutputs = promoteWorkflowStepOutputs(store, runId, waiting.childRunId!, step, "paused");

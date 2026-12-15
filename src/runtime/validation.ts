@@ -36,6 +36,7 @@ import { defaultAgentFlowDecisionRecordPath } from "./decision_record";
 import {
   AgentFlowDisagreementError,
   approvalCanFallThrough,
+  manualGateRoutes,
   conditionHasExplicitRoutes,
   implicitInteractionTargets,
   isReviewBoundary,
@@ -3431,6 +3432,7 @@ function outputField(step: AgentFlowWorkflowStep): string {
 }
 
 function directTargets(step: AgentFlowWorkflowStep): string[] {
+  if (nonEmptyString(step.type) === "manual_gate") return manualGateRoutes(step).filter(Boolean);
   const targets = stepTargetReferences(step, "").map((target) => target.value);
   return targets.concat(implicitInteractionTargets(step));
 }
@@ -3512,7 +3514,7 @@ export function executionBlockers(workflow: AgentFlowWorkflow): string[] {
     // or an interaction route suppresses the ordinary success edge.
     const failure = step.on_failure;
     const handlers = isRecord(failure) ? [failure, failure.on_remediated, failure.on_unresolved] : [failure];
-    if (directTargets(step).includes("pause") || type === "manual_gate"
+    if ((!byId.has("pause") && directTargets(step).includes("pause"))
         || handlers.some(handler => {
           const target = nonEmptyString(isRecord(handler) ? handler.then : handler);
           return target !== undefined && ["continue", "ignore"].includes(target)
@@ -3596,6 +3598,7 @@ function hasPrimaryControlTarget(step: AgentFlowWorkflowStep, ids: ReadonlySet<s
   }
 
   if (nonEmptyString(step.type) === "approval") return !approvalCanFallThrough(step, ids);
+  if (nonEmptyString(step.type) === "manual_gate") return manualGateRoutes(step).every(target => hasStaticControlTarget(target, ids));
 
   // Only result steps interpret return_to. Ordinary success routes follow then or goto.
   return hasStaticControlTarget(step.then ?? step.goto, ids);

@@ -142,7 +142,7 @@ export function ready(t: Target, env: Environment) {
       if (!fs.statSync(executable).isFile()) return false;
       fs.accessSync(executable, fs.constants.X_OK);
     }
-    return !t.token_env || !!env[t.token_env];
+    return !t.token_env || !!env[t.token_env]?.trim();
   } catch {
     return false;
   }
@@ -284,7 +284,7 @@ export function checkBoundaries(
         if (!Array.isArray(children)) continue;
         if (type === "parallel")
           for (const member of children as AgentFlowWorkflowStep[])
-            if (record(member) && member.type === "review") groups.add(String(member.reviewer).trim());
+            if (record(member) && String(member.type).trim() === "review") groups.add(String(member.reviewer).trim());
         scan(children as AgentFlowWorkflowStep[], true);
       }
     }
