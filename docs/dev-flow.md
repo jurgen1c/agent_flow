@@ -126,6 +126,9 @@ credentials, agents, sockets, registries and unintended network destinations.
   with test evidence. Run checks without publication or CI signoff. The
   checkout must remain clean. Worktrees remain available for inspection.
   Use `git worktree list` to locate them and remove them after review.
+  A rejected patch or failed check fails the run. The failed receipt retains
+  the stage and safe verifier diagnostics. Review the evidence, correct the
+  patch or verifier, and start a new run for a fresh approval.
 - **Program** receives `{mode, idempotencyKey, inputs, settings}`. Inputs
   contain `path`, `checksum`, and UTF-8 `text`, preserving any leading byte
   order mark. In `execute` mode, perform the approved effect once and save

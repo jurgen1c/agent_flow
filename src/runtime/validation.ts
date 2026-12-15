@@ -2742,6 +2742,12 @@ function validateParallelWriters(
   }
 }
 
+function supportedReviewFailurePolicy(step: AgentFlowWorkflowStep): boolean {
+  const policy = step.on_failure;
+  return policy === undefined || (isRecord(policy) && Object.keys(policy).length === 1 &&
+    ["pause", "fail"].includes(nonEmptyString(policy.then) ?? ""));
+}
+
 function validateParallelContracts(
   workflow: AgentFlowWorkflow,
   contexts: StepContext[],
@@ -2749,6 +2755,10 @@ function validateParallelContracts(
 ): void {
   for (const context of contexts) {
     if (context.type !== "parallel") continue;
+    if (isReviewBoundary(context.step) && !supportedReviewFailurePolicy(context.step)) {
+      addStepIssue(errors, context, "workflow.parallel.failure.unsupported", "on_failure",
+        "Parallel reviews support only on_failure.then set to pause or fail.");
+    }
 
     if (workflow.style === "collaborative") {
       const strategy = nonEmptyString(context.step.strategy);
@@ -4692,7 +4702,7 @@ function isPlainRecord(value: unknown): value is AgentFlowYamlMapping {
 
 export function executableReviewGroup(workflow: AgentFlowWorkflow, group: AgentFlowWorkflowStep) {
   const members = group.steps ?? group.branches;
-  if (group.strategy !== "fail_fast" || !Array.isArray(members) || !members.length ||
+  if (!supportedReviewFailurePolicy(group) || group.strategy !== "fail_fast" || !Array.isArray(members) || !members.length ||
       group.body || (group.steps && group.branches)) return false;
   const reviewers = new Set<string>();
   const outputs = new Set<string>();

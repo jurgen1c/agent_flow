@@ -29,6 +29,12 @@ function revision(value: unknown) {
   return String(value);
 }
 
+export class WorkspaceVerificationFailure extends Error {
+  constructor(message: string, readonly evidence: AgentFlowRunStateValue) {
+    super(message);
+  }
+}
+
 // Only an installer-provided verifier executes project code. It must isolate
 // the worktree and return machine evidence for the exact commit it checked.
 async function workspace(d: Delivery) {
@@ -48,7 +54,11 @@ async function workspace(d: Delivery) {
   await git(d.root, "worktree", "add", "--detach", tree, base);
   const patch = path.join(dir, "change.patch");
   fs.writeFileSync(patch, d.inputs[0]!.text, { flag: "wx" });
-  await git(tree, "apply", "--index", patch);
+  try {
+    await git(tree, "apply", "--index", patch);
+  } catch {
+    throw new WorkspaceVerificationFailure("Workspace patch could not be applied.", { stage: "apply", tree, base });
+  }
   const diff = await git(tree, "diff", "--cached", "--no-ext-diff", "--binary");
   if (!diff) throw new Error("Empty change.");
   await git(
@@ -69,7 +79,7 @@ async function workspace(d: Delivery) {
     (await git(tree, "status", "--porcelain")).trim() ||
     (await git(tree, "rev-parse", "HEAD")).trim() !== sha
   )
-    throw new Error("Verification failed.");
+    throw new WorkspaceVerificationFailure("Workspace verification failed.", { stage: "verify", tree, base, sha, report });
   return { id: sha, sha, base, tree, diff, report };
 }
 

@@ -216,7 +216,7 @@ test("a manual gate pause returns a retrievable receipt without changing run sta
   const url = server.url + "/api/run/actions";
   try {
     const response = await fetch(url, { method: "POST", headers,
-      body: JSON.stringify({ action: "choose", outcome: "pause", guard: snapshot().guard }) });
+      body: JSON.stringify({ action: "choose", outcome: "pause", reason: "  Waiting on QA. token=secret-example-value  ", guard: snapshot().guard }) });
     expect(response.status).toBe(200);
     const result = await response.json();
     expect(result).toMatchObject({ status: "paused", changed: true });
@@ -225,6 +225,9 @@ test("a manual gate pause returns a retrievable receipt without changing run sta
       id: result.receiptId, status: "completed", action: "choose"
     }));
     expect(snapshot().waiting?.stepId).toBe("gate");
+    const pause = store.listEvents("ticket").find(event => event.type === "manual_gate.paused");
+    expect(pause?.payload).toMatchObject({ outcome: "pause", decidedBy: "local-ui", reason: expect.stringContaining("Waiting on QA.") });
+    expect(JSON.stringify(pause)).not.toContain("secret-example-value");
   } finally {
     await server.close();
   }

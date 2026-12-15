@@ -6,10 +6,10 @@ import type { AgentFlowRunStateStore, AgentFlowRunStateValue, WriteAgentFlowArti
 import type { AgentFlowWorkflow, AgentFlowWorkflowStep } from "./workflow";
 import type { AgentFlowSessionProviderRegistry, AgentFlowSessionProviderAdapter } from "./session_request";
 import { redactAgentFlowSensitiveText } from "./failure_payload";
-import { secureAgentFlowTextInput } from "./execution_security";
+import { checkExternalEvidence } from "./execution_security";
 import { latestStaleApprovalStepIds } from "./approval_state";
 import type { AgentFlowConfiguredTarget } from "./provider_config";
-import { deliver } from "./delivery";
+import { deliver, WorkspaceVerificationFailure } from "./delivery";
 
 export const drivers = [
   "program",
@@ -315,11 +315,9 @@ function proposal(
   let publication = false;
   const inputs = (step.artifacts as string[]).map((path, index) => {
     const { artifact, content } = store.readArtifact(runId, path, { maxBytes: 2_097_152 });
-    if ((total += content.byteLength) > 4_194_304) throw new Error("External action input limit exceeded.");
+    if (!artifact.checksum) throw new Error("Unverified action evidence.");
     const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(content);
-    const secured = secureAgentFlowTextInput(workflow, "External action evidence", text, artifact.declaredPath, artifact.contentType);
-    if (!artifact.checksum || secured.redacted || secured.value !== text || redactAgentFlowSensitiveText(text) !== text)
-      throw new Error("Unsafe or unverified action evidence.");
+    total = checkExternalEvidence(workflow, artifact.declaredPath, text, total, artifact.contentType);
     if (index === 0 && (target.driver === "program" || target.driver === "github.deploy")) {
       const producers = workflow.steps.filter(s => s.type === "external_action" && s.output === path);
       const producer = producers.find(s => s.id === artifact.producerStepId);
@@ -421,6 +419,7 @@ export async function executeExternal(
   const operationKey = legacy ? digest : hash([digest, gate.id]);
   let destination = existing ? receiptDestination(store, runId, step, existing.status === "completed") : undefined;
   if (existing?.status === "completed") return { result: JSON.parse(existing.result!), destination };
+  if (existing?.status === "failed") throw new Error("The approved workspace check failed. Review the receipt before starting a new run.");
   const controller = new AbortController();
   const stop = () => store.runLockInterruption() || store.getRun(runId)?.status !== "running";
   if (stop()) throw new Error("Executor stopped.");
@@ -463,6 +462,19 @@ export async function executeExternal(
       throw new UncertainDelivery(
         "Preflight did not pass. No dispatch attempted. Recheck configuration, revision and required reviews before resuming."
       );
+    // Workspace checks are local and cannot publish. A failed check cannot
+    // be reconciled as a remote delivery, and never produces a success artifact.
+    if (target.driver === "workspace") {
+      const failure = error instanceof WorkspaceVerificationFailure ? error :
+        new WorkspaceVerificationFailure("Workspace check did not complete.", { stage: "workspace" });
+      if (!store.runLockInterruption()) {
+        const json = JSON.stringify(failure.evidence);
+        const safe = redactAgentFlowSensitiveText(json) === json
+          ? json : JSON.stringify({ stage: "workspace", withheld: true });
+        store.finishReceipt(runId, key, "failed", safe);
+      }
+      throw failure;
+    }
     if (!store.runLockInterruption()) store.finishReceipt(runId, key, "uncertain");
     throw new UncertainDelivery(
       "Delivery unconfirmed. Reconcile with the destination before continuing. Resume only checks existing delivery."

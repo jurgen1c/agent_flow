@@ -90,6 +90,11 @@ for (const [name, mode, answer] of [
   test("refuses unsafe evidence before presenting a delivery approval " + name + " " + mode, async () => {
     const start = await delivery(name, mode);
     expect(start.code, start.output).toBe(3);
+    const simulation = simulateAgentFlowWorkflow(parseAgentFlowWorkflowOrThrow(fs.readFileSync(file("flow.yml"), "utf8")), {
+      steps: { ask: { input: answer }, consent: { input: "approve" }, send: { outputs: { "sent.json": "ok" } } }
+    });
+    expect(simulation.status).toBe("unresolved");
+    expect(simulation.visitedSteps.map(step => step.id)).not.toContain("send");
     const result = await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "provide_input", answer },
       { config: { configPath: file("installer.yml") } });
     expect(result.status).toBe("failed");
@@ -1259,4 +1264,83 @@ for (const consume of [false, true]) test("simulation tracks pending handoffs, c
   const result = simulateAgentFlowWorkflow(workflow, { artifacts: { "audit.json": "{}", "plan.md": "plan" },
     steps: consume ? { read: { outputs: { "review.json": { status: "approved", findings: [] } } } } : {} });
   expect(result.status).toBe(consume ? "completed" : "failed");
+});
+
+test("padded review members cannot disable review cycle validation", () => {
+  const workflow = reviewCycle("revise");
+  workflow.collaboration = { enabled: true };
+  for (const m of workflow.steps[0]!.steps as Array<{ id: string }>) m.id = " " + m.id + " ";
+  expect(validateAgentFlowWorkflow(workflow).errors.map(e => e.code)).toContain("workflow.collaboration.review_cycles.unbounded");
+});
+
+test("a parallel provider error honors a group pause and publishes only the successful retry", async () => {
+  const workflow = reviewCycle("cancel");
+  workflow.steps = [workflow.steps[0]!, done];
+  for (const then of ["pause", "fail"]) {
+    workflow.steps[0]!.on_failure = { then };
+    const sim = simulateAgentFlowWorkflow(workflow, { artifacts: { "patch.md": "diff" }, steps: {
+      left: { outputs: { "left.json": { status: "approved", findings: [] } } }, right: { outcome: "failed" }
+    } });
+    expect(sim.status).toBe(then === "pause" ? "paused" : "failed");
+    expect(sim.artifactValues["left.json"]).toBeUndefined();
+  }
+  workflow.steps[0]!.on_failure = { then: "pause", retry: 1 };
+  expect(validateAgentFlowWorkflow(workflow).errors.map(e => e.code)).toContain("workflow.parallel.failure.unsupported");
+  workflow.steps[0]!.on_failure = { then: "pause" };
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  store.writeArtifact({ id: "patch", runId: id, path: "patch.md", kind: "fixture", contentType: "text/plain", content: "diff" });
+  let fail = true;
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", request => {
+    if (request.sessionId === "right" && fail) throw new Error("Temporarily offline.");
+    return { outputs: { [request.outputs[0]!]: JSON.stringify({ status: "approved", findings: [] }) } };
+  });
+  expect((await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers)).status).toBe("paused");
+  expect(store.getArtifact(id, "left.json")).toBeNull();
+  expect(store.getArtifact(id, "right.json")).toBeNull();
+  fail = false;
+  expect((await executeAgentFlowRunAction(store, id, { action: "resume", guard: snapshot().guard },
+    { sessionProviders: providers })).status).toBe("completed");
+  expect(store.getArtifact(id, "right.json")).not.toBeNull();
+});
+
+for (const stage of ["apply", "verify"]) test("a known workspace failure settles the receipt at " + stage, async () => {
+  const { execFileSync } = await import("node:child_process");
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  git("init", "-q");
+  fs.writeFileSync(file("file"), "old\n");
+  git("add", "file");
+  git("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base");
+  const base = git("rev-parse", "HEAD");
+  fs.writeFileSync(file("check"), "#!/bin/sh\ncat >/dev/null\necho '{\"passed\":false,\"diagnostic\":\"lint failed\"}'\n", { mode: 0o700 });
+  write("installer.yml", { version: 1, integration_targets: { verify: { driver: "workspace", program: file("check"),
+    settings: { base_sha: base, message: "Test" } } } });
+  write(".agent-flow.yml", { version: 1, integrations: { checks: "verify" } });
+  write("flow.yml", definition([{ id: "input", type: "input_request", question: "Patch?", save_as: "change.diff" },
+    { id: "gate", type: "approval", reviewer: "human", artifacts: ["change.diff"], on_approve: "check" },
+    { id: "check", type: "external_action", integration: "checks", approval: "gate", artifacts: ["change.diff"], output: "checked.json" },
+    done]));
+  const configPath = file("installer.yml");
+  const runtime = { config: { configPath } };
+  const start = await cli("run", "flow.yml", "--id", id, "--config", configPath, "--live");
+  expect(start.code, start.output).toBe(3);
+  const answer = stage === "apply" ? "invalid patch" : "--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n";
+  await executeAgentFlowRunAction(store, id, { action: "provide_input", answer, guard: snapshot().guard }, runtime);
+  try {
+    const result = await executeAgentFlowRunAction(store, id, { action: "approve", guard: snapshot().guard }, runtime);
+    expect(result.status).toBe("failed");
+    const receipt = store.recentReceipts(id)[0]!;
+    expect(receipt.status).toBe("failed");
+    const details = JSON.parse(store.receipt(id, receipt.id)!.result!);
+    expect(details.stage).toBe(stage);
+    if (stage === "verify") expect(details.report).toMatchObject({ passed: false, diagnostic: "lint failed" });
+    expect(store.getArtifact(id, "checked.json")).toBeNull();
+    expect(fs.readFileSync(file("file"), "utf8")).toBe("old\n");
+  } finally {
+    for (const entry of git("worktree", "list", "--porcelain").split("\n")) {
+      if (entry.startsWith("worktree " + os.tmpdir() + "/agent-flow-") && entry.endsWith("/checkout")) {
+        git("worktree", "remove", "--force", entry.slice(9));
+      }
+    }
+  }
 });

@@ -204,6 +204,9 @@ still apply across iterations.
 `parallel` executes independent read-only reviews over the same evidence.
 `max_concurrency` defaults to two. Each session starts fresh and writes a
 distinct result. A branch failure prevents publication of the entire group.
+A provider error fails the group by default. Set `on_failure: { then: pause }`
+to allow manual intervention and retry the group within its attempt limits.
+Only `pause` and `fail` are supported as group failure policies.
 `handoff` delivers checksummed artifacts to the named recipient's next model
 request without transferring authority. Other parallel shapes remain
 simulation-only. Execution checks referenced workflows before starting commands.

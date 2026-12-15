@@ -1214,7 +1214,8 @@ async function runAgentFlowCommandPipeline(
         const receiptConflict = stepType === "external_action" && error instanceof AgentFlowRunStateError &&
           (error.code === "AGENT_FLOW_ARTIFACT_STALE" || error.code === "AGENT_FLOW_ARTIFACT_COLLISION");
         return finishFailure(store, runId, completedSteps, stepId, { exitCode: null, timedOut: false, message },
-          error instanceof UncertainDelivery || receiptConflict ? "paused" : "failed", routingBudget.terminalEffects);
+          error instanceof UncertainDelivery || receiptConflict || (stepType === "parallel" && failureThen(step) === "pause")
+            ? "paused" : "failed", routingBudget.terminalEffects);
       }
       completedSteps.push(stepId);
       const routed = routeAfterSuccessfulStep(store, runId, completedSteps, stepId, step, currentSteps, stepIndex, stepLocations, routingBudget);
@@ -3387,13 +3388,22 @@ function persistWaitingStepResume(
         "AGENT_FLOW_GATE_OUTCOME_INVALID"
       );
     }
+    if (response.decidedBy !== undefined && response.decidedBy.trim().length === 0) {
+      throw new AgentFlowRunStateError(
+        `Manual gate ${waiting.stepId} decision actor must be non-empty text.`,
+        "AGENT_FLOW_INTERACTION_INVALID"
+      );
+    }
+
+    const decidedBy = redactAgentFlowSensitiveText(response.decidedBy?.trim() ?? "human");
+    const reason = response.reason?.trim() ? redactAgentFlowSensitiveText(response.reason.trim()) : undefined;
     if (outcome === "pause" || outcome === "paused") {
       store.acceptActionRequest(runId);
       store.updateRun(runId, { context: store.getRun(runId)!.context });
       store.appendRunEvent(runId, {
         type: "manual_gate.paused",
         stepId: waiting.stepId,
-        payload: { outcome }
+        payload: { outcome, decidedBy, ...(reason ? { reason } : {}) }
       });
       return {
         result: {
@@ -3403,13 +3413,6 @@ function persistWaitingStepResume(
         }
       };
     }
-    if (response.decidedBy !== undefined && response.decidedBy.trim().length === 0) {
-      throw new AgentFlowRunStateError(
-        `Manual gate ${waiting.stepId} decision actor must be non-empty text.`,
-        "AGENT_FLOW_INTERACTION_INVALID"
-      );
-    }
-
     if (outcome === "reject" && !response.refreshEvidence && step.require_change_reason === true
         && !response.reason?.trim()) {
       throw new AgentFlowRunStateError("Describe the requested changes before submitting.", "AGENT_FLOW_GATE_OUTCOME_REQUIRED");
@@ -3419,8 +3422,6 @@ function persistWaitingStepResume(
       : ["reject", "fail", "failed", "request_changes"].includes(outcome)
         ? "rejected"
         : "approved";
-    const decidedBy = response.decidedBy ?? "human";
-    const reason = response.reason?.trim() ? redactAgentFlowSensitiveText(response.reason.trim()) : undefined;
     let approvalArtifact: string | undefined;
     if (waiting.kind === "approval" && (approvalStatus === "approved" || approvalStatus === "rejected")) {
       const persistedApproval = store.listApprovals(runId)

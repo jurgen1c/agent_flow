@@ -177,8 +177,8 @@ export function isReviewBoundary(step: AgentFlowWorkflowStep): boolean {
 }
 
 export function canReplaceReviewOutput(step: AgentFlowWorkflowStep, path: string, producer?: string | null): boolean {
-  return step.overwrite === true || step.id === producer || reviewMembers(step).some(member =>
-    member.id === producer && Array.isArray(member.outputs) && member.outputs.includes(path));
+  return step.overwrite === true || nonEmptyString(step.id) === producer || reviewMembers(step).some(member =>
+    nonEmptyString(member.id) === producer && Array.isArray(member.outputs) && member.outputs.includes(path));
 }
 
 // Resolve the group once, with every review result bound to the same decision.
@@ -347,9 +347,9 @@ function collectReviewCycleGraph(steps: AgentFlowWorkflowStep[]): {
     if (group.type !== "parallel" || !Array.isArray(members) ||
         !members.every(member => isRecord(member) && member.type === "review")) continue;
     const after = graph.get(id)!;
-    const children = members as AgentFlowWorkflowStep[];
-    graph.set(id, new Set(children.map(member => String(member.id))));
-    for (const member of children) graph.set(String(member.id), new Set(after));
+    const children = (members as AgentFlowWorkflowStep[]).flatMap(member => nonEmptyString(member.id) ?? []);
+    graph.set(id, new Set(children));
+    for (const child of children) graph.set(child, new Set(after));
   }
   const reviewIds = [...locations]
     .filter(([, location]) => isReviewBoundary(location.steps[location.index]!))

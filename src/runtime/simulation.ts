@@ -20,6 +20,7 @@ import {
 import { prepareAgentFlowMcpArguments } from "./mcp_call";
 import {
   assertAgentFlowAdapterStringSafe,
+  checkExternalEvidence,
   preflightAgentFlowTextInputPath,
   secureAgentFlowReferencedByteInput,
   secureAgentFlowJsonInput,
@@ -527,6 +528,25 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
         state,
         "Approval simulation output must use a normalized static artifact path."
       );
+    }
+  }
+  const external = type === "approval" && step.reviewer === "human"
+    ? state.workflow.steps.find(candidate => candidate.type === "external_action" &&
+        (candidate.approval === id || candidate.staging_consent === id))
+    : type === "external_action" ? step : undefined;
+  if (external && Array.isArray(external.artifacts)) {
+    let total = 0;
+    try {
+      for (const entry of external.artifacts) {
+        const path = canonicalArtifactName(String(entry));
+        const value = state.artifactValues.get(path);
+        if (value === undefined) preflightAgentFlowTextInputPath(state.workflow, "External action evidence", path);
+        else total = checkExternalEvidence(state.workflow, path, typeof value === "string" ? value : JSON.stringify(value), total);
+      }
+    } catch {
+      state.visitedSteps.at(-1)!.outcome = "failed";
+      addUnresolved(state, id, "External action evidence does not meet input safety or size requirements.");
+      return { kind: "terminal", status: "unresolved" };
     }
   }
   if (type === "external_action" && state.approvalStatuses.get(String(step.approval)) !== "approved") {
@@ -1809,6 +1829,8 @@ function loopControl(
 }
 
 function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop: boolean): SequenceControl {
+  const reviews = isReviewBoundary(step);
+  const initialHandoffs = new Map(state.handoffs);
   const initialArtifacts = new Set(state.artifacts);
   const mergedArtifacts = new Set(initialArtifacts);
   const initialArtifactValues = new Map(state.artifactValues);
@@ -1873,6 +1895,23 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
       for (const nested of control.kind === "done" ? nestedLists : []) {
         control = runSequence(nested.filter(isRecord) as AgentFlowWorkflowStep[], state, insideLoop);
         if (control.kind !== "done") break;
+      }
+      if (reviews && control.kind !== "done") {
+        // Review outputs and consumed transfers are committed as one unit.
+        state.artifacts = initialArtifacts;
+        state.artifactValues = initialArtifactValues;
+        state.producedArtifacts = initialProducedArtifacts;
+        state.artifactProducers = initialArtifactProducers;
+        state.approvalStatuses = initialApprovalStatuses;
+        state.approvalInvalidations = initialApprovalInvalidations;
+        state.handoffs = initialHandoffs;
+        if (control.kind === "terminal" && control.status === "paused" &&
+            state.failureAttempts.get(branchId) === state.visits.get(branchId) && state.visits.has(branchId)) {
+          const status = isRecord(step.on_failure) && step.on_failure.then === "pause" ? "paused" : "failed";
+          state.terminalStates.push({ stepId: parallelId, status });
+          return { kind: "terminal", status };
+        }
+        return control;
       }
       for (const artifact of state.artifacts) mergedArtifacts.add(artifact);
       for (const [artifact, producedCount] of state.producedArtifacts) {
