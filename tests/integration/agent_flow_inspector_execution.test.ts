@@ -333,7 +333,13 @@ for (const broken of [false,true]) test("review group shares verified evidence a
   const result=await executeAgentFlowCommandPipeline(store,"ticket",workflow,undefined,providers);
   expect(result.status).toBe(broken?"failed":"completed");
   expect(peak).toBe(2);
-  expect(store.listArtifacts("ticket").length).toBe(broken?1:7);
+  const artifacts = store.listArtifacts("ticket");
+  if (broken) {
+    expect(artifacts.map(item => item.kind).sort()).toEqual(["failure_payload", "fixture"]);
+    expect(store.listFailures("ticket")[0]).toMatchObject({ stepId: "reviews", classification: "parallel_failure" });
+  } else {
+    expect(artifacts).toHaveLength(7);
+  }
 });
 
 for (const strategy of ["ask_user", "fail", "arbiter", "arbiter_then_user", "owner_decides"]) {
