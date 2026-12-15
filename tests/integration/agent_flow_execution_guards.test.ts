@@ -1636,6 +1636,7 @@ for (const staged of [false, true]) test("program-backed merges enforce staging 
     workflow.steps[0]!.then = "stage";
     workflow.steps[1]!.id = " stage ";
     workflow.steps[1]!.on_approve = workflow.steps[2]!.id = "merge_gate";
+    workflow.steps[3]!.type = " external_action ";
     workflow.steps[3]!.approval = " merge_gate ";
     workflow.steps[3]!.staging_consent = " stage ";
   }
@@ -2611,4 +2612,45 @@ for (const input of ["approve", "reject", "cancel"]) test("human rehearsal check
   expect(missing.availableArtifacts).not.toContain("decision.json");
   if (input !== "cancel") expect(missing.missingArtifacts).toEqual([{ stepId: "review", artifact: "watched.md", kind: "input" }]);
   expect(simulate({ "watched.md": "available" }).availableArtifacts.includes("decision.json")).toBe(input !== "cancel");
+});
+
+for (const blocked of [false, true]) test("body jumps retain only active loop frames, blocked=" + blocked, async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "outer", type: "loop", max_iterations: 2, body: [
+      { id: "jump", type: "command", command: "echo jump >> trace", then: "target" },
+      { id: "skipped", type: "loop", max_iterations: 3, then: "complete", body: [
+        { id: "target", type: "command", command: "echo target >> trace" }
+      ] }
+    ] },
+    blocked ? { id: "split", type: "parallel", strategy: "fail_fast", steps: [
+      { id: "worker", type: "command", command: "true" }
+    ] } : { ...gate("finish") }
+  ])));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const sim = simulateAgentFlowWorkflow(workflow, {});
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  if (blocked) {
+    expect(sim.executionBlockers?.[0]).toContain("split");
+    await expect(executeAgentFlowCommandPipeline(store, id, workflow)).rejects.toMatchObject({ code: "AGENT_FLOW_EXECUTION_UNSUPPORTED" });
+    expect(fs.existsSync(file("trace"))).toBe(false);
+  } else {
+    expect((await executeAgentFlowCommandPipeline(store, id, workflow)).status).toBe("paused");
+    expect(fs.readFileSync(file("trace"), "utf8")).toBe("jump\ntarget\njump\ntarget\n");
+    expect(sim.visitedSteps.map(step => step.id)).toEqual(["outer", "jump", "target", "jump", "target", "finish"]);
+    expect(sim.status).toBe("unresolved");
+  }
+});
+
+for (const policy of ["pause", "fail"]) test("oversized simulated transfer stops at handoff, policy=" + policy, () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "transfer", type: "handoff", from: "author", to: "reader", artifacts: ["audit.md"], on_failure: { then: policy } },
+    done
+  ], { sessions: { author, reader: reviewer } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const limit = "é".repeat(5 * 1024 * 1024);
+  const simulate = (value: string) => simulateAgentFlowWorkflow(workflow, { artifacts: { "audit.md": value } });
+  expect(simulate(limit).status).toBe("completed");
+  const failed = simulate(limit + "x");
+  expect(failed.status).toBe(policy === "pause" ? "paused" : "failed");
+  expect(failed.visitedSteps.map(step => step.id)).toEqual(["transfer"]);
 });

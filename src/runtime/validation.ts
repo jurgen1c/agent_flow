@@ -3534,27 +3534,24 @@ export function executionPreflight(workflow: AgentFlowWorkflow) {
   const reviewChildren = new Set(contexts.flatMap(({ type, step }) =>
     type === "parallel" && executableReviewGroup(workflow, step)
       ? reviewMembers(step).map(child => String(child.id).trim()) : []));
-  const graph = buildControlFlowGraph(contexts);
   const byId = new Map(contexts.map((entry) => [entry.id, entry]));
   const byPath = new Map(contexts.map(entry => [entry.path, entry]));
   const ids = new Set(contexts.flatMap(entry => entry.id ?? []));
-  const pending: Array<string | undefined | { exitLoop: string }> = [contexts[0]?.id];
+  // Direct jumps retain entered ancestors only. The same body step can
+  // therefore have different continuations depending on its entry route.
+  type Cursor = { context: StepContext; frames: StepContext[]; exiting?: boolean };
+  const pending: Cursor[] = contexts.length ? [{ context: contexts[0]!, frames: [] }] : [];
   const visited = new Set<string>();
-  const exits = new Set<string>();
   while (pending.length) {
-    const entry = pending.pop();
-    const exiting = typeof entry === "object";
-    const id = exiting ? entry.exitLoop : entry;
-    const seen = exiting ? exits : visited;
-    if (!id || seen.has(id)) continue;
-    seen.add(id);
-    const context = byId.get(id);
-    if (!context) continue;
-    const { step, type } = context;
-    // A loop always enters its first iteration. Only a reachable end of
-    // the body or a continue result can enable the loop's success routes.
+    const { context, frames, exiting } = pending.pop()!;
+    const { step, type, id } = context;
+    if (!id) continue;
+    const key = JSON.stringify([id, exiting, ...frames.map(frame => frame.id)]);
+    if (visited.has(key)) continue;
+    visited.add(key);
     if (type === "loop" && !exiting) {
-      pending.push(byPath.get(context.path + ".body[0]")?.id);
+      const first = byPath.get(context.path + ".body[0]");
+      if (first) pending.push({ context: first, frames: [...frames, context] });
       continue;
     }
     if (type === "parallel") reachableGroups.add(id);
@@ -3567,8 +3564,12 @@ export function executionPreflight(workflow: AgentFlowWorkflow) {
     const routes = directTargets(step);
     for (const target of routes) {
       if (reviewChildren.has(target)) blockers.push(`Route to the review group instead of its member ${target}.`);
+      const destination = byId.get(target);
+      if (destination) pending.push({
+        context: destination,
+        frames: frames.filter(frame => destination.path.startsWith(frame.path + ".body["))
+      });
     }
-    pending.push(...(graph.get(id) ?? []));
     // Execution can resume at the next sibling even when a terminal pause
     // or an interaction route suppresses the ordinary success edge.
     const failure = step.on_failure;
@@ -3583,16 +3584,12 @@ export function executionPreflight(workflow: AgentFlowWorkflow) {
     const loopContinue = type === "result" && nonEmptyString(step.status) === "continue";
     if (canAdvance || loopContinue) {
       const next = context.path.replace(/\[(\d+)\]$/, (_, index) => "[" + (Number(index) + 1) + "]");
-      const sibling = byPath.get(next)?.id;
-      if (sibling && !loopContinue) pending.push(sibling);
-      else {
-        const parentPath = /^(.*)\.body\[\d+\]$/.exec(context.path)?.[1];
-        const owner = parentPath ? byPath.get(parentPath) : undefined;
-        if (owner?.type === "loop" && owner.id) pending.push({ exitLoop: owner.id });
-      }
+      const sibling = byPath.get(next);
+      if (sibling && !loopContinue) pending.push({ context: sibling, frames });
+      else if (frames.length) pending.push({ context: frames.at(-1)!, frames: frames.slice(0, -1), exiting: true });
     }
   }
-  return { blockers, reachableGroups };
+  return { blockers: [...new Set(blockers)], reachableGroups };
 }
 
 function controlFlowDominators(contexts: StepContext[]): Map<string, Set<string>> {

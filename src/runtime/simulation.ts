@@ -195,7 +195,6 @@ interface SimulationState {
 interface SimulationStepLocation {
   steps: AgentFlowWorkflowStep[];
   index: number;
-  insideLoop: boolean;
 }
 
 type SequenceControl =
@@ -364,7 +363,7 @@ export function simulateAgentFlowWorkflow(
       control = { kind: "terminal", status: "unresolved" };
       break;
     }
-    control = runSequence(location.steps, state, location.insideLoop, location.index);
+    control = runSequence(location.steps, state, false, location.index);
   }
   if (control.kind === "terminal") {
     state.status = control.status;
@@ -492,6 +491,10 @@ function runSequence(
   return { kind: "done" };
 }
 
+function simulatedInputText(value: AgentFlowYamlValue): string {
+  return typeof value === "string" ? value : `${JSON.stringify(value)}\n`;
+}
+
 function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop: boolean): SequenceControl {
   const id = nonEmptyString(step.id) ?? "(unnamed)";
   const type = nonEmptyString(step.type) ?? "unknown";
@@ -560,7 +563,7 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
     }
   }
   const external = type === "approval" && step.reviewer === "human"
-    ? state.workflow.steps.find(candidate => candidate.type === "external_action" &&
+    ? state.workflow.steps.find(candidate => nonEmptyString(candidate.type) === "external_action" &&
         (nonEmptyString(candidate.approval) === id || nonEmptyString(candidate.staging_consent) === id))
     : type === "external_action" ? step : undefined;
   if (external && Array.isArray(external.artifacts)) {
@@ -648,14 +651,18 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
       addUnresolved(state, id, "Handoff requires a recipient and evidence.");
       return { kind: "terminal", status: "unresolved" };
     }
-    if (outcome === "failed" || missingStepInputs.length || state.handoffs.has(recipient)) {
+    const paths = step.artifacts.flatMap(item => artifactName(item, state));
+    const oversized = paths.some(path => {
+      const value = state.artifactValues.get(path);
+      return value !== undefined && Buffer.byteLength(simulatedInputText(value)) > MAX_AGENT_FLOW_SESSION_INPUT_BYTES;
+    });
+    if (outcome === "failed" || missingStepInputs.length || oversized || state.handoffs.has(recipient)) {
       missingStepInputs.forEach(entry => state.handledMissingArtifacts.add(missingArtifactKey(entry)));
       state.visitedSteps.at(-1)!.outcome = "failed";
       const status = isRecord(step.on_failure) && nonEmptyString(step.on_failure.then) === "pause" ? "paused" : "failed";
       state.terminalStates.push({ stepId: id, status });
       return { kind: "terminal", status };
     }
-    const paths = step.artifacts.flatMap(item => artifactName(item, state));
     state.handoffs.set(recipient, new Map(paths.map(path => [path, state.artifactValues.get(path)])));
   }
 
@@ -1771,9 +1778,7 @@ function preflightSimulationSessionInput(
     );
     return { sourceBytes: 0, securedBytes: secured.value.byteLength };
   }
-  const source = typeof value === "string"
-    ? Buffer.from(value, "utf8")
-    : Buffer.from(`${JSON.stringify(value)}\n`, "utf8");
+  const source = Buffer.from(simulatedInputText(value), "utf8");
   if (enforceSizeLimits && source.byteLength > MAX_AGENT_FLOW_SESSION_INPUT_BYTES) {
     throw new Error(
       `Session request ${stepId} input ${artifact} exceeds the ${MAX_AGENT_FLOW_SESSION_INPUT_BYTES}-byte input limit.`
@@ -1923,7 +1928,7 @@ function loopControl(
   }
 
   const body = Array.isArray(step.body) ? step.body.filter(isRecord) as AgentFlowWorkflowStep[] : [];
-  const bodyIds = [...collectSimulationStepLocations(body).keys()];
+  const bodyLocations = collectSimulationStepLocations(body);
   const interval = Number(step.every_seconds ?? 0) * 1000;
   const duration = Math.min(Number(step.max_duration_seconds ?? Infinity) * 1000,
     Number(step.max_duration_minutes ?? Infinity) * 60_000);
@@ -1938,13 +1943,20 @@ function loopControl(
       return { kind: "terminal", status: "timed_out" };
     }
     // Iterations start fresh routing paths, but still consume attempts and fixtures.
-    for (const bodyId of bodyIds) state.routingVisits.delete(bodyId);
+    for (const bodyId of bodyLocations.keys()) state.routingVisits.delete(bodyId);
     if (iteration > 0) {
       const guardControl = simulationRecoveryGuard(step, id, state);
       if (guardControl !== undefined) return guardControl;
     }
     state.loopDeadlineMs = deadline;
-    const control = runSequence(body, state, true);
+    let control = runSequence(body, state, true);
+    // Resolve jumps inside this active frame before returning to an outer
+    // sequence. A skipped nested header never starts its own timer or loop.
+    while (control.kind === "target") {
+      const target = bodyLocations.get(control.target);
+      if (!target) break;
+      control = runSequence(target.steps, state, true, target.index);
+    }
     state.loopDeadlineMs = enclosingDeadline;
     if (control.kind === "break_loop") continue;
     if (control.kind !== "done") return control;
@@ -3087,22 +3099,19 @@ function collectSimulationStepIdCounts(
 
 function collectSimulationStepLocations(
   steps: AgentFlowWorkflowStep[],
-  insideLoop = false,
   locations = new Map<string, SimulationStepLocation>()
 ): Map<string, SimulationStepLocation> {
   steps.forEach((step, index) => {
     const id = nonEmptyString(step.id);
     if (id !== undefined && nonEmptyString(step.type) !== undefined) {
-      locations.set(id, { steps, index, insideLoop });
+      locations.set(id, { steps, index });
     }
 
-    const nestedInsideLoop = insideLoop || step.type === "loop";
     for (const field of ["body", "steps"] as const) {
       const nested = step[field];
       if (Array.isArray(nested)) {
         collectSimulationStepLocations(
           nested.filter(isRecord) as AgentFlowWorkflowStep[],
-          nestedInsideLoop,
           locations
         );
       }
@@ -3110,7 +3119,7 @@ function collectSimulationStepLocations(
 
     if (step.type === "parallel" && Array.isArray(step.branches)) {
       const branches = step.branches.filter(isRecord) as AgentFlowWorkflowStep[];
-      collectSimulationStepLocations(branches, insideLoop, locations);
+      collectSimulationStepLocations(branches, locations);
     }
   });
 

@@ -303,7 +303,7 @@ export function checkBoundaries(
         validateDeliverySettings(t);
         if (t.driver === "github.deploy") {
           const producers = steps.filter(
-            (s) => s.type === "external_action" && Array.isArray(step.artifacts) && s.output === step.artifacts[0]
+            (s) => stepRef(s.type) === "external_action" && Array.isArray(step.artifacts) && s.output === step.artifacts[0]
           );
           if (!producers.length || !producers.every(producer => {
             const verifier = runtime.targets[String(producer.integration)];
@@ -329,7 +329,7 @@ export function checkBoundaries(
           gate.type !== "approval" ||
           gate.reviewer !== "human" ||
           stepRef(gate.on_approve) !== stepRef(step.id) ||
-          steps.filter((s) => s.type === "external_action" && stepRef(s.approval) === stepRef(gate.id)).length !== 1 ||
+          steps.filter((s) => stepRef(s.type) === "external_action" && stepRef(s.approval) === stepRef(gate.id)).length !== 1 ||
           !Array.isArray(gate.artifacts) ||
           JSON.stringify(gate.artifacts) !== JSON.stringify(step.artifacts)
         )
@@ -394,7 +394,7 @@ function proposal(
     const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(content);
     total = checkExternalEvidence(workflow, artifact.declaredPath, text, total, artifact.contentType);
     if (index === 0 && (target.driver === "program" || target.driver === "github.deploy")) {
-      const producers = workflow.steps.filter(s => s.type === "external_action" && s.output === path);
+      const producers = workflow.steps.filter(s => stepRef(s.type) === "external_action" && s.output === path);
       const producer = producers.find(s => stepRef(s.id) === artifact.producerStepId);
       const workspace = (s: AgentFlowWorkflowStep) => runtime.targets[String(s.integration)]?.driver === "workspace";
       if ((target.driver === "github.deploy" || producers.some(workspace)) &&
@@ -428,7 +428,7 @@ export function describeAction(
   registry: AgentFlowSessionProviderRegistry
 ) {
   const step = workflow.steps.find(
-    (s) => s.type === "external_action" && (stepRef(s.approval) === stepRef(gate.id) || stepRef(s.staging_consent) === stepRef(gate.id))
+    (s) => stepRef(s.type) === "external_action" && (stepRef(s.approval) === stepRef(gate.id) || stepRef(s.staging_consent) === stepRef(gate.id))
   );
   return step ? proposal(store, runId, step, registry).summary : undefined;
 }

@@ -7421,7 +7421,7 @@ function successfulTransitionFailure(
   const attemptLimit = budget.stepAttemptLimits.get(target);
   // External dispatch budgets require the latest approval and its durable receipt at step entry.
   if (!entersDisagreement && attemptLimit !== undefined && (budget.attempts.get(target) ?? 0) + 1 > attemptLimit
-      && !budget.terminalEffects.workflow.steps.some(step => normalizedTarget(step.id) === target && step.type === "external_action")) {
+      && !budget.terminalEffects.workflow.steps.some(step => normalizedTarget(step.id) === target && normalizedTarget(step.type) === "external_action")) {
     return finishRoutingFailure(store, runId, completedSteps, stepId, target, {
       exitCode: null,
       timedOut: false,
