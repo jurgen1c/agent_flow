@@ -2193,3 +2193,72 @@ test("resume reattaches a child paused before the parent wrote its interruption"
   expect(fs.readFileSync(file("trace"), "utf8")).toBe("first\n");
   expect(store.listRuns()).toHaveLength(2);
 });
+
+test("lease recovery records the reattached child and dispatches the next loop iteration", async () => {
+  const child = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "first", type: "command", command: "echo ran >> trace; echo data > result.txt", outputs: ["result.txt"], overwrite: true }
+  ], { name: "child" })));
+  const parent = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "timer", type: "loop", max_iterations: 2, body: [
+      { id: "call", type: "workflow", workflow: "child", inputs: {}, outputs: ["result.txt"], overwrite: true }
+    ] }
+  ], { name: "parent" })));
+  const workflows = createAgentFlowWorkflowRegistry().register(parent.name, parent).register(child.name, child);
+  createAgentFlowLifecycleRun(store, { id, workflow: parent });
+  const upsert = store.upsertStep.bind(store);
+  store.upsertStep = input => {
+    if (input.runId === id && input.stepId === "call" && input.status === "completed") {
+      throw Object.assign(new Error("interrupted"), { code: "AGENT_FLOW_RUN_LOCK_LOST" });
+    }
+    upsert(input);
+  };
+  await expect(executeAgentFlowCommandPipeline(store, id, parent, undefined, undefined, undefined, undefined, workflows))
+    .rejects.toThrow("interrupted");
+  store.acquireRunLock(id, "run", { ttlMs: 60_000 });
+  store.close();
+  store = await openAgentFlowRunState({ cwd });
+  const result = await executeAgentFlowCommandPipeline(store, id, parent, undefined, undefined, undefined, undefined, workflows);
+  expect(result.status).toBe("completed");
+  expect(store.listSteps(id).filter(s => s.stepId === "call").map(s => s.status)).toEqual(["completed", "completed"]);
+  const { inspectionPreview } = await import("../../src/runtime/run_inspection");
+  expect(inspectionPreview(store, id, "result.txt", store.getArtifact(id, "result.txt")!.checksum!)?.text).toBe("data\n");
+  expect(fs.readFileSync(file("trace"), "utf8")).toBe("ran\nran\n");
+});
+
+test("preview protects promoted and forwarded copies of human answers", async () => {
+  const { workflows, childId } = await pausedChild([{ id: "save", type: "input_request", question: "Text?", save_as: "x.md" }]);
+  const action = await executeAgentFlowRunAction(store, id, {
+    action: "provide_input", guard: snapshot().guard, answer: "personal note"
+  }, { workflows });
+  expect(action.status).toBe("completed");
+  const answer = store.getArtifact(id, "x.md")!;
+  const receiving = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([done], { name: "receiving" })));
+  createAgentFlowLifecycleRun(store, { id: "forwarded", workflow: receiving, parentRunId: id });
+  store.writeArtifact({ id: "copy", runId: "forwarded", path: "copy.md", contentType: "text/plain", content: "personal note",
+    kind: "recovery_input", metadata: { parentRunId: id, sourceArtifactId: answer.id, sourcePath: "x.md" } });
+  const server = await startAgentFlowRunInspectionApi({ cwd, port: 0, readOnly: true });
+  try {
+    for (const [run, path] of [[childId, "x.md"], [id, "x.md"], ["forwarded", "copy.md"]] as const) {
+      const checksum = store.getArtifact(run, path)!.checksum;
+      const headers = { "x-agent-flow-token": server.token, "x-agent-flow-run-id": encodeURIComponent(run) };
+      const response = await fetch(server.url + "/api/run?section=preview&path=" + path + "&checksum=" + checksum, { headers });
+      expect(response.status, run).toBe(409);
+      expect(await response.text()).not.toContain("personal note");
+    }
+  } finally {
+    await server.close();
+  }
+});
+
+for (const policy of [undefined, "pause", " pause ", "fail"]) test("review group and member failures agree for " + policy, () => {
+  const workflow = reviewCycle("cancel");
+  const group = workflow.steps[0]!;
+  workflow.style = "pipeline";
+  workflow.steps = [group, { ...done, id: "pause" }, { ...done, id: "fail" }];
+  if (policy) group.on_failure = { then: policy };
+  for (const target of ["reviews", "left"]) {
+    const sim = simulateAgentFlowWorkflow(workflow, { artifacts: { "patch.md": "review" }, steps: { [target]: { outcome: "failed" } } });
+    expect(sim.status).toBe(policy?.trim() === "pause" ? "paused" : "failed");
+    expect(sim.visitedSteps.some(visit => visit.id === "pause" || visit.id === "fail")).toBe(false);
+  }
+});

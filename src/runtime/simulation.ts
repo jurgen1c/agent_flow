@@ -637,6 +637,7 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
 
   if (outcome === "failed") {
     state.failureAttempts.set(id, Math.max(state.failureAttempts.get(id) ?? 0, visit + 1));
+    if (type === "parallel" && isReviewBoundary(step)) return reviewGroupFailure(step, id, state);
     if (type === "external_action") {
       state.terminalStates.push({ stepId: id, status: "paused" });
       return { kind: "terminal", status: "paused" };
@@ -1901,6 +1902,12 @@ function loopControl(
   return { kind: "done" };
 }
 
+function reviewGroupFailure(step: AgentFlowWorkflowStep, stepId: string, state: SimulationState): SequenceControl {
+  const status = isRecord(step.on_failure) && nonEmptyString(step.on_failure.then) === "pause" ? "paused" : "failed";
+  state.terminalStates.push({ stepId, status });
+  return { kind: "terminal", status };
+}
+
 function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop: boolean): SequenceControl {
   const reviews = isReviewBoundary(step);
   if (reviews) {
@@ -1909,10 +1916,8 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
       const evidence = Array.isArray(member.artifacts) ? member.artifacts : [];
       if (pending && [...pending].some(([path, value]) => !evidence.includes(path) || !state.artifacts.has(path)
           || !isDeepStrictEqual(state.artifactValues.get(path), value))) {
-        const status = isRecord(step.on_failure) && nonEmptyString(step.on_failure.then) === "pause" ? "paused" : "failed";
         state.visitedSteps.at(-1)!.outcome = "failed";
-        state.terminalStates.push({ stepId: nonEmptyString(step.id)!, status });
-        return { kind: "terminal", status };
+        return reviewGroupFailure(step, nonEmptyString(step.id)!, state);
       }
     }
   }
@@ -1985,9 +1990,7 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
         state.handoffs = initialHandoffs;
         if (control.kind === "terminal" && control.status === "paused" &&
             state.failureAttempts.get(branchId) === state.visits.get(branchId) && state.visits.has(branchId)) {
-          const status = isRecord(step.on_failure) && step.on_failure.then === "pause" ? "paused" : "failed";
-          state.terminalStates.push({ stepId: parallelId, status });
-          return { kind: "terminal", status };
+          return reviewGroupFailure(step, parallelId, state);
         }
         return control;
       }

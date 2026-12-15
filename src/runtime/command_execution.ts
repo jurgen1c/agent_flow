@@ -662,8 +662,13 @@ function recoverInterruptedExecution(
     });
   }
   const completedSteps = completedStepsFromExecutionEvents(store, lock.runId);
+  // Finishing a step makes it immutable. Keep the specific workflow attempt
+  // open when its child is already durable and will be reattached.
+  const reattaching = cursorStepId && latestCursorStep?.status === "running" && !cursorHasPersistedFailure
+      && interruptedWorkflowChild(store, lock.runId, cursorStepId)
+    ? { stepId: cursorStepId, attempt: latestCursorStep.attempt } : undefined;
   return {
-    attempts: store.recoverInterruptedRun(lock),
+    attempts: store.recoverInterruptedRun(lock, reattaching),
     routing,
     completedSteps,
     ...(cursorStepId === undefined ? {} : { cursorStepId }),
@@ -7573,8 +7578,7 @@ function serviceIdentifiers(result: AgentFlowRunStateValue): Record<string, stri
 function interruptedWorkflowChild(store: AgentFlowRunStateStore, runId: string, stepId: string) {
   const latest = store.latestStepRecoveryState(runId, stepId);
   if (!latest) return;
-  // Lease recovery can mark an unfinished attempt cancelled before routing.
-  const incomplete = latest.status === "running" || (latest.status === "cancelled" && latest.output === null);
+  const incomplete = latest.status === "running";
   if (!incomplete && latest.status !== "paused") return;
   const childRunId = workflowChildId(runId, stepId, latest.attempt);
   const child = store.getRun(childRunId);

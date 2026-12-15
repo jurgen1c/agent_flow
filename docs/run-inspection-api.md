@@ -91,6 +91,8 @@ from the request evidence or artifact inventory. The server verifies the
 artifact and reads up to 128 KiB of UTF-8 text. It applies sensitive input
 checks even when a provider may see raw inputs. It refuses stale checksums,
 input answers, sensitive paths and unsupported content with HTTP 409.
+For copied artifacts, the inspector checks the source chain and withholds
+the preview if a source is restricted, missing or has a different checksum.
 Review redacted or unavailable evidence at its trusted source before deciding.
 
 The browser requests `/api/run?section=overview` first and loads `state` only

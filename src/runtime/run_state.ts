@@ -792,7 +792,10 @@ export class AgentFlowRunStateStore {
       );
   }
 
-  recoverInterruptedRun(lock: AgentFlowRunLockRecord): Record<string, number> {
+  recoverInterruptedRun(
+    lock: AgentFlowRunLockRecord,
+    reattaching?: { stepId: string; attempt: number }
+  ): Record<string, number> {
     this.assertOpen();
     if (!lock.recoveredStaleLock) {
       throw new AgentFlowRunStateError(
@@ -822,8 +825,9 @@ export class AgentFlowRunStateStore {
       this.database.run(
         `UPDATE run_steps SET status = 'cancelled', updated_at = ?, finished_at = COALESCE(finished_at, ?)
          WHERE run_id = ? AND finished_at IS NULL
-           AND json_extract(input_json, '$.type') IS NOT 'loop'`,
-        [timestamp, timestamp, lock.runId]
+           AND json_extract(input_json, '$.type') IS NOT 'loop'
+           AND NOT (step_id IS ? AND attempt IS ?)`,
+        [timestamp, timestamp, lock.runId, reattaching?.stepId ?? null, reattaching?.attempt ?? null]
       );
       this.database.run(
         `UPDATE sessions SET status = 'waiting', updated_at = ?, finished_at = NULL

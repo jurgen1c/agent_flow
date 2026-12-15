@@ -725,13 +725,36 @@ export function inspectionGraph(store: AgentFlowRunStateStore, runId: string) {
   return { ...graph, attempts: store.latestStepStatuses(runId) };
 }
 
+// Copies have their own kind and may be renamed. Follow the recorded
+// source, including copies written by older runtimes, without reading it.
+function previewAllowed(store: AgentFlowRunStateStore, artifact: AgentFlowArtifactRecord): boolean {
+  const seen = new Set<string>();
+  for (;;) {
+    const path = artifact.declaredPath;
+    const key = JSON.stringify([artifact.runId, artifact.id]);
+    if (seen.has(key) || artifact.kind === "input_request" ||
+        path.split(/[/.]/).some(agentFlowInputKeyLooksSensitive) ||
+        /(?:^|\/)\.env(?:$|\.)|\.(?:pem|key|p12)$/i.test(path)) return false;
+    seen.add(key);
+    const meta = artifact.metadata;
+    const attachment = artifact.kind === "failure_attachment" && typeof meta.sourcePath === "string";
+    const run = attachment ? artifact.runId : meta.parentRunId ?? meta.childRunId ?? meta.recoveryRunId;
+    const sourceId = meta.sourceArtifactId ?? meta.childArtifactId ?? meta.recoveryArtifactId;
+    if (run === undefined && sourceId === undefined) return true;
+    const sourcePath = meta.sourcePath ?? path;
+    if (typeof run !== "string" || typeof sourcePath !== "string") return false;
+    const source = store.getArtifactMetadataForInspection(run, sourcePath);
+    if (!source || (!attachment && source.id !== sourceId) || source.checksum !== artifact.checksum) return false;
+    artifact = source;
+  }
+}
+
 export function inspectionPreview(store: AgentFlowRunStateStore, runId: string, path: string, checksum: string) {
   if (!isNormalizedStaticAgentFlowArtifactPath(path) || !/^sha256:[0-9a-f]{64}$/.test(checksum)) return null;
   const artifact = store.getArtifactMetadataForInspection(runId, path);
   if (!artifact || artifact.checksum !== checksum || !["available", "overwritten"].includes(artifact.status)) return null;
-  if (path.split(/[/.]/).some(agentFlowInputKeyLooksSensitive) || artifact.kind === "input_request"
-      || /(?:^|\/)\.env(?:$|\.)|\.(?:pem|key|p12)$/i.test(path)) return null;
   try {
+    if (!previewAllowed(store, artifact)) return null;
     const snapshot = store.readArtifactRecordForInspection(artifact, { maxBytes: 128 * 1024 });
     const raw = new TextDecoder("utf-8", { fatal: true }).decode(snapshot.content);
     if (raw.includes("\0") || raw.includes("PRIVATE KEY-----")) return null;
