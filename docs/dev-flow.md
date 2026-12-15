@@ -34,8 +34,9 @@ agent-flow inspect --actions --port 0
 
 Live runs and configuration checks validate every integration alias. Offline
 runs resolve only the integrations needed for their configured providers.
-A relative `--config` path on `run`, `resume` or `inspect` starts in the
-directory where you invoke that command.
+On `run`, `resume` and `inspect`, relative paths in `--config` or
+`AGENT_FLOW_CONFIG` start in the directory where you invoke the command.
+The flag takes precedence.
 
 A pause returns exit code 3. Open the private loopback URL, select **Needs
 review**, and supply intake details. Include the source excerpts needed to
@@ -43,7 +44,11 @@ produce a patch. The API model receives only supplied context. Review the
 destination and each artifact before deciding. A change request sends the
 decision note back to the engineer. The four reviewers see the same ticket,
 plan, actual diff and verifier report. Findings go to human judgment before
-a bounded revision. The example allows up to three review rounds.
+a bounded revision. The example budgets 17 model calls for planning,
+implementation, three rounds of four reviewers and up to three revisions.
+After a third revision passes checks, a human resolves the disagreement.
+Approval there still requires a separate developer decision. Further changes
+require a new run once the model budget is exhausted.
 
 Changing a pinned integration or model binding blocks continuation. Keep
 existing files available. If starting over, check prior service receipts

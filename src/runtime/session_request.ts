@@ -2557,7 +2557,7 @@ export async function prepareReviewGroup(
     publish() {
       verify();
       for (const publish of publishers) publish();
-      return { reviewers: members.map(member => String(member.reviewer)), evidence };
+      return { reviewers: members.map(member => requiredName(member.reviewer, "Reviewer")), evidence };
     }
   };
 }

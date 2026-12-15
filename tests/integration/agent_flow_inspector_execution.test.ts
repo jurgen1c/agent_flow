@@ -539,7 +539,8 @@ else {
       const {waiting,guard}=snapshot();
       if(!waiting) break;
       gates.push(waiting.stepId);
-      const revise=waiting.stepId==="developer" && gates.filter(g=>g==="developer").length===1;
+      const revise=waiting.stepId==="developer" && gates.filter(g=>g==="developer").length<=3;
+      if (waiting.stepId === "reviews") expect(waiting.kind).toBe("disagreement");
       const result=await executeAgentFlowRunAction(store,"ticket",revise ? {guard,action:"reject",reason:"Document the change."} : waiting.kind==="input_request"
         ? {guard,action:"provide_input",answer:"request"} : {guard,action:"approve"},{config:{configPath}});
       if (waiting.stepId === "push_consent") {
@@ -557,7 +558,8 @@ else {
         throw new Error(waiting.stepId+" "+result.message);
     }
     expect(store.getRun("ticket")?.status).toBe("completed");
-    expect(gates.filter(g=>g==="developer")).toHaveLength(2);
+    expect(gates.filter(g=>g==="developer")).toHaveLength(4);
+    expect(gates.filter(g=>g==="reviews")).toHaveLength(1);
     expect(gates.slice(-7)).toEqual(["staging_consent","merge_consent","stage_health","production_consent","health_consent","update","send_consent"]);
     expect(fs.readFileSync(path.join(cwd,"file"),"utf8")).toBe("old\n");
     const evidence=JSON.parse(store.readArtifact("ticket","checked.json").content.toString());

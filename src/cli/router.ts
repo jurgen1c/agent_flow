@@ -121,13 +121,15 @@ async function inspectRuns(args: string[], streams: AgentFlowCliStreams, options
     else if (flag === "--port" && port === undefined && /^\d+$/.test(args[i+1] ?? "") && Number(args[i+1]) <= 65535) {
       port = Number(args[++i]);
     } else if (flag === "--config" && !configPath && args[i+1] && !args[i+1].startsWith("--")) {
-      configPath = path.resolve(options.cwd ?? process.cwd(), args[++i]!);
+      configPath = args[++i]!;
     } else {
       streams.stderr.write(inspectionUsage + "\n");
       return 1;
     }
   }
   try {
+    configPath ??= (options.env ?? process.env).AGENT_FLOW_CONFIG;
+    if (configPath !== undefined) configPath = path.resolve(options.cwd ?? process.cwd(), configPath);
     const server = await startAgentFlowRunInspectionApi({
       cwd: options.cwd, port, readOnly: !actions,
       actionRuntime: { config: { configPath, env: options.env, homeDir: options.homeDir } }

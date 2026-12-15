@@ -7,10 +7,11 @@ collaboration:
   max_review_cycles: 3
   on_disagreement: { strategy: ask_user }
 limits:
-  max_recovery_cycles: 2
-  max_model_calls: 16
-  max_frontier_calls: 16
-  max_step_attempts: { revise: 2, developer: 3 }
+  max_recovery_cycles: 3
+  # Plan, implementation, three rounds of four reviewers and up to three revisions.
+  max_model_calls: 17
+  max_frontier_calls: 17
+  max_step_attempts: { revise: 3, developer_revision: 3, developer: 4 }
 sessions:
   planner: { provider: planner, role: planner, resume: false }
   engineer: { provider: engineer, role: implementer, resume: false }

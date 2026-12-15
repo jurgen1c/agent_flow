@@ -4748,12 +4748,14 @@ export function executableReviewGroup(workflow: AgentFlowWorkflow, group: AgentF
         member.then || member.goto || member.on_failure || member.steps || member.body ||
         !Array.isArray(member.artifacts) || !member.artifacts.length ||
         !member.artifacts.every(isNormalizedStaticAgentFlowArtifactPath) ||
-        !Array.isArray(member.outputs) || !member.outputs.length || reviewers.has(member.reviewer)) return false;
-    const session = workflow.sessions?.[member.reviewer];
+        !Array.isArray(member.outputs) || !member.outputs.length) return false;
+    const reviewer = nonEmptyString(member.reviewer);
+    if (!reviewer || reviewers.has(reviewer)) return false;
+    const session = workflow.sessions?.[reviewer];
     if (!isRecord(session) || session.resume === true || !isRecord(session.authority) ||
         session.authority.can_modify_files || session.authority.can_merge ||
-        (member.session && member.session !== member.reviewer)) return false;
-    reviewers.add(member.reviewer);
+        (member.session && nonEmptyString(member.session) !== reviewer)) return false;
+    reviewers.add(reviewer);
     evidence ??= JSON.stringify(member.artifacts);
     if (evidence !== JSON.stringify(member.artifacts)) return false;
     for (const output of member.outputs) {

@@ -480,12 +480,16 @@ for (const outcome of ["cancel", "fail"]) test("stale recovery honors a committe
   expect(store.listApprovals(id)).toHaveLength(0);
 });
 
-test("inspect resolves relative installer config from the invocation subdirectory", async () => {
+for (const source of ["flag", "environment"])
+  test("inspect resolves relative installer config from the invocation subdirectory via " + source, async () => {
   expect((await delivery("message.md")).code).toBe(3);
   fs.mkdirSync(file("sub"));
   fs.renameSync(file("installer.yml"), file("sub/installer.yml"));
   const child = Bun.spawn([process.execPath, path.resolve(import.meta.dir, "../../src/cli/index.ts"),
-    "inspect", "--port", "0", "--actions", "--config", "installer.yml"], { cwd: file("sub"), stdout: "pipe", stderr: "pipe" });
+    "inspect", "--port", "0", "--actions", ...(source === "flag" ? ["--config", "installer.yml"] : [])], {
+      cwd: file("sub"), stdout: "pipe", stderr: "pipe",
+      env: { ...process.env, AGENT_FLOW_CONFIG: source === "flag" ? "missing.yml" : "installer.yml" }
+    });
   try {
     let output = "";
     for await (const chunk of child.stdout) {
@@ -3070,4 +3074,32 @@ for (const reason of ["  Looks fine  ", "  "]) test("parallel disagreement publi
   } });
   expect(result.visitedSteps.at(-1)?.id).toBe("verify");
   expect(result.status).toBe("completed");
+});
+
+for (const duplicate of [true, false]) test("parallel review compares effective reviewer identities, duplicate=" + duplicate, () => {
+  const workflow = reviewCycle("cancel");
+  Object.assign(workflow.sessions!, { " left ": reviewer });
+  const members = workflow.steps[0]!.steps as Array<{ reviewer: string }>;
+  members[duplicate ? 1 : 0]!.reviewer = " left ";
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const blockers = simulateAgentFlowWorkflow(workflow, {}).executionBlockers ?? [];
+  expect(blockers.some(text => text.includes("reviews (parallel)"))).toBe(duplicate);
+});
+
+for (const changes of [true, false]) test("live development reaches human resolution after three rounds, findings=" + changes, () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(fs.readFileSync(path.resolve(import.meta.dir, "../../examples/dev-flow/live.yml"), "utf8"));
+  const approval = { input: "approve" };
+  const patch = { outputs: { "change.diff": "diff", "summary.md": "summary" } };
+  const review = changes ? { status: "changes_requested", findings: [{ summary: "adjust" }] } : { status: "approved", findings: [] };
+  const simulation = simulateAgentFlowWorkflow(workflow, { steps: {
+    intake: { input: "ticket" }, ticket_consent: approval, ticket: { outputs: { "issue.json": {} } },
+    context: { input: "source" }, plan: { outputs: { "plan.md": "plan" } }, plan_review: approval,
+    implement: patch, check_consent: approval, checks: { outputs: { "checked.json": {} } },
+    correctness: { outputs: { "logic.json": review } }, performance: { outputs: { "database.json": review } },
+    complexity: { outputs: { "simplicity.json": review } }, idioms: { outputs: { "framework.json": review } },
+    clarify: { input: "Revise." }, revise: patch, developer: { input: "reject", reason: "Revise." }, developer_revision: patch
+  } }, undefined, () => ({ kind: "frontier" }));
+  expect(simulation.status).toBe("paused");
+  expect(simulation.visitedSteps.at(-1)?.id, JSON.stringify(simulation.terminalStates)).toBe("reviews:disagreement:user");
+  expect(simulation.visitedSteps.filter(step => step.id === "checks")).toHaveLength(4);
 });
