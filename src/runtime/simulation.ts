@@ -51,7 +51,7 @@ import {
   type AgentFlowConditionReferenceResolver
 } from "./condition";
 import { AgentFlowFailureClassificationError } from "./failure_classification";
-import { createAgentFlowReviewPrompt, parseAgentFlowReviewResult } from "./review";
+import { createAgentFlowReviewPrompt, reviewFocus, parseAgentFlowReviewResult } from "./review";
 import {
   createAgentFlowApprovalPrompt,
   defaultAgentFlowApprovalOutputPath,
@@ -1625,6 +1625,7 @@ function preflightSimulationGeneratedSessionPrompt(
   if (!["approval", "review", "consult", "challenge"].includes(type ?? "")) return;
   const secureGeneratedField = (value: string, field: string): string =>
     secureAgentFlowTextInput(state.workflow, `${type} ${stepId} ${field}`, value).value;
+  const reviewer = state.workflow.sessions?.[nonEmptyString(step.reviewer) ?? ""];
   const createGeneratedPrompt = (transformField: (value: string, field: string) => string) => type === "approval"
     ? createAgentFlowApprovalPrompt(
       stepId,
@@ -1639,7 +1640,8 @@ function preflightSimulationGeneratedSessionPrompt(
         requiredSimulationPromptField(step.reviewer, `Review ${stepId} reviewer`),
         transformField(requiredSimulationPromptField(step.subject, `Review ${stepId} subject`), "subject"),
         inputs,
-        outputs
+        outputs,
+        reviewFocus(isRecord(reviewer) ? reviewer.role : undefined, step.focus, transformField)
       )
       : type === "consult"
         ? createAgentFlowConsultPrompt(

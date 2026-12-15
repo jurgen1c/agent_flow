@@ -1667,6 +1667,10 @@ function validateLoopBounds(contexts: StepContext[], errors: AgentFlowWorkflowIs
       continue;
     }
 
+    if (context.step.on_failure !== undefined) {
+      addStepIssue(errors, context, "workflow.loop.on_failure.unsupported", "on_failure",
+        "Loop limits are terminal and do not support on_failure. Configure failure handling on body steps.");
+    }
     for (const field of ["max_iterations", "max_duration_seconds", "max_duration_minutes", "every_seconds"]) {
       const value = context.step[field];
       if (value !== undefined && (typeof value !== "number" || !Number.isFinite(value)

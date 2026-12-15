@@ -162,6 +162,10 @@
       },
       "allOf": [
         {
+          "if": { "properties": { "type": { "const": "loop" } }, "required": ["type"] },
+          "then": { "properties": { "on_failure": false } }
+        },
+        {
           "if": { "properties": { "type": { "const": "handoff" } }, "required": ["type"] },
           "then": { "required": ["from", "to", "artifacts"], "properties": {
             "output": false,

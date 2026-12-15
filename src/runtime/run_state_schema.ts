@@ -64,7 +64,7 @@ export function initializeAgentFlowRunStateSchema(database: SchemaDatabase, sche
   if (existingVersion === "5" && schemaVersion === 6) {
     database.exec("BEGIN IMMEDIATE");
     try {
-      database.exec(receiptsTable);
+      if (existingSchemaVersion(database) === "5") database.exec(receiptsTable);
       database.exec("UPDATE run_state_metadata SET value = '6' WHERE key = 'schema_version' AND value = '5'");
       database.exec("COMMIT");
     } catch (error) {
@@ -103,8 +103,8 @@ function schemaNeedsRepair(database: SchemaDatabase): boolean {
 function createSchema(database: SchemaDatabase, schemaVersion: number, requireEmpty = false): void {
   database.exec("BEGIN IMMEDIATE");
   try {
+    const lockedVersion = existingSchemaVersion(database);
     if (requireEmpty) {
-      const lockedVersion = existingSchemaVersion(database);
       if (lockedVersion === null) verifyEmptyDatabase(database, schemaVersion);
       else if (lockedVersion !== String(schemaVersion)) throw schemaVersionError(lockedVersion, schemaVersion);
     }
@@ -268,7 +268,12 @@ CREATE TABLE IF NOT EXISTS budgets (
   PRIMARY KEY (run_id, id)
 );
     `);
-    database.exec(receiptsTable);
+    if (lockedVersion === "6" && !database.get("SELECT name FROM sqlite_master WHERE type='table' AND name='action_receipts'")) {
+      throw new AgentFlowRunStateSchemaVersionError(
+        "Missing Agent Flow receipt ledger. Restore the database from a verified backup before resuming deliveries."
+      );
+    }
+    if (schemaVersion === 6) database.exec(receiptsTable);
     database.run("INSERT OR IGNORE INTO run_state_metadata (key, value) VALUES ('schema_version', ?)", [String(schemaVersion)]);
     database.exec("COMMIT");
   } catch (error) {

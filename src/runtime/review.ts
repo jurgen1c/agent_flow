@@ -38,6 +38,11 @@ export class AgentFlowReviewError extends Error {
   }
 }
 
+export function reviewFocus(role: unknown, focus: unknown, transform: (value: string, field: string) => string): string {
+  return [role, focus].filter((value): value is string => typeof value === "string")
+    .map(value => transform(value, "focus")).join(" — ");
+}
+
 export function createAgentFlowReviewPrompt(
   stepId: string,
   reviewer: string,

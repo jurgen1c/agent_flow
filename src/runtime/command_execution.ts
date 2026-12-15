@@ -698,6 +698,9 @@ async function runAgentFlowCommandPipeline(
       "AGENT_FLOW_RUN_COLLISION"
     );
   }
+  // Ancestors cannot begin another iteration while this child owns the call.
+  // Resolve the bound once, then check the clock at every child step.
+  const ancestorDeadline = assertAncestorLoopDeadlines(store, existing);
   store.validateApprovalInvalidationConfiguration(runId);
   const notificationIssue = validateAgentFlowNotifications(workflow)[0];
   if (notificationIssue !== undefined) {
@@ -720,6 +723,9 @@ async function runAgentFlowCommandPipeline(
   for (const location of stepLocations.values()) {
     const step = location.steps[location.index]!;
     if (normalizedTarget(step.type) !== "loop") continue;
+    if (step.on_failure !== undefined) {
+      throw new AgentFlowRunStateError("Loop steps cannot declare on_failure.", "AGENT_FLOW_WORKFLOW_INVALID");
+    }
     const first = Array.isArray(step.body) ? step.body[0] : undefined;
     const body = isWorkflowStep(first) ? stepLocations.get(requiredStepId(first))?.steps : undefined;
     if (!body || ![step.max_iterations, step.max_duration_seconds, step.max_duration_minutes]
@@ -930,7 +936,13 @@ async function runAgentFlowCommandPipeline(
     }
   }
 
-  while (true) {
+  execution: while (true) {
+    if (Date.now() >= ancestorDeadline) {
+      const cursor = store.getRun(runId)!.currentStepId ?? completedSteps.at(-1) ?? runId;
+      return finishFailure(store, runId, completedSteps, cursor, {
+        exitCode: null, timedOut: true, message: "Enclosing workflow loop deadline expired."
+      }, "failed", routingBudget.terminalEffects);
+    }
     const active = activeLoopFrame(store, runId, loops.get(currentSteps));
     if (active) {
       const { parent, loopId, frame } = active;
@@ -938,7 +950,7 @@ async function runAgentFlowCommandPipeline(
       if (typeof progress?.iteration !== "number" || typeof progress.startedAt !== "number") {
         throw new AgentFlowRunStateError(`Invalid loop checkpoint for ${loopId}.`, "AGENT_FLOW_RESUME_STATE");
       }
-      const deadline = enclosingDeadline(store, runId, parent, progress.startedAt);
+      const deadline = Math.min(ancestorDeadline, enclosingDeadline(store, runId, parent, progress.startedAt));
       if (stepIndex >= currentSteps.length || Date.now() >= deadline) {
         const route = await advanceLoop(store, runId, workflow, completedSteps, parent, bodies.get(loopId)!,
           stepLocations, routingBudget, frame.attempt, progress.iteration, progress.startedAt, deadline, progress.wakeAt);
@@ -1039,6 +1051,11 @@ async function runAgentFlowCommandPipeline(
           if (stopped !== undefined) {
             persistWorkflowStepInterruption(store, runId, stepId, attempt, child.runId, stopped);
             return stoppedPipelineResult(store, runId, completedSteps)!;
+          }
+          if (Date.now() >= Math.min(ancestorDeadline, activeLoopDeadline(store, runId, active?.parent))) {
+            if (child.status === "paused") transitionAgentFlowLifecycleRun(store, child.runId, "cancel", notifications);
+            persistWorkflowStepInterruption(store, runId, stepId, attempt, child.runId, "cancelled");
+            continue execution;
           }
           if (child.status === "paused") {
             return pauseForNestedWorkflow(
@@ -1180,7 +1197,11 @@ async function runAgentFlowCommandPipeline(
               ({ path, checksum: store.readArtifact(runId, path).artifact.checksum })) };
             store.updateRun(runId, { context: { ...context, handoffs: { ...handoffs, [to]: result } as AgentFlowRunStateValue } });
           }
-          const output = { attempt, result };
+          // The ledger and optional artifact retain the full response. Timeline
+          // pages and portable history need only its stable operation reference.
+          const output: AgentFlowRunStateValue = delivery && operation
+            ? { attempt, receiptId: operation.key, status: "completed", ...(typeof step.output === "string" ? { artifact: step.output } : {}) }
+            : { attempt, result };
           store.upsertStep({ ...record, status: "completed", output });
           store.appendRunEvent(runId, { type: "step.completed", stepId, payload: output });
         });
@@ -7452,7 +7473,9 @@ function createSuccessfulRoutingBudget(
 
 // Direct child actions do not traverse resumeNestedWorkflowWaitingStep. Follow
 // the persisted links before accepting a response or changing a paused cursor.
-export function assertAncestorLoopDeadlines(store: AgentFlowRunStateStore, run: AgentFlowRunRecord): void {
+export function assertAncestorLoopDeadlines(store: AgentFlowRunStateStore, run: AgentFlowRunRecord): number {
+  if (run.parentRunId === null) return Infinity;
+  let deadline = Infinity;
   let child = run;
   const seen = new Set([run.id]);
   while (child.parentRunId) {
@@ -7460,10 +7483,13 @@ export function assertAncestorLoopDeadlines(store: AgentFlowRunStateStore, run: 
     if (!parent || seen.has(parent.id)) throw new AgentFlowRunStateError("Invalid run ancestry.", "AGENT_FLOW_RESUME_STATE");
     seen.add(parent.id);
     const waiting = mapping(parent.context.waiting);
-    if (waiting?.kind === "workflow" && waiting.childRunId === child.id) {
+    const stepId = waiting?.kind === "workflow" && waiting.childRunId === child.id
+      ? String(waiting.stepId) : parent.status === "running" ? parent.currentStepId : null;
+    if (stepId) {
       const workflow = mapping(parent.context.workflow) as AgentFlowWorkflow;
-      const location = collectRuntimeStepLocations(workflow.steps).get(String(waiting.stepId));
-      if (Date.now() >= activeLoopDeadline(store, parent.id, location?.parentLoop)) {
+      const location = collectRuntimeStepLocations(workflow.steps).get(stepId);
+      deadline = Math.min(deadline, activeLoopDeadline(store, parent.id, location?.parentLoop));
+      if (Date.now() >= deadline) {
         throw new AgentFlowRunStateError(
           `Enclosing loop deadline expired. Resume parent run ${parent.id} to settle the timeout.`, "AGENT_FLOW_RESUME_STATE"
         );
@@ -7471,6 +7497,7 @@ export function assertAncestorLoopDeadlines(store: AgentFlowRunStateStore, run: 
     }
     child = parent;
   }
+  return deadline;
 }
 
 function collectRuntimeStepLocations(
@@ -9548,6 +9575,11 @@ async function resumeNestedWorkflowWaitingStep(
         store, waiting.childRunId, childWorkflow, response,
         transforms, sessionProviders, mcpCalls, notifications, workflows, prepareResume, promoteOutputs
       );
+  if (Date.now() >= activeLoopDeadline(store, runId, location.parentLoop)) {
+    const budget = deserializeRoutingBudget(waiting.routing, workflow, notifications, beforeSuccessfulFinalization);
+    return store.withRunStateTransaction(runId, () =>
+      expireWaitingStep(store, runId, waiting, location, budget, notifications));
+  }
   if (childResult.status === "paused") {
     const current = store.getRun(runId)!;
     store.updateRun(runId, {

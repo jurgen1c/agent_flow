@@ -315,6 +315,20 @@ function collectReviewCycleGraph(steps: AgentFlowWorkflowStep[]): {
         if (isRecord(branch)) targets.push(branch.then);
       }
     }
+    const failure = isRecord(step.on_failure) ? step.on_failure : undefined;
+    let failureContinues = false;
+    if (failure) {
+      // Direct continue/ignore always falls through. A recovery handler first
+      // resolves a named step, then applies built-in continuation semantics.
+      failureContinues = ["continue", "ignore"].includes(nonEmptyString(failure.then) ?? "");
+      for (const handler of [failure.on_remediated, failure.on_unresolved]) {
+        if (!isRecord(handler)) continue;
+        const target = nonEmptyString(handler.return_to) ?? nonEmptyString(handler.then);
+        if (!target) continue;
+        targets.push(target);
+        if (!hasStaticSuccessTarget(target, locations)) failureContinues = true;
+      }
+    }
     for (const target of targets) {
       const normalized = nonEmptyString(target);
       if (normalized !== undefined && locations.has(normalized)) graph.get(id)!.add(normalized);
@@ -326,11 +340,10 @@ function collectReviewCycleGraph(steps: AgentFlowWorkflowStep[]): {
         ? !approvalCanFallThrough(step, locations)
         : hasStaticSuccessTarget(step.then, locations) || hasStaticSuccessTarget(step.goto, locations);
     const resumesAtSibling = !locations.has("pause") && targets.some(target => nonEmptyString(target) === "pause");
-    const next = type === "result" || (hasExplicitSuccess && !resumesAtSibling)
-      ? undefined
-      : nonEmptyString(location.steps[location.index + 1]?.id);
+    const canAdvance = type !== "result" && (!hasExplicitSuccess || resumesAtSibling || failureContinues);
+    const next = canAdvance ? nonEmptyString(location.steps[location.index + 1]?.id) : undefined;
     if (next !== undefined && locations.has(next)) graph.get(id)!.add(next);
-    if (type !== "result" && (!hasExplicitSuccess || resumesAtSibling)) fallsThrough.add(id);
+    if (canAdvance) fallsThrough.add(id);
   }
 
   // Locations are in parent-first order. Pass each container's successors to

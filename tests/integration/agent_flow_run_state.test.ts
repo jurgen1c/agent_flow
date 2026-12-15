@@ -13,6 +13,24 @@ import {
 const FIXED_TIME = "2026-07-15T12:00:00.000Z";
 
 describe("Agent Flow run-state SQLite store", () => {
+  test("only creates a missing receipt ledger when migrating from version five", async () => {
+    const cwd = temporaryRepo();
+    const store = await openAgentFlowRunState({ cwd });
+    const file = store.databasePath;
+    store.close();
+    const damaged = new Database(file);
+    damaged.exec("DROP TABLE action_receipts");
+    damaged.close();
+    await expect(openAgentFlowRunState({ cwd })).rejects.toThrow(/receipt ledger/i);
+    const legacy = new Database(file);
+    expect(legacy.query("SELECT name FROM sqlite_master WHERE name = 'action_receipts'").get()).toBeNull();
+    legacy.exec("UPDATE run_state_metadata SET value = '5' WHERE key = 'schema_version'");
+    legacy.close();
+    const migrated = await openAgentFlowRunState({ cwd });
+    expect(migrated.recentReceipts("test")).toEqual([]);
+    migrated.close();
+  });
+
   test("rejects active executor locks and deterministically recovers stale locks", async () => {
     const repoRoot = temporaryRepo();
     const owner = await openAgentFlowRunState({ cwd: repoRoot, now: () => FIXED_TIME });

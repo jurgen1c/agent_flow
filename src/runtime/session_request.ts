@@ -22,7 +22,7 @@ import type {
   AgentFlowYamlMapping,
   AgentFlowYamlValue
 } from "./workflow";
-import { createAgentFlowReviewPrompt, parseAgentFlowReviewResult } from "./review";
+import { createAgentFlowReviewPrompt, reviewFocus, parseAgentFlowReviewResult } from "./review";
 import {
   createAgentFlowChallengePrompt,
   createAgentFlowConsultPrompt,
@@ -925,8 +925,7 @@ async function prepareSessionStep(
         transformField(requiredName(step.subject, `Review ${stepId} subject`), "subject"),
         normalizedArtifactPaths(rawInputs, `Review ${stepId} artifacts`),
         outputPaths,
-        [session.role, step.focus].filter((v): v is string => typeof v === "string")
-          .map(value => transformField(value, "focus")).join(" — ")
+        reviewFocus(session.role, step.focus, transformField)
       );
       if (kind === "disagreement") return createAgentFlowDisagreementPrompt(
         stepId,

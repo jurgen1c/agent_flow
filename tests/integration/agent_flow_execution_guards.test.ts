@@ -1717,3 +1717,77 @@ for (const strategy of ["arbiter", "owner_decides"]) test("parallel disagreement
   });
   expect(duplicateFixtureSessionStep(entries)).toEqual({ stepId: "reviews", workflows: ["a", "b"] });
 });
+
+test("failure fallthrough still charges the parallel review budget", async () => {
+  const workflow = reviewCycle("revise");
+  workflow.steps[1] = { id: "check", type: "command", command: "exit 1", then: "complete",
+    on_failure: { allowed: true, then: "continue" } };
+  workflow.collaboration = { enabled: true, max_review_cycles: 1, on_disagreement: { strategy: "fail" } };
+  for (const member of workflow.steps[0]!.steps as object[]) Object.assign(member, { overwrite: true });
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const approved = { status: "approved", findings: [] };
+  const sim = simulateAgentFlowWorkflow(workflow, { artifacts: { "patch.md": "diff" }, steps: {
+    check: { outcome: ["failed", "succeeded"] }, left: { outputs: { "left.json": approved } }, right: { outputs: { "right.json": approved } }
+  } });
+  expect(sim.status).toBe("failed");
+  expect(sim.visitedSteps.filter(step => step.id === "left")).toHaveLength(1);
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  store.writeArtifact({ id: "patch", runId: id, path: "patch.md", content: "diff", contentType: "text/plain", kind: "fixture" });
+  let calls = 0;
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", request => {
+    calls++;
+    return { outputs: { [request.outputs[0]!]: JSON.stringify(approved) } };
+  });
+  expect((await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers)).status).toBe("failed");
+  expect(calls).toBe(2);
+});
+
+test("child step boundaries respect an enclosing deadline after a successful resume", async () => {
+  const { childId, workflows } = await pausedChild([gate("first"),
+    { id: "work", type: "command", command: "sleep 0.4" },
+    { id: "late", type: "command", command: "touch late" }, gate("second")], true);
+  store.upsertStep({ runId: id, stepId: "timer", attempt: 1, status: "running",
+    input: { type: "loop" }, output: { iteration: 1, startedAt: Date.now() - 59_700 } });
+  const result = await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "approve" }, { workflows });
+  expect(store.latestStepRecoveryState(childId, "work")?.status).toBe("completed");
+  expect(fs.existsSync(file("late"))).toBe(false);
+  expect(result.status).toBe("failed");
+  expect(store.listFailures(id).some(f => f.classification === "loop_limit")).toBe(true);
+});
+
+test("loops reject failure handlers that cannot run", () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "loop", type: "loop", max_iterations: 1, body: [gate("a")], on_failure: { then: "pause" } }
+  ])));
+  expect(validateAgentFlowWorkflow(workflow).errors.map(e => e.code)).toContain("workflow.loop.on_failure.unsupported");
+});
+
+test("large delivery results stay out of step and event history", async () => {
+  const proof = { id: "sent", verified: true, report: "x".repeat(65536) };
+  write("proof.json", proof);
+  expect((await delivery("message.md", "deny", "cat >> trace; cat proof.json")).code).toBe(3);
+  const runtime = { config: { configPath: file("installer.yml") } };
+  await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "provide_input", answer: "hello" }, runtime);
+  expect((await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "approve" }, runtime)).status).toBe("completed");
+  const receipt = store.recentReceipts(id)[0]!;
+  expect(JSON.parse(store.receipt(id, receipt.id)!.result!)).toEqual(proof);
+  expect(JSON.parse(store.readArtifact(id, "sent.json").content.toString())).toEqual(proof);
+  for (const record of [store.latestStepRecoveryState(id, "send")!.output,
+    store.listEvents(id).find(event => event.type === "step.completed" && event.stepId === "send")!.payload]) {
+    expect(JSON.stringify(record).length).toBeLessThan(1024);
+    expect(record).toMatchObject({ receiptId: receipt.id, artifact: "sent.json" });
+  }
+});
+
+for (const field of ["focus", "role"]) test("review simulation checks sensitive " + field, () => {
+  const value = "password=secret123456789";
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "review", type: "review", reviewer: "reader", subject: "author", artifacts: ["plan.md"], outputs: ["review.json"],
+      ...(field === "focus" ? { focus: value } : {}) }
+  ], { style: "collaborative", collaboration: { enabled: true }, policies: { sensitive_inputs: "deny" },
+    sessions: { author, reader: { ...reviewer, ...(field === "role" ? { role: value } : {}) } } })));
+  const result = simulateAgentFlowWorkflow(workflow, { artifacts: { "plan.md": "draft" },
+    steps: { review: { outputs: { "review.json": { status: "approved", findings: [] } } } } });
+  expect(result.status).not.toBe("completed");
+  expect(result.availableArtifacts).not.toContain("review.json");
+});
