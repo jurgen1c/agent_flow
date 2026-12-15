@@ -122,6 +122,7 @@ try {
     const repoRoot = temporaryRepo();
     const store = await openAgentFlowRunState({ cwd: repoRoot });
     for (const runId of [
+      "fenced-receipts",
       "fenced-write",
       "fenced-result",
       "fenced-artifact",
@@ -143,6 +144,16 @@ try {
         content: "original"
       });
     }
+
+    const receipts = "fenced-receipts";
+    store.beginReceipt(receipts, "previous", "publish");
+    await expect(store.withRunLock(receipts, "run", async () => {
+      replaceRunLockOwner(store.databasePath, receipts);
+      expect(() => store.beginReceipt(receipts, "new", "publish")).toThrow();
+      expect(() => store.finishReceipt(receipts, "previous", "completed", "{}")).toThrow();
+    })).rejects.toMatchObject({ code: "AGENT_FLOW_RUN_LOCK_LOST" });
+    expect(store.receipt(receipts, "new")).toBeNull();
+    expect(store.receipt(receipts, "previous")?.status).toBe("running");
 
     await expect(store.withRunLock("fenced-write", "run", async () => {
       replaceRunLockOwner(store.databasePath, "fenced-write");

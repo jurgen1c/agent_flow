@@ -484,6 +484,12 @@ test("runs the live template through isolated models, real Git worktree and appr
   fs.writeFileSync(program,`#!/usr/bin/env node
 const req=JSON.parse(require("node:fs").readFileSync(0,"utf8"));
 if(req.mode==="check") console.log(JSON.stringify({passed:true,sha:req.sha}));
+else if(req.inputs?.[0]?.path==="checked.json" && ["execute","reconcile"].includes(req.mode)) {
+ const fs = require("node:fs");
+ if (req.mode === "execute") fs.writeFileSync("operation",req.idempotencyKey);
+ const sha = fs.existsSync("confirmed") ? JSON.parse(req.inputs[0].text).sha : "0".repeat(40);
+ console.log(JSON.stringify({verified:true,id:"published",sha,idempotencyKey:fs.readFileSync("operation","utf8")}));
+}
 else if(req.mode==="execute") console.log(JSON.stringify({verified:true,id:"example"}));
 else {
  const outputs={};
@@ -513,6 +519,17 @@ else {
       const revise=waiting.stepId==="developer" && gates.filter(g=>g==="developer").length===1;
       const result=await executeAgentFlowRunAction(store,"ticket",revise ? {guard,action:"reject",reason:"Document the change."} : waiting.kind==="input_request"
         ? {guard,action:"provide_input",answer:"request"} : {guard,action:"approve"},{config:{configPath}});
+      if (waiting.stepId === "push_consent") {
+        const reconcile = () => executeAgentFlowRunAction(store, "ticket", { guard: snapshot().guard, action: "resume" },
+          { config: { configPath } });
+        expect(result.status).toBe("paused");
+        expect(result.snapshot.waiting).toBeNull();
+        expect((await reconcile()).snapshot.waiting).toBeNull();
+        expect(store.getArtifact("ticket", "published.json")).toBeNull();
+        fs.writeFileSync(path.join(cwd, "confirmed"), "yes");
+        expect((await reconcile()).snapshot.waiting?.stepId).toBe("pr_consent");
+        continue;
+      }
       if(result.status==="failed" || (result.status==="paused" && !result.snapshot.waiting))
         throw new Error(waiting.stepId+" "+result.message);
     }

@@ -1163,6 +1163,22 @@ export class AgentFlowRunStateStore {
       "SELECT id, action, status, updated_at FROM action_receipts WHERE run_id=? ORDER BY updated_at DESC LIMIT 20", [runId]);
   }
 
+  claimExternalReceipt(runId: string, id: string, action: string): void {
+    // Serialize the dispatch decision with cancellation and lease takeover.
+    this.withRunStateTransaction(runId, () => {
+      const active = this.database.get<{ status: string }>(
+        `SELECT runs.status FROM runs
+         JOIN run_locks locks ON locks.run_id = runs.id
+         JOIN agent_flow_held_run_locks held ON held.run_id = locks.run_id
+           AND held.owner_token = locks.owner_token AND held.acquisition_id = locks.acquisition_id
+         WHERE runs.id = ? AND locks.expires_at > ?`, [runId, this.currentTimestamp()]
+      );
+      if (!active) throw runLockLostError(runId);
+      if (active.status !== "running") throw new AgentFlowRunStateError("External dispatch interrupted.");
+      this.beginReceipt(runId, id, action);
+    });
+  }
+
   beginReceipt(runId: string, id: string, action: string) {
     this.database.run("INSERT INTO action_receipts(run_id,id,action,status,updated_at) VALUES (?,?,?,'running',?)",
       [runId, id, action, currentTimestamp(this.now)]);
@@ -4028,6 +4044,7 @@ function installAgentFlowRunLockFencing(database: SqliteDatabase): void {
     ["sessions", "run_id"],
     ["failures", "run_id"],
     ["approvals", "run_id"],
+    ["action_receipts", "run_id"],
     ["budgets", "run_id"]
   ] as const;
   const triggers = tables.flatMap(([table, runIdColumn]) => ["INSERT", "UPDATE", "DELETE"].map((operation) => {

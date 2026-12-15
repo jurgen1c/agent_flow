@@ -2438,7 +2438,7 @@ function sanitizedErrorCause(error: unknown): Error {
 export async function prepareReviewGroup(
   store: AgentFlowRunStateStore, runId: string, workflow: AgentFlowWorkflow,
   group: AgentFlowWorkflowStep, registry: AgentFlowSessionProviderRegistry,
-  attempt: number, stopStatus: () => AgentFlowRunStopStatus | undefined
+  allocateAttempt: (stepId: string) => number | undefined, stopStatus: () => AgentFlowRunStopStatus | undefined
 ) {
   const members = (group.steps ?? group.branches) as AgentFlowWorkflowStep[];
   const handoffs = mapping(store.getRun(runId)!.context.handoffs as AgentFlowYamlValue);
@@ -2448,7 +2448,7 @@ export async function prepareReviewGroup(
         !(member.artifacts as string[]).includes(String(mapping(entry)?.path))))
       throw new Error("Parallel reviewers must share all handed-off evidence.");
   }
-  const parentStepId = String(group.id);
+  const parentStepId = requiredName(group.id, "Review group ID");
   const evidence = (members[0]!.artifacts as string[]).map(path => ({
     path, checksum: store.readArtifact(runId, path).artifact.checksum
   }));
@@ -2467,11 +2467,13 @@ export async function prepareReviewGroup(
     while (!failure && next < members.length) {
       const index = next++;
       const member = members[index]!;
-      const stepId = String(member.id);
-      const sessionId = String(member.reviewer);
-      const record = { runId, stepId, sessionId, attempt, parentStepId };
       try {
         verify();
+        const stepId = requiredName(member.id, "Review step ID");
+        const sessionId = requiredName(member.reviewer, "Reviewer");
+        const attempt = allocateAttempt(stepId);
+        if (!attempt) throw new Error("Reviewer attempt limit reached for " + stepId);
+        const record = { runId, stepId, sessionId, attempt, parentStepId };
         started.push(record);
         store.upsertStep({ ...record, status: "running", input: { evidence } });
         store.appendRunEvent(runId, { type: "step.started", stepId, payload: { parentStepId, attempt, sessionId } });
@@ -2494,7 +2496,7 @@ export async function prepareReviewGroup(
     const stopped = stopStatus();
     for (const record of started) {
       if (stopped) {
-        const output = { parentStepId, attempt, status: stopped };
+        const output = { parentStepId, attempt: record.attempt, status: stopped };
         store.upsertStep({ ...record, status: stopped, output });
         store.appendRunEvent(runId, { type: "step.interrupted", stepId: record.stepId, payload: output });
       } else {

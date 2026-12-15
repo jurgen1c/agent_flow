@@ -179,7 +179,7 @@ export function validateAgentFlowWorkflow(
         !step.artifacts.every(isNormalizedStaticAgentFlowArtifactPath) || nonEmptyString(step.from) === nonEmptyString(step.to)))
       addStepIssue(errors, context, "workflow.handoff.invalid", "artifacts", "Handoffs require distinct sessions and normalized artifact paths.");
     if (type === "parallel" && executableReviewGroup(workflow,step) &&
-        ((step.steps ?? step.branches) as AgentFlowWorkflowStep[]).some(child => jumps.has(String(child.id))))
+        ((step.steps ?? step.branches) as AgentFlowWorkflowStep[]).some(child => jumps.has(String(child.id).trim())))
       addStepIssue(errors, context, "workflow.parallel.branch.route", "steps", "Route to the review group instead of a single member.");
     if (type === "external_action") {
       const gate = workflow.steps.find(candidate => candidate.id === step.approval);
@@ -3461,6 +3461,10 @@ function buildControlFlowGraph(contexts: StepContext[]): Map<string, string[]> {
 export function executionBlockers(workflow: AgentFlowWorkflow): string[] {
   const contexts = collectStepContexts(workflow.steps);
   if (!contexts.some(({ type }) => type === "parallel" || type === "handoff")) return [];
+  contexts.push(...collectDirectParallelBranchContexts(workflow.steps).filter(entry => entry.type !== undefined));
+  const reviewChildren = new Set(contexts.flatMap(({ type, step }) =>
+    type === "parallel" && executableReviewGroup(workflow, step)
+      ? reviewMembers(step).map(child => String(child.id).trim()) : []));
   const graph = buildControlFlowGraph(contexts);
   const byId = new Map(contexts.map((entry) => [entry.id, entry]));
   const pending = [contexts[0]?.id];
@@ -3477,6 +3481,9 @@ export function executionBlockers(workflow: AgentFlowWorkflow): string[] {
         (type === "handoff" && (!Array.isArray(step.artifacts) || !step.artifacts.length ||
           !step.artifacts.every(isNormalizedStaticAgentFlowArtifactPath) || nonEmptyString(step.from) === nonEmptyString(step.to)))) {
       blockers.push(`Workflow ${workflow.name} step ${id} (${type}) is simulation-only.`);
+    }
+    for (const target of directTargets(step)) {
+      if (reviewChildren.has(target)) blockers.push(`Route to the review group instead of its member ${target}.`);
     }
     pending.push(...(graph.get(id) ?? []));
     // Execution can resume at the next sibling even when a terminal pause

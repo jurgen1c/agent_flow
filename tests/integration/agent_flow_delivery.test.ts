@@ -152,6 +152,21 @@ test("environment checks bind the source and report to the configured repository
   }
 });
 
+test("Slack refuses oversized messages before sending and treats truncation as unconfirmed", async () => {
+  const ok = { ok: true, channel: "C1", ts: "1.3" };
+  const oversized = mock("slack", { channel: "C1" }, [ok], "x".repeat(40_001));
+  await expect(oversized.send()).rejects.toThrow();
+  expect(oversized.count()).toBe(0);
+  expect(oversized.requests).toHaveLength(0);
+  const boundary = mock("slack", { channel: "C1" }, [ok], "🌊".repeat(40_000));
+  await expect(boundary.send()).resolves.toMatchObject({ id: "1.3" });
+  for (const warning of [{ warning: "message_truncated" }, { response_metadata: { warnings: ["message_truncated"] } }]) {
+    const slack = mock("slack", { channel: "C1" }, [{ ...ok, ...warning }]);
+    await expect(slack.send()).rejects.toThrow("Message unconfirmed");
+    expect(slack.count()).toBe(1);
+  }
+});
+
 test("communication adapters preserve destinations and never resend on uncertain receipts", async () => {
   const slack = mock("slack", { channel: "C1", thread: "1.2" }, [{ ok: true, channel: "C1", ts: "1.3" }]);
   expect(await slack.send()).toMatchObject({ id: "1.3" });

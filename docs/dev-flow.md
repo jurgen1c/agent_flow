@@ -83,6 +83,9 @@ and MCP steps, child workflows, transforms and notification rules.
 | `gmail` | Set `to` and `subject`. The first artifact is plain text. |
 | `calendar` | Set `calendar`, `to`, `subject`, RFC 3339 `start` and `end`. Set `meet: "true"` for a conference. Invites notify the attendees. |
 
+Agent Flow rejects Slack messages above [Slack's 40,000-character limit](https://docs.slack.dev/reference/methods/chat.postMessage/)
+before sending. A truncation warning leaves delivery unconfirmed.
+
 HTTP targets use bearer tokens from `token_env`. GitHub, Slack and Google
 use their public API endpoints unless an HTTPS base is supplied. To add an
 optional discussion, insert an approval and action for a Slack or Calendar
@@ -126,9 +129,11 @@ credentials, agents, sockets, registries and unintended network destinations.
   order mark. In `execute` mode, perform the approved effect once and save
   its key with the outcome. Return `{"id":"remote-id","verified":true}`
   plus evidence. In `reconcile` mode, only look up the saved outcome and
-  include its original `idempotencyKey` in the verified response. The publication
-  adapter must push the checked commit to the configured branch without force,
-  read back the remote ref and return its exact `sha`. A signoff or reviewer
+  include its original `idempotencyKey` in the verified response. A program
+  receiving a workspace receipt as its first input must return the checked
+  commit's exact `sha` on execution and reconciliation. The publication adapter
+  must push that commit without force and read back the configured branch
+  to verify the remote revision. A signoff or reviewer
   request needs its own approval and program.
 - **Environment verification** uses a program with `settings.repository` and
   `settings.environment`. The repository must match both the source receipt

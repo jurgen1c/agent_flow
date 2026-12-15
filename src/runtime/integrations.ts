@@ -277,18 +277,19 @@ function proposal(
   const target = runtime.targets[String(step.integration)]!;
   const workflow = store.getRun(runId)!.context.workflow as unknown as AgentFlowWorkflow;
   let total = 0;
-  const inputs = (step.artifacts as string[]).map((path) => {
+  const producer = workflow.steps.find(s => s.type === "external_action" && s.output === (step.artifacts as string[])[0]);
+  const publication = target.driver === "program" && producer !== undefined &&
+    runtime.targets[String(producer.integration)]?.driver === "workspace";
+  const inputs = (step.artifacts as string[]).map((path, index) => {
     const { artifact, content } = store.readArtifact(runId, path, { maxBytes: 2_097_152 });
     if ((total += content.byteLength) > 4_194_304) throw new Error("External action input limit exceeded.");
     const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(content);
     const secured = secureAgentFlowTextInput(workflow, "External action evidence", text, artifact.declaredPath, artifact.contentType);
     if (!artifact.checksum || secured.redacted || secured.value !== text || redactAgentFlowSensitiveText(text) !== text)
       throw new Error("Unsafe or unverified action evidence.");
-    if (target.driver === "github.deploy" && path === (step.artifacts as string[])[0]) {
-      const producer = workflow.steps.find((s) => s.type === "external_action" && s.output === path);
-      if (artifact.kind !== "action_receipt" || artifact.producerStepId !== producer?.id)
-        throw new Error("Expected original environment verification receipt.");
-    }
+    if (index === 0 && (publication || target.driver === "github.deploy") &&
+        (artifact.kind !== "action_receipt" || artifact.producerStepId !== producer?.id))
+      throw new Error("Expected the original verification receipt.");
     return { path, checksum: artifact.checksum, text };
   });
   const digest = hash([store.repoRoot, runId, step.id, target, inputs]);
@@ -304,7 +305,7 @@ function proposal(
     null,
     2
   );
-  return { target, inputs, digest, summary, token: target.token_env ? runtime.env[target.token_env] : undefined };
+  return { target, inputs, digest, summary, publication, token: target.token_env ? runtime.env[target.token_env] : undefined };
 }
 
 export function describeAction(
@@ -359,7 +360,7 @@ export async function executeExternal(
   registry: AgentFlowSessionProviderRegistry,
   operation: ReturnType<typeof externalOperation>
 ): Promise<{ result: AgentFlowRunStateValue; destination: WriteAgentFlowArtifactInput["requiredCurrentArtifact"] }> {
-  const { target, inputs, digest, summary, token } = proposal(store, runId, step, registry);
+  const { target, inputs, digest, summary, publication, token } = proposal(store, runId, step, registry);
   if (!operation) throw new Error("No matching human approval for this operation.");
   const { approvals, gate, key, existing, legacy } = operation;
   if (target.driver === "github.merge") {
@@ -394,7 +395,7 @@ export async function executeExternal(
     )
       throw new Error("Delivery interrupted or evidence changed.");
     destination = receiptDestination(store, runId, step);
-    store.beginReceipt(runId, key, String(step.id));
+    store.claimExternalReceipt(runId, key, String(step.id));
     dispatched = true;
   };
   const timer = setInterval(() => {
@@ -404,6 +405,7 @@ export async function executeExternal(
     const result = await deliver({
       target,
       inputs,
+      publication,
       digest: operationKey,
       token,
       root: store.repoRoot,

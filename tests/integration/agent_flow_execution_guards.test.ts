@@ -269,14 +269,14 @@ for (const target of ["continue", "ignore"]) test("approval " + target + " reach
   expect(fs.existsSync(file("trace"))).toBe(false);
 });
 
-function group(maxCalls: number) {
+function group(maxCalls: number, concurrency = 2) {
   const names = ["logic", "database"];
   const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
-    { id: "reviews", type: "parallel", strategy: "fail_fast", max_concurrency: 2,
+    { id: "reviews", type: "parallel", strategy: "fail_fast", max_concurrency: concurrency,
       steps: names.map(name => ({ id: name, type: "review", reviewer: name, subject: "author",
         artifacts: ["patch.md"], outputs: [name + ".json"] })) }
   ], {
-    style: "collaborative", limits: { max_model_calls: maxCalls }, collaboration: { enabled: true },
+    style: "collaborative", limits: { max_model_calls: maxCalls, max_step_attempts: { database: 1 } }, collaboration: { enabled: true },
     sessions: { author: { role: "author", provider: "fixture" }, ...Object.fromEntries(names.map(name => [name,
       { provider: "fixture", role: "reviewer", resume: false,
         authority: { can_approve: true, can_request_changes: true, can_modify_files: false } }])) }
@@ -512,4 +512,97 @@ test("receipt recovery preserves the budget for the next approval and still limi
   await act("approve");
   expect(fs.readFileSync(file("trace"), "utf8")).toBe("execute\nreconcile\nexecute\n");
   expect(store.listFailures(id).some(failure => failure.classification === "step_attempt_limit")).toBe(true);
+});
+
+test("cancellation during receipt preflight prevents dispatch", async () => {
+  expect((await delivery("message.md")).code).toBe(3);
+  const runtime = { config: { configPath: file("installer.yml") } };
+  await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "provide_input", answer: "hello" }, runtime);
+  const other = await openAgentFlowRunState({ cwd });
+  const inspect = store.getArtifactBackingSnapshot.bind(store);
+  let cancelled = false;
+  store.getArtifactBackingSnapshot = (run, name) => {
+    const snapshot = inspect(run, name);
+    if (!cancelled && name === "sent.json") {
+      other.transitionRunWithEvent(id, { status: "cancelled", allowedFrom: ["running"],
+        event: { type: "run.cancelled", payload: { status: "cancelled" } } });
+      cancelled = true;
+    }
+    return snapshot;
+  };
+  try {
+    const result = await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "approve" }, runtime);
+    expect(result.status).toBe("cancelled");
+    expect(cancelled).toBe(true);
+    expect(fs.existsSync(file("trace"))).toBe(false);
+    expect(store.recentReceipts(id)).toHaveLength(0);
+  } finally {
+    other.close();
+  }
+});
+
+test("routing through a typed parallel branch still preflights its outgoing route", async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "first", type: "command", command: "echo ran > trace", then: "branch" },
+    { id: "one", type: "parallel", strategy: "fail_fast", branches: [
+      { id: "branch", type: "command", session: "s", command: "true", then: "two" }
+    ] },
+    { id: "two", type: "parallel", strategy: "fail_fast", steps: [{ id: "last", type: "command", command: "true" }] }
+  ], { sessions: { s: { provider: "fixture" } } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  expect(simulateAgentFlowWorkflow(workflow, {}).executionBlockers?.[0]).toContain("two");
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  await expect(executeAgentFlowCommandPipeline(store, id, workflow)).rejects.toMatchObject({ code: "AGENT_FLOW_EXECUTION_UNSUPPORTED" });
+  expect(fs.existsSync(file("trace"))).toBe(false);
+});
+
+test("a padded review step ID cannot hide a direct route into a parallel group", () => {
+  const workflow = reviewCycle("revise");
+  const members = workflow.steps[0]!.steps as { id: string }[];
+  members[0]!.id = " left ";
+  workflow.steps.unshift({ id: "first", type: "command", command: "true", then: "left" });
+  expect(validateAgentFlowWorkflow(workflow).errors.map(e => e.code)).toContain("workflow.parallel.branch.route");
+  expect(simulateAgentFlowWorkflow(workflow, {}).executionBlockers?.length).toBeGreaterThan(0);
+});
+
+test("queued reviewers retain their own attempt budget across a pause", async () => {
+  const workflow = group(4, 1);
+  const started = Promise.withResolvers<void>();
+  const calls: string[] = [];
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", async request => {
+    calls.push(request.sessionId);
+    if (calls.length === 1) {
+      started.resolve();
+      await new Promise<void>(resolve => request.signal.addEventListener("abort", () => resolve(), { once: true }));
+    }
+    return { outputs: { [request.outputs[0]!]: JSON.stringify({ status: "approved", findings: [] }) } };
+  });
+  const pending = executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers);
+  await started.promise;
+  await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "pause" });
+  expect((await pending).status).toBe("paused");
+  expect(store.latestStepRecoveryState(id, "database")).toBeNull();
+  const resumed = await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "resume" },
+    { sessionProviders: providers });
+  expect(resumed.status).toBe("completed");
+  expect(calls).toEqual(["logic", "logic", "database"]);
+  expect(store.latestStepRecoveryState(id, "logic")?.attempt).toBe(2);
+  expect(store.latestStepRecoveryState(id, "database")?.attempt).toBe(1);
+});
+
+test("a zero-delay synchronous loop yields to a pending pause", async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "repeat", type: "loop", max_iterations: 12, body: [{ id: "again", type: "result", status: "continue" }] }
+  ])));
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  const timer = setTimeout(() => {
+    if (store.getRun(id)?.status === "running") store.updateRun(id, { status: "paused" });
+  }, 0);
+  try {
+    const result = await executeAgentFlowCommandPipeline(store, id, workflow);
+    expect(result.status).toBe("paused");
+    expect(store.listSteps(id).filter(row => row.stepId === "again").length).toBeLessThan(12);
+  } finally {
+    clearTimeout(timer);
+  }
 });

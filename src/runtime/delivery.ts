@@ -14,6 +14,7 @@ interface Delivery {
   digest: string;
   root: string;
   reconcile: boolean;
+  publication?: boolean;
   beforeDispatch?: () => void;
   transport?: typeof fetch;
 }
@@ -97,7 +98,8 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
   const lookup = d.reconcile && d.target.reconcile_program;
   if (lookup || driver === "program") {
     const environment = driver === "program" && s.environment !== undefined;
-    const source = environment ? data() : undefined;
+    const source = environment || d.publication ? data() : undefined;
+    const checkedSha = d.publication ? revision(source.sha) : undefined;
     if (environment && source.repository !== key("repository")) throw new Error("Wrong source repository.");
     if (!d.reconcile) d.beforeDispatch?.();
     const raw = await program(
@@ -116,6 +118,7 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
       // The correlation key is proof for this lookup, not part of the persisted payload.
       delete receipt.idempotencyKey;
     }
+    if (checkedSha && receipt.sha !== checkedSha) throw new Error("Published revision does not match the checked workspace.");
     if (environment && (
       receipt.repository !== source.repository ||
       receipt.environment !== key("environment") ||
@@ -152,6 +155,13 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
     return workspace(d);
   }
   if (driver === "slack") {
+    // Slack counts Unicode characters, not UTF-16 code units.
+    if (text.length > 40_000) {
+      let characters = 0;
+      for (const _character of text) {
+        if (++characters > 40_000) throw new Error("Slack message exceeds 40,000 characters.");
+      }
+    }
     const response = await request("https://slack.com", "/api/chat.postMessage", {
       channel: key("channel"),
       text,
@@ -159,7 +169,8 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
       unfurl_links: false,
       unfurl_media: false
     });
-    if (!response.ok || response.channel !== s.channel) throw new Error("Message unconfirmed.");
+    if (!response.ok || response.channel !== s.channel || response.warning === "message_truncated" ||
+        response.response_metadata?.warnings?.includes("message_truncated")) throw new Error("Message unconfirmed.");
     return { id: required(response.ts), channel: s.channel! };
   }
   if (driver === "gmail") {

@@ -1127,13 +1127,8 @@ async function runAgentFlowCommandPipeline(
           : undefined;
         if (delivery) result = delivery.result;
         if (stepType === "parallel") {
-          const members = (step.steps ?? step.branches) as AgentFlowWorkflowStep[];
-          for (const member of members) {
-            const id = requiredStepId(member);
-            if (attempt > (routingBudget.stepAttemptLimits.get(id) ?? Infinity)) throw new Error("Reviewer attempt limit reached for " + id);
-            routingBudget.attempts.set(id,attempt);
-          }
-          group = await prepareReviewGroup(store, runId, workflow, step, sessionProviders, attempt, () => activeStopStatus(store, runId));
+          group = await prepareReviewGroup(store, runId, workflow, step, sessionProviders,
+            id => allocateStepAttempt(routingBudget, id), () => activeStopStatus(store, runId));
         }
         store.withRunFinalizationTransaction(runId, () => {
           if (group) result = group.publish();
@@ -2059,7 +2054,7 @@ async function advanceLoop(
   if (last) return fail(`Loop ${stepId} reached max_iterations without satisfying until.`, true);
   const interval = Number(step.every_seconds ?? 0) * 1000;
   const wake = Math.min(deadline, wakeAt ?? Date.now() + interval);
-  if (wakeAt === undefined && interval > 0) {
+  if (wakeAt === undefined) {
     // The body is consumed even when its last command failed with an allowed continuation.
     store.withRunStateTransaction(runId, () => {
       store.upsertStep({ runId, stepId, attempt, status: "running", input: { type: "loop" },
@@ -2067,13 +2062,14 @@ async function advanceLoop(
       checkpointExecutionRouting(store, runId, budget, stepId);
     });
   }
-  while (Date.now() < wake) {
-    await new Promise((resolve) => setTimeout(resolve, Math.min(200, wake - Date.now())));
+  // A synchronous body still needs a turn for inspector actions and lease renewal.
+  do {
+    await new Promise((resolve) => setTimeout(resolve, Math.max(0, Math.min(200, wake - Date.now()))));
     const interruption = store.runLockInterruption();
     if (interruption) throw interruption;
     const stopped = stoppedPipelineResult(store, runId, completed);
     if (stopped) return { result: stopped };
-  }
+  } while (Date.now() < wake);
   if (Date.now() >= deadline) return timeout();
   const guard = recoveryGuardFailure(store, runId, workflow, completed, stepId, step, budget);
   if (guard) return { result: guard };
