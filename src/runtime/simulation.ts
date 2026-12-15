@@ -1924,6 +1924,10 @@ function loopControl(
   }
 
   const body = Array.isArray(step.body) ? step.body.filter(isRecord) as AgentFlowWorkflowStep[] : [];
+  if (body.length === 0) {
+    addUnresolved(state, id, "Loop simulation requires a non-empty body.");
+    return { kind: "terminal", status: "unresolved" };
+  }
   const bodyLocations = collectSimulationStepLocations(body);
   const interval = Number(step.every_seconds ?? 0) * 1000;
   const duration = Math.min(Number(step.max_duration_seconds ?? Infinity) * 1000,
@@ -1988,6 +1992,8 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
     }
   }
   const initialHandoffs = new Map(state.handoffs);
+  const mergedHandoffs = new Map(initialHandoffs);
+  const changedHandoffs = new Set<string>();
   const initialArtifacts = new Set(state.artifacts);
   const mergedArtifacts = new Set(initialArtifacts);
   const initialArtifactValues = new Map(state.artifactValues);
@@ -2006,12 +2012,24 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
   const parallelArtifactValues = new Map<string, AgentFlowYamlValue | undefined>();
   const conflictedArtifacts = new Set<string>();
   const parallelId = nonEmptyString(step.id) ?? "(unnamed)";
+  function rollbackBranches() {
+    state.artifacts = initialArtifacts;
+    state.artifactValues = initialArtifactValues;
+    state.producedArtifacts = initialProducedArtifacts;
+    state.artifactProducers = initialArtifactProducers;
+    state.approvalEvidence = initialApprovalEvidence;
+    state.approvalStatuses = initialApprovalStatuses;
+    state.approvalInvalidations = initialApprovalInvalidations;
+    state.handoffs = initialHandoffs;
+    groupVisit.outcome = "failed";
+  }
   let finalControl: SequenceControl = { kind: "done" };
 
   for (const entries of [step.branches, step.body, step.steps]) {
     if (!Array.isArray(entries)) continue;
     for (const entry of entries) {
       if (!isRecord(entry)) continue;
+      state.handoffs = new Map(initialHandoffs);
       state.artifacts = new Set(initialArtifacts);
       state.artifactValues = new Map(initialArtifactValues);
       state.producedArtifacts = new Map(initialProducedArtifacts);
@@ -2024,13 +2042,13 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
         finalControl = { kind: "terminal", status: "unresolved" };
         break;
       }
-      const nestedLists = [entry.body, entry.steps].filter(Array.isArray) as AgentFlowYamlValue[][];
+      const type = nonEmptyString(entry.type) ?? "parallel_branch";
+      // Typed containers execute their own children, including their budgets.
+      const container = type === "loop" || type === "parallel";
+      const nestedLists = container ? [] : [entry.body, entry.steps].filter(Array.isArray) as AgentFlowYamlValue[][];
+      const branch = container ? entry : { ...entry, body: undefined, steps: undefined, type };
       const priorTerminals = state.terminalStates.length;
-      const branchControl = runStep(
-        { ...entry, body: undefined, steps: undefined, type: nonEmptyString(entry.type) ?? "parallel_branch" },
-        state,
-        insideLoop
-      );
+      const branchControl = runStep(branch, state, insideLoop);
       let resolvedBranchControl = branchControl;
       while (resolvedBranchControl.kind === "target" && resolvedBranchControl.target === branchId) {
         resolvedBranchControl = checkTargetBudget(resolvedBranchControl, state);
@@ -2039,11 +2057,7 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
           resolvedBranchControl = { kind: "terminal", status: "unresolved" };
           break;
         }
-        resolvedBranchControl = runStep(
-          { ...entry, body: undefined, steps: undefined, type: nonEmptyString(entry.type) ?? "parallel_branch" },
-          state,
-          insideLoop
-        );
+        resolvedBranchControl = runStep(branch, state, insideLoop);
       }
       let control = resolvedBranchControl;
       for (const nested of control.kind === "done" ? nestedLists : []) {
@@ -2052,15 +2066,7 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
       }
       if (reviews && control.kind === "terminal" && control.status !== "completed") {
         // Review outputs and consumed transfers are committed as one unit.
-        state.artifacts = initialArtifacts;
-        state.artifactValues = initialArtifactValues;
-        state.producedArtifacts = initialProducedArtifacts;
-        state.artifactProducers = initialArtifactProducers;
-        state.approvalEvidence = initialApprovalEvidence;
-        state.approvalStatuses = initialApprovalStatuses;
-        state.approvalInvalidations = initialApprovalInvalidations;
-        state.handoffs = initialHandoffs;
-        groupVisit.outcome = "failed";
+        rollbackBranches();
         if (control.status === "paused" &&
             state.failureAttempts.get(branchId) === state.visits.get(branchId) && state.visits.has(branchId)) {
           // Replace the member's provisional pause with the group decision.
@@ -2068,6 +2074,20 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
           return reviewGroupFailure(step, parallelId, state);
         }
         return control;
+      }
+      // Branches see only transfers pending at entry. Merge their changes
+      // at the join so a sibling cannot consume a newly produced handoff.
+      for (const recipient of new Set([...initialHandoffs.keys(), ...state.handoffs.keys()])) {
+        const pending = state.handoffs.get(recipient);
+        if (pending === initialHandoffs.get(recipient)) continue;
+        if (changedHandoffs.has(recipient)) {
+          addUnresolved(state, parallelId, `Parallel branches conflict on the handoff for ${recipient}.`);
+          rollbackBranches();
+          return { kind: "terminal", status: "unresolved" };
+        }
+        changedHandoffs.add(recipient);
+        if (pending) mergedHandoffs.set(recipient, pending);
+        else mergedHandoffs.delete(recipient);
       }
       for (const artifact of state.artifacts) mergedArtifacts.add(artifact);
       for (const [artifact, producedCount] of state.producedArtifacts) {
@@ -2131,6 +2151,7 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
     }
   }
 
+  state.handoffs = mergedHandoffs;
   state.artifacts = mergedArtifacts;
   state.artifactValues = mergedArtifactValues;
   state.producedArtifacts = mergedProducedArtifacts;

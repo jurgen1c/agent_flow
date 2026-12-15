@@ -2779,3 +2779,68 @@ for (const field of ["then", "goto"]) test("model approval preflight sees dynami
   expect(sim.visitedSteps.map(step => step.id)).toContain("split");
   expect(sim.executionBlockers?.[0]).toContain("split");
 });
+
+test("counted loop branches simulate all passes and enforce the transition bound", () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "split", type: "parallel", strategy: "fail_fast", steps: [
+      { id: "repeat", type: "loop", max_iterations: 3, body: [{ id: "work", type: "command", command: "true" }] }
+    ] }, done
+  ])));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  expect(simulateAgentFlowWorkflow(workflow, {}).visitedSteps.map(step => step.id))
+    .toEqual(["split", "repeat", "work", "work", "work", "done"]);
+  (workflow.steps[0]!.steps as typeof workflow.steps)[0]!.max_iterations = 11_000;
+  expect(simulateAgentFlowWorkflow(workflow, {}).status).toBe("unresolved");
+});
+
+for (const reverse of [false, true]) test("parallel transfers stay pending across sibling requests, reverse=" + reverse, () => {
+  const transfer = { id: "pass", type: "handoff", from: "author", to: "reader", artifacts: ["plan.md"] };
+  const request = { id: "read", type: "session_request", session: "reader", prompt: "read.md", inputs: ["other.md"], outputs: ["out.md"] };
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "split", type: "parallel", strategy: "fail_fast", steps: reverse ? [request, transfer] : [transfer, request] },
+    { ...transfer, id: "again" }, done
+  ], { sessions: { reader: { provider: "fixture" }, author } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const sim = simulateAgentFlowWorkflow(workflow, { artifacts: { "plan.md": "plan", "other.md": "other" },
+    steps: { read: { outputs: { "out.md": "result" } } } });
+  expect(sim.status).toBe("failed");
+  expect(sim.visitedSteps.at(-1)?.id).toBe("again");
+});
+
+test("host restoration honors registered direct MCP servers with config", async () => {
+  const { createAgentFlowMcpCallRegistry } = await import("../../src/runtime/mcp_call");
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    gate("start"), { id: "fetch", type: "mcp_call", server: "sample", tool: "read", arguments: {}, outputs: ["out.json"] }, done
+  ])));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  const mcpCalls = createAgentFlowMcpCallRegistry().register("sample", () => ({ outputs: { "out.json": { ok: true } } }));
+  await executeAgentFlowCommandPipeline(store, id, workflow, undefined, undefined, mcpCalls);
+  const action = { guard: snapshot().guard, action: "approve" as const };
+  await expect(executeAgentFlowRunAction(store, id, action, { config: {}, mcpCalls: createAgentFlowMcpCallRegistry() }))
+    .rejects.toThrow(/direct MCP/);
+  expect((await executeAgentFlowRunAction(store, id, action, { config: {}, mcpCalls })).status).toBe("completed");
+  expect(store.getArtifact(id, "out.json")).not.toBeNull();
+});
+
+test("parallel graph ignores return_to metadata and joins the next sibling", () => {
+  const workflow = reviewCycle("cancel");
+  workflow.steps[0]!.return_to = "complete";
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const graph = buildAgentFlowWorkflowGraph(workflow);
+  expect(graph.edges.filter(edge => edge.kind === "join").map(edge => edge.to)).toEqual(["gate", "gate"]);
+  expect(graph.edges.some(edge => edge.from === "reviews" && edge.to === "terminal:complete")).toBe(false);
+});
+
+test("parallel handoff conflicts leave neither branch's outputs behind", () => {
+  const transfer = { type: "handoff", from: "author", to: "reader", artifacts: ["plan.md"] };
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "split", type: "parallel", strategy: "fail_fast", steps: [
+      { ...transfer, id: "a" }, { ...transfer, id: "b" }
+    ] }, done
+  ], { sessions: { reader: reviewer, author } })));
+  const sim = simulateAgentFlowWorkflow(workflow, { artifacts: { "plan.md": "plan" } });
+  expect(sim.status).toBe("unresolved");
+  expect(sim.unresolvedBranches[0]?.reason).toContain("handoff");
+  expect(sim.availableArtifacts).toEqual(["plan.md"]);
+});

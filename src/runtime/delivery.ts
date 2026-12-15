@@ -61,7 +61,7 @@ async function workspace(d: Delivery) {
   } finally {
     fs.rmSync(patch, { force: true });
   }
-  const diff = await git(tree, "diff", "--cached", "--no-ext-diff", "--binary");
+  const diff = await git(tree, "diff", "--cached", "--no-ext-diff", "--no-textconv", "--binary");
   if (!diff) throw new Error("Empty change.");
   await git(
     tree,

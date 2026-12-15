@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import type { AgentFlowMcpCallRegistry } from "./mcp_call";
 import path from "node:path";
 import { AgentFlowRunStateError, normalizeAgentFlowArtifactPath, type AgentFlowRunRecord, type AgentFlowRunStateStore, type AgentFlowRunStateValue } from "./run_state";
 import { parseAgentFlowSimulationFixture } from "./simulation";
@@ -32,7 +33,9 @@ function inheritedFixturePath(run: AgentFlowRunRecord, store: AgentFlowRunStateS
   return undefined;
 }
 
-export function resolveResumeRuntime(run: AgentFlowRunRecord, options: ResumeOptions, store: AgentFlowRunStateStore) {
+export function resolveResumeRuntime(
+  run: AgentFlowRunRecord, options: ResumeOptions, store: AgentFlowRunStateStore, mcpCalls?: AgentFlowMcpCallRegistry
+) {
   const runId = run.id;
   const workflow = run.context.workflow;
   const fixturePath = options.fixturePath ?? inheritedFixturePath(run, store);
@@ -54,7 +57,8 @@ export function resolveResumeRuntime(run: AgentFlowRunRecord, options: ResumeOpt
   const directMcp = registeredWorkflows.flatMap((registeredWorkflow) =>
     collectWorkflowSteps(registeredWorkflow.steps).map((step) => ({ workflow: registeredWorkflow, step }))
   ).find(({ step }) => String(step.type ?? "").trim() === "mcp_call"
-    && (step.via === undefined || String(step.via).trim() === "direct"));
+    && (step.via === undefined || String(step.via).trim() === "direct")
+    && !(typeof step.server === "string" && step.server.trim() && mcpCalls?.get(step.server.trim())));
   if (directMcp !== undefined) {
     return {
       exitCode: 1,

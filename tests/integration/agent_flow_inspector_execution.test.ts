@@ -483,8 +483,10 @@ test("runs the live template through isolated models, real Git worktree and appr
   const { execFileSync } = await import("node:child_process");
   const git = (...args:string[]) => execFileSync("git",args,{cwd,encoding:"utf8"}).trim();
   git("init","-q");
+  git("config", "diff.lossy.textconv", "echo converted");
+  fs.writeFileSync(path.join(cwd,".gitattributes"), "file diff=lossy\n");
   fs.writeFileSync(path.join(cwd,"file"),"old\n");
-  git("add","file");
+  git("add","file",".gitattributes");
   git("-c","user.name=test","-c","user.email=test@example.invalid","commit","-qm","base");
   const base = git("rev-parse","HEAD");
   for (const name of ["dev-flow/live.yml","dev-flow/patch.md","prompts/development-plan.md"]) {

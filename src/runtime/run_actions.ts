@@ -421,7 +421,7 @@ export function resolveActionProviders(
   let providers = runtime.sessionProviders;
   if (!providers && !required.size && !runtime.config && run.context.livePin === undefined) providers = createAgentFlowSessionProviderRegistry();
   if (!providers) {
-    const resolved = resolveResumeRuntime(run, { cwd: store.repoRoot, ...runtime.config }, store);
+    const resolved = resolveResumeRuntime(run, { cwd: store.repoRoot, ...runtime.config }, store, runtime.mcpCalls);
     if ("exitCode" in resolved) {
       throw new AgentFlowRunActionError(resolved.stderr ?? "Cannot restore providers.", "AGENT_FLOW_ACTION_RUNTIME", 409);
     }

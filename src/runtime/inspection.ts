@@ -5,6 +5,7 @@ import type {
   AgentFlowYamlMapping,
   AgentFlowYamlValue
 } from "./workflow";
+import { successRoutes } from "./disagreement";
 import { assertAgentFlowSuccessTargetsAreUnambiguous } from "./success_routing";
 import { normalizeRepoPattern } from "./policy_utils";
 import { defaultAgentFlowApprovalOutputPath } from "./approval";
@@ -438,8 +439,10 @@ function stepLabel(step: AgentFlowWorkflowStep): string | undefined {
 
 function explicitTargets(step: AgentFlowWorkflowStep): Array<{ to: string; kind: string; label?: string }> {
   const targets: Array<{ to: string; kind: string; label?: string }> = [];
-  for (const field of ["then", "else", "goto", "on_approve", "on_cancel", "on_reject", "return_to"] as const) {
+  const routes = successRoutes(step);
+  for (const field of ["then", "else", "goto", "on_approve", "on_cancel", "on_reject"] as const) {
     const value = nonEmptyString(step[field]);
+    if (value && !routes.includes(value)) continue;
     if (value !== undefined && !isDynamic(value)) {
       targets.push({ to: value, kind: field });
     }
@@ -494,7 +497,10 @@ function hasPrimaryControlTarget(step: AgentFlowWorkflowStep): boolean {
     return hasElse && (hasThen || hasBranches);
   }
 
-  return ["goto", "on_approve", "return_to", "then"].some((field) => nonEmptyString(step[field]) !== undefined);
+  if (step.type === "approval" || step.type === "manual_gate") {
+    return ["goto", "on_approve", "then"].some(field => nonEmptyString(step[field]) !== undefined);
+  }
+  return successRoutes(step).length > 0;
 }
 
 function collectArtifacts(step: AgentFlowWorkflowStep, direction: "read" | "write"): string[] {
