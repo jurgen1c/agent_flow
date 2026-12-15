@@ -380,7 +380,12 @@ function collectReviewCycleGraph(steps: AgentFlowWorkflowStep[]): {
     const after = graph.get(id)!;
     const children = (members as AgentFlowWorkflowStep[]).flatMap(member => nonEmptyString(member.id) ?? []);
     graph.set(id, new Set(children));
-    for (const child of children) graph.set(child, new Set(after));
+    // Simulation-only branches may have their own routes. Keep these
+    // explicit edges without inserting fallthrough between peer reviewers.
+    for (const member of members as AgentFlowWorkflowStep[]) {
+      const child = nonEmptyString(member.id);
+      if (child) graph.set(child, new Set([...after, ...successRoutes(member).filter(target => locations.has(target))]));
+    }
   }
   const reviewIds = [...locations]
     .filter(([, location]) => isReviewBoundary(location.steps[location.index]!))
