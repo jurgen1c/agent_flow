@@ -2483,17 +2483,19 @@ export async function prepareReviewGroup(
   allocateAttempt: (stepId: string, member: AgentFlowWorkflowStep) => number | undefined, stopStatus: () => AgentFlowRunStopStatus | undefined
 ) {
   const members = (group.steps ?? group.branches) as AgentFlowWorkflowStep[];
-  const handoffs = mapping(store.getRun(runId)!.context.handoffs as AgentFlowYamlValue);
-  for (const member of members) {
-    const pending = mapping(handoffs?.[String(member.reviewer).trim()]);
-    if (Array.isArray(pending?.evidence) && pending.evidence.some(entry =>
-        !(member.artifacts as string[]).includes(String(mapping(entry)?.path))))
-      throw new Error("Parallel reviewers must share all handed-off evidence.");
-  }
   const parentStepId = requiredName(group.id, "Review group ID");
   const evidence = (members[0]!.artifacts as string[]).map(path => ({
     path, checksum: store.readArtifact(runId, path).artifact.checksum
   }));
+  // Validate every transfer against the shared snapshot before any paid call.
+  const checksums = new Map(evidence.map(item => [item.path, item.checksum]));
+  for (const member of members) {
+    const handoff = pendingHandoff(store, runId, String(member.reviewer).trim());
+    for (const [path, checksum] of handoff.paths) {
+      if (!(member.artifacts as string[]).includes(path) || checksums.get(path) !== checksum)
+        throw new Error("Parallel reviewers must share all handed-off evidence.");
+    }
+  }
   const verify = () => {
     const lost = store.runLockInterruption();
     if (lost) throw lost;

@@ -256,6 +256,16 @@ test("Jira checks required fields before creation and reads the resulting ticket
   expect(jira.requests[2]?.url).toEndWith("/issue/EX-1");
 });
 
+test("invalid pinned delivery settings are rejected before running live", () => {
+  expect(() => integrationTargets({ bad: { driver: "workspace", program: "/opt/check",
+    settings: { base_sha: "short", message: "commit" } } })).toThrow();
+  expect(() => integrationTargets({ bad: { driver: "github.deploy", token_env: "KEY",
+    settings: { repository, ref: "main", workflow: "deploy.yml", from_environment: "stage",
+      environment: "prod", revision_input: "environment" } } })).toThrow();
+  expect(() => integrationTargets({ bad: { driver: "jira.create", endpoint: "https://example.invalid", token_env: "KEY",
+    settings: { project: "EX", type: "1", summary: "title", fields: "not-json" } } })).toThrow();
+});
+
 test("rejects literal credentials, insecure endpoints and inline repository executables", () => {
   expect(() => integrationTargets({ bad: { driver: "program", program: "/opt/check", settings: { environment: "prod" } } })).toThrow();
   expect(() => integrationTargets({ bad: { driver: "gmail", token: "secret" } })).toThrow();

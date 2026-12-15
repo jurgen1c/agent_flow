@@ -52,7 +52,25 @@ export function hash(value: unknown): string {
 export const integrationPin = (targets: Targets) => "v2:" + hash(targets);
 const versionedPin = (pin: unknown) => typeof pin === "string" && pin.startsWith("v2:");
 
-export function validateReconciliation(target: Target): void {
+export function validateDeliverySettings(target: Target): void {
+  const { driver, settings } = target;
+  if (driver === "workspace" && !/^[a-f0-9]{40}$/.test(settings.base_sha ?? ""))
+    throw new Error("Workspace base_sha requires a full commit SHA.");
+  if (driver.startsWith("github.") && !/^[\w.-]+\/[\w.-]+$/.test(settings.repository ?? ""))
+    throw new Error("Invalid GitHub repository.");
+  if (driver === "github.deploy" && settings.revision_input === "environment")
+    throw new Error("Deployment revision_input must be distinct from environment.");
+  if (driver === "github.merge" && !["merge", "squash", "rebase"].includes(settings.method ?? ""))
+    throw new Error("Invalid GitHub merge method.");
+  if (driver === "jira.create" && settings.fields !== undefined) {
+    let fields: unknown;
+    try { fields = JSON.parse(settings.fields); } catch { throw new Error("Invalid Jira fields JSON."); }
+    if (!record(fields)) throw new Error("Jira fields must be a JSON object.");
+  }
+  validateReconciliation(target);
+}
+
+function validateReconciliation(target: Target): void {
   const { driver, settings, reconcile_program } = target;
   const correlation = settings.correlation_input;
   if (driver === "github.deploy" && correlation !== undefined &&
@@ -96,7 +114,7 @@ export function integrationTargets(global: unknown = {}, repo: unknown = {}, ali
     }
     if (target.reconcile_program !== undefined && !path.isAbsolute(target.reconcile_program))
       throw new Error("Reconciliation requires an absolute installer program.");
-    validateReconciliation(target);
+    validateDeliverySettings(target);
     const local = ["isolated", "workspace", "program"].includes(target.driver);
     if (local && (typeof target.program !== "string" || !path.isAbsolute(target.program)))
       throw new Error("Expected absolute installer program for " + name);
@@ -244,6 +262,7 @@ export function checkBoundaries(
         const t = runtime?.targets[String(step.integration)];
         if (!runtime || !t || t.driver === "isolated" || !ready(t, runtime.env))
           throw new Error("Integration unavailable: " + step.integration);
+        validateDeliverySettings(t);
         if (t.driver === "github.deploy") {
           const producers = steps.filter(
             (s) => s.type === "external_action" && Array.isArray(step.artifacts) && s.output === step.artifacts[0]

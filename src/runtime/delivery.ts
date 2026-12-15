@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { type Target, program, validateReconciliation } from "./integrations";
+import { type Target, program, validateDeliverySettings } from "./integrations";
 import type { AgentFlowRunStateValue } from "./run_state";
 
 interface Delivery {
@@ -128,7 +128,7 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
     if (!response.ok) throw new Error("Service rejected request.");
     return response.status === 204 ? {} : await response.json();
   };
-  validateReconciliation(d.target);
+  validateDeliverySettings(d.target);
   if (d.target.token_env) required(d.token);
   // Apply the same approved staging checks before dispatch and before a lookup.
   const deployment = driver === "github.deploy" ? data() : undefined;

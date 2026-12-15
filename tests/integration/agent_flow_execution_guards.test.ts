@@ -234,6 +234,10 @@ test("plain resume restores an installer override to reconcile without resending
   expect((await cli("resume", id, ...config, "--answer", "hello")).code).toBe(3);
   expect((await cli("resume", id, "--outcome", "approve", ...config)).code).toBe(3);
   const original = JSON.parse(fs.readFileSync(file("trace"), "utf8")).idempotencyKey;
+  fs.mkdirSync(receiptPath());
+  expect((await cli("resume", id, ...config)).code).toBe(3);
+  expect(store.recentReceipts(id)[0]?.status).toBe("uncertain");
+  fs.renameSync(receiptPath(), file("saved-directory"));
   for (const invalid of ["", "0".repeat(64)]) {
     fs.writeFileSync(file("proof"), invalid);
     expect((await cli("resume", id, ...config)).code).toBe(3);
@@ -248,7 +252,7 @@ test("plain resume restores an installer override to reconcile without resending
   expect(requests.every(r => r.idempotencyKey === original)).toBe(true);
   const attempts = store.listSteps(id).filter(step => step.stepId === "send");
   expect(attempts.map(step => step.input)).toEqual([{ type: "external_action" },
-    ...Array(3).fill({ type: "external_action", receiptRecovery: true })]);
+    ...Array(4).fill({ type: "external_action", receiptRecovery: true })]);
   expect(JSON.parse(store.readArtifact(id, "sent.json").content.toString())).toEqual({ id: "ok", verified: true });
 });
 
@@ -1441,7 +1445,8 @@ for (const route of ["complete", "continue", "ignore", "gate"]) test("graph join
 
 async function pausedChild(steps: unknown[], timed = false) {
   const parse = (steps: unknown[], name: string) => parseAgentFlowWorkflowOrThrow(JSON.stringify(definition(steps, { name })));
-  const child = parse([...steps, { id: "save", type: "input_request", question: "Text?", save_as: "x.md" }], "child");
+  const child = parse(steps.some(step => (step as { save_as?: string }).save_as === "x.md") ? steps
+    : [...steps, { id: "save", type: "input_request", question: "Text?", save_as: "x.md" }], "child");
   const call = { id: "call", type: "workflow", workflow: "child", inputs: {}, outputs: ["x.md"] };
   const parent = parse(timed ? [{ id: "timer", type: "loop", max_duration_seconds: 60, max_iterations: 1, body: [call] }] : [call], "parent");
   const workflows = createAgentFlowWorkflowRegistry().register(parent.name, parent).register(child.name, child);
@@ -1790,4 +1795,60 @@ for (const field of ["focus", "role"]) test("review simulation checks sensitive 
     steps: { review: { outputs: { "review.json": { status: "approved", findings: [] } } } } });
   expect(result.status).not.toBe("completed");
   expect(result.availableArtifacts).not.toContain("review.json");
+});
+
+test("queued reviewers cannot start beyond the loop deadline", async () => {
+  const workflow = reviewCycle("cancel");
+  const reviews = { ...workflow.steps[0]!, max_concurrency: 1 };
+  workflow.steps = [{ id: "repeat", type: "loop", max_duration_seconds: 0.25, max_iterations: 1, body: [reviews] }, done];
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  store.writeArtifact({ id: "patch", runId: id, path: "patch.md", kind: "fixture", contentType: "text/plain", content: "diff" });
+  let calls = 0;
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", async request => {
+    calls++;
+    await Bun.sleep(300);
+    return { outputs: { [request.outputs[0]!]: JSON.stringify({ status: "approved", findings: [] }) } };
+  });
+  const result = await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers);
+  expect(calls).toBe(1);
+  expect(store.getArtifact(id, "left.json")).toBeNull();
+  expect(result).toMatchObject({ status: "failed", timedOut: true });
+});
+
+test("late explicit completion cannot promote child outputs", async () => {
+  const { childId, workflows } = await pausedChild([
+    { id: "ask", type: "input_request", question: "Text?", save_as: "x.md" },
+    { id: "slow", type: "command", command: "sleep 0.4", then: "complete" }
+  ], true);
+  store.upsertStep({ runId: id, stepId: "timer", attempt: 1, status: "running",
+    input: { type: "loop" }, output: { iteration: 1, startedAt: Date.now() - 59_700 } });
+  const result = await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "provide_input", answer: "draft" }, { workflows });
+  expect(store.getArtifact(id, "x.md")).toBeNull();
+  expect(store.getRun(childId)?.status).toBe("failed");
+  expect(result.status).toBe("failed");
+});
+
+test("failed inspector input writes settle as failed requests", async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "ask", type: "input_request", question: "Text?", save_as: "x.md" }
+  ])));
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  await executeAgentFlowCommandPipeline(store, id, workflow);
+  store.writeArtifact({ runId: id, id: "other", path: "x.md", content: "original", contentType: "text/plain", kind: "fixture" });
+  store.actionRequest = { id: "input", action: "provide_input", runId: id };
+  await expect(executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "provide_input", answer: "new" })).rejects.toThrow();
+  expect(store.receipt(id, "input")?.status).toBe("failed");
+  expect(store.getRun(id)?.status).toBe("paused");
+});
+
+test("review handoff preflight stops all simulated workers and uses the group failure policy", () => {
+  const workflow = reviewCycle("cancel");
+  const reviews = { ...workflow.steps[0]!, on_failure: { then: "pause" } };
+  workflow.steps = [{ id: "pass", type: "handoff", from: "author", to: "right", artifacts: ["other.md"] }, reviews, done];
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const result = simulateAgentFlowWorkflow(workflow, { artifacts: { "patch.md": "patch", "other.md": "handoff" },
+    steps: { left: { outputs: { "left.json": { status: "approved", findings: [] } } } } });
+  expect(result.status).toBe("paused");
+  expect(result.visitedSteps.map(step => step.id)).toEqual(["pass", "reviews"]);
+  expect(result.availableArtifacts).not.toContain("left.json");
 });

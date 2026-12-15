@@ -701,6 +701,13 @@ async function runAgentFlowCommandPipeline(
   // Ancestors cannot begin another iteration while this child owns the call.
   // Resolve the bound once, then check the clock at every child step.
   const ancestorDeadline = assertAncestorLoopDeadlines(store, existing);
+  if (Number.isFinite(ancestorDeadline)) {
+    const promote = beforeSuccessfulFinalization;
+    beforeSuccessfulFinalization = status => {
+      if (Date.now() >= ancestorDeadline) throw new Error("Enclosing workflow loop deadline expired.");
+      promote?.(status);
+    };
+  }
   store.validateApprovalInvalidationConfiguration(runId);
   const notificationIssue = validateAgentFlowNotifications(workflow)[0];
   if (notificationIssue !== undefined) {
@@ -944,13 +951,14 @@ async function runAgentFlowCommandPipeline(
       }, "failed", routingBudget.terminalEffects);
     }
     const active = activeLoopFrame(store, runId, loops.get(currentSteps));
+    let deadline = ancestorDeadline;
     if (active) {
       const { parent, loopId, frame } = active;
       const progress = mapping(frame.output);
       if (typeof progress?.iteration !== "number" || typeof progress.startedAt !== "number") {
         throw new AgentFlowRunStateError(`Invalid loop checkpoint for ${loopId}.`, "AGENT_FLOW_RESUME_STATE");
       }
-      const deadline = Math.min(ancestorDeadline, enclosingDeadline(store, runId, parent, progress.startedAt));
+      deadline = Math.min(ancestorDeadline, enclosingDeadline(store, runId, parent, progress.startedAt));
       if (stepIndex >= currentSteps.length || Date.now() >= deadline) {
         const route = await advanceLoop(store, runId, workflow, completedSteps, parent, bodies.get(loopId)!,
           stepLocations, routingBudget, frame.attempt, progress.iteration, progress.startedAt, deadline, progress.wakeAt);
@@ -1173,6 +1181,7 @@ async function runAgentFlowCommandPipeline(
         if (stepType === "parallel") {
           group = await prepareReviewGroup(store, runId, workflow, step, sessionProviders,
             (id, member) => {
+              if (Date.now() >= deadline) throw new Error("Review group deadline expired.");
               // Another worker may have consumed budget since the group preflight.
               const decision = evaluateRecoveryGuard(store, runId, workflow, member);
               if (decision) throw new ReviewerGuardError(id, decision);
@@ -1180,7 +1189,10 @@ async function runAgentFlowCommandPipeline(
             }, () => activeStopStatus(store, runId));
         }
         store.withRunFinalizationTransaction(runId, () => {
-          if (group) result = group.publish();
+          if (group) {
+            if (Date.now() >= deadline) throw new Error("Review group deadline expired.");
+            result = group.publish();
+          }
           if (delivery && typeof step.output === "string") {
             store.writeArtifact({ id: "receipt:" + stepId, runId, stepId, path: step.output, kind: "action_receipt",
               contentType: "application/json", content: JSON.stringify(result), requiredRunStatus: "running",
@@ -1215,6 +1227,12 @@ async function runAgentFlowCommandPipeline(
           store.appendRunEvent(runId, { type: "step.interrupted", stepId, payload: output });
           return interruptedPipelineResult(store, runId, completedSteps, stopped);
         }
+        if (stepType === "parallel" && Date.now() >= deadline) {
+          const output = { attempt, reason: "loop_timeout" };
+          store.upsertStep({ ...record, status: "cancelled", output });
+          store.appendRunEvent(runId, { type: "step.interrupted", stepId, payload: output });
+          continue execution;
+        }
         if (error instanceof ReviewerGuardError) {
           // All workers have settled. Retain the group as the retry cursor.
           const status = error.decision.forcePause || recoveryLimitOutcome(workflow) === "pause" ? "paused" : "failed";
@@ -1236,11 +1254,11 @@ async function runAgentFlowCommandPipeline(
         const message = redactAgentFlowSensitiveText(error instanceof Error ? error.message : String(error));
         store.upsertStep({ ...record, status: "failed", error: message });
         store.appendRunEvent(runId, { type: "step.failed", stepId, payload: { attempt, message } });
-        // A local storage failure must not strand a confirmed effect. The
-        // original operation key will replay the saved result after repair.
+        // A local storage failure must not strand a pending or confirmed effect.
+        // After repair, the original key allows lookup or receipt publication.
         const receiptConflict = stepType === "external_action" && error instanceof AgentFlowRunStateError &&
           (error.code === "AGENT_FLOW_ARTIFACT_STALE" || error.code === "AGENT_FLOW_ARTIFACT_COLLISION" ||
-            (operation && store.receipt(runId, operation.key)?.status === "completed" &&
+            (operation && store.receipt(runId, operation.key) &&
               (error.code === "AGENT_FLOW_ARTIFACT_PATH" || error.code === "AGENT_FLOW_ARTIFACT_WRITE")));
         return finishFailure(store, runId, completedSteps, stepId, { exitCode: null, timedOut: false, message },
           error instanceof UncertainDelivery || receiptConflict || ((stepType === "parallel" || stepType === "handoff") && failureThen(step) === "pause")
@@ -3640,6 +3658,9 @@ function persistWaitingStepResume(
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       const { waiting: _waiting, ...failureContext } = store.getRun(runId)!.context;
+      // The request failed even though the run can pause for repair.
+      const request = store.actionRequest;
+      if (request?.acceptedRunId === runId) store.finishReceipt(request.runId, request.id, "failed");
       finalizePipelineRun(store, runId, routingBudget.terminalEffects, {
         intendedStatus: "paused",
         completedSteps,

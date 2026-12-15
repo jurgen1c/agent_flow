@@ -68,6 +68,7 @@ import {
   canReplaceReviewOutput,
   disagreementReview,
   isReviewBoundary,
+  reviewMembers,
   manualGateOutcomeTarget,
   collectAgentFlowReviewCyclePathReviewIds,
   workflowReviewCycleStepIds,
@@ -1872,6 +1873,19 @@ function loopControl(
 
 function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop: boolean): SequenceControl {
   const reviews = isReviewBoundary(step);
+  if (reviews) {
+    for (const member of reviewMembers(step)) {
+      const pending = state.handoffs.get(nonEmptyString(member.reviewer) ?? "");
+      const evidence = Array.isArray(member.artifacts) ? member.artifacts : [];
+      if (pending && [...pending].some(([path, value]) => !evidence.includes(path) || !state.artifacts.has(path)
+          || !isDeepStrictEqual(state.artifactValues.get(path), value))) {
+        const status = isRecord(step.on_failure) && nonEmptyString(step.on_failure.then) === "pause" ? "paused" : "failed";
+        state.visitedSteps.at(-1)!.outcome = "failed";
+        state.terminalStates.push({ stepId: nonEmptyString(step.id)!, status });
+        return { kind: "terminal", status };
+      }
+    }
+  }
   const initialHandoffs = new Map(state.handoffs);
   const initialArtifacts = new Set(state.artifacts);
   const mergedArtifacts = new Set(initialArtifacts);
@@ -1901,14 +1915,6 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
       state.approvalStatuses = new Map(initialApprovalStatuses);
       state.approvalInvalidations = new Map(initialApprovalInvalidations);
       const branchId = nonEmptyString(entry.id) ?? "(unnamed)";
-      if (entry.type === "review") {
-        const pending = state.handoffs.get(nonEmptyString(entry.reviewer) ?? "");
-        const evidence = Array.isArray(entry.artifacts) ? entry.artifacts : [];
-        if (pending && [...pending.keys()].some(path => !evidence.includes(path))) {
-          state.terminalStates.push({ stepId: parallelId, status: "failed" });
-          return { kind: "terminal", status: "failed" };
-        }
-      }
       if (!takeTransition(state, branchId)) {
         finalControl = { kind: "terminal", status: "unresolved" };
         break;
