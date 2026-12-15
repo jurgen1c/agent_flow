@@ -723,3 +723,49 @@ test("model disagreement limits include the shared inputs and all review outputs
   shared.pop();
   expect(issues()).toEqual([]);
 });
+
+test("a parallel review in a bounded loop honors an explicit disagreement policy", async () => {
+  const workflow = reviewCycle("revise");
+  const reviews = workflow.steps[0]!;
+  workflow.steps = [{ id: "rounds", type: "loop", max_iterations: 3, body: [reviews] }, done];
+  Object.assign(workflow.collaboration!, { on_disagreement: { strategy: "fail" } });
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const approved = { status: "approved", findings: [] };
+  const simulation = simulateAgentFlowWorkflow(workflow, { artifacts: { "patch.md": "diff" },
+    steps: { rounds: { iterations: 3 }, left: { outputs: { "left.json": approved } }, right: { outputs: { "right.json": approved } } } });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  store.writeArtifact({ id: "patch", runId: id, path: "patch.md", kind: "fixture", contentType: "text/plain", content: "diff" });
+  const calls: string[] = [];
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", request => {
+    calls.push(request.sessionId);
+    return { outputs: { [request.outputs[0]!]: JSON.stringify(approved) } };
+  });
+  const result = await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers);
+  expect(calls.sort()).toEqual(["left", "right"]);
+  expect(result.status).toBe("failed");
+  expect(simulation.status).toBe("failed");
+  expect(store.listFailures(id)[0]?.classification).toBe("collaboration_disagreement");
+});
+
+test("recovered completion history keeps the group as one step and retains member events", async () => {
+  const workflow = group(4);
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", request => ({
+    outputs: { [request.outputs[0]!]: JSON.stringify({ status: "approved", findings: [] }) }
+  }));
+  const result = await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers);
+  expect(result.completedSteps).toEqual(["reviews"]);
+  expect(store.completedStepIds(id)).toEqual(result.completedSteps);
+  expect(store.listEvents(id).filter(e => e.type === "step.completed")).toHaveLength(3);
+});
+
+test("external dispatch compares lease expiry to wall time even with an injected clock", async () => {
+  store.close();
+  store = await openAgentFlowRunState({ cwd, now: () => "2100-01-01T00:00:00.000Z" });
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([done])));
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  await store.withRunLock(id, "run", async () => {
+    store.updateRun(id, { status: "running" });
+    store.claimExternalReceipt(id, "external:test", "publish");
+    expect(store.receipt(id, "external:test")?.status).toBe("running");
+  });
+});

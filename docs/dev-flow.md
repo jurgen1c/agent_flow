@@ -156,7 +156,20 @@ recovery remains available even when the limit is one.
 For a plain resume, pass the same installer configuration used at launch,
 for example `agent-flow resume release-01 --config /path/to/config.yml`.
 Programs receive `reconcile`, and Calendar looks up the deterministic event ID.
-For other services configure a read-only `reconcile_program` before starting.
+A `program` target can delegate lookup to a separate read-only `reconcile_program`.
+
+For automatic GitHub deployment recovery, set `settings.correlation_input` to
+a dedicated workflow input name and configure a `reconcile_program`. The
+workflow must accept this input and record its value against the run. The
+lookup must return the matched run's numeric `id` as a string, `url`,
+`repository`, `sha`, `verified: true` and `idempotencyKey`. Agent Flow checks
+the repository and approved staging SHA before advancing.
+
+The built-in Slack, Gmail, Jira, PR and merge adapters cannot verify which
+identical request succeeded after a lost response. They reject custom
+lookups. Investigate uncertain results at the destination or choose a
+`program` target that records operation keys before starting a new run.
+
 Both the original program and a separate `reconcile_program` must return
 the `idempotencyKey` from the matched record. Simply echoing the request
 key would leave a stale receipt undetected. Agent Flow checks the returned

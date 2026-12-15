@@ -118,6 +118,37 @@ test("deployment requires exact verified revision and explicitly names its desti
   expect(empty.count()).toBe(1);
 });
 
+test("only correlated deployment lookups can confirm an approved repository and revision", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "deploy-lookup-"));
+  const lookup = path.join(root, "lookup");
+  const settings = { repository, ref: "main", workflow: "deploy.yml", revision_input: "revision", correlation_input: "operation",
+    from_environment: "stage", environment: "prod" };
+  const source = { repository, sha, verified: true, health: true, migrations: true, browser: true, environment: "stage" };
+  const digest = "b".repeat(64);
+  const proof = { id: "12", url: "https://example.invalid/12", repository, sha, verified: true, idempotencyKey: digest };
+  const request = { root, digest, reconcile: true, signal: new AbortController().signal,
+    inputs: [{ path: "stage.json", text: JSON.stringify(source), checksum: "test" }] };
+  const target = { driver: "github.deploy" as const, settings, reconcile_program: lookup };
+  try {
+    const respond = (receipt: object) => fs.writeFileSync(lookup,
+      "#!/bin/sh\ncat >/dev/null\necho '" + JSON.stringify(receipt) + "'\n", { mode: 0o700 });
+    for (const change of [{ sha: base }, { repository: "other/project" }, { sha: undefined }, { repository: undefined }]) {
+      respond({ ...proof, ...change });
+      await expect(deliver({ ...request, target })).rejects.toThrow();
+    }
+    respond(proof);
+    await expect(deliver({ ...request, target })).resolves.toMatchObject({ id: "12", repository, sha });
+    for (const driver of ["slack", "gmail", "jira.create", "github.pr", "github.merge", "github.deploy"] as const) {
+      await expect(deliver({ ...request, target: { ...target, driver, settings: { repository } } })).rejects.toThrow();
+    }
+    const dispatch = mock("github.deploy", settings, [{ sha }, { workflow_run_id: 12, html_url: proof.url }], JSON.stringify(source));
+    await dispatch.send();
+    expect(dispatch.requests[1]?.body).toMatchObject({ inputs: { operation: sha, revision: sha, environment: "prod" } });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("environment checks bind the source and report to the configured repository, including reconciliation", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "verify-repo-"));
   const program = path.join(root, "verify");

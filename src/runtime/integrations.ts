@@ -37,6 +37,16 @@ type Environment = Readonly<Record<string, string | undefined>>;
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 export const hash = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
 
+export function validateReconciliation(target: Target): void {
+  const { driver, settings, reconcile_program } = target;
+  const correlation = settings.correlation_input;
+  if (driver === "github.deploy" && correlation !== undefined &&
+      (!correlation.trim() || correlation === "environment" || correlation === settings.revision_input))
+    throw new Error("Deployment correlation requires a distinct workflow input.");
+  if (reconcile_program && driver !== "program" && !(driver === "github.deploy" && correlation))
+    throw new Error("A reconciliation program requires a program driver or a deployment with correlation_input.");
+}
+
 export function integrationTargets(global: unknown = {}, repo: unknown = {}, aliases?: ReadonlySet<string>): Targets {
   if (!record(global) || !record(repo)) throw new Error("Expected integration mappings.");
   const entries = Object.entries(repo).filter(([alias]) => !aliases || aliases.has(alias));
@@ -71,6 +81,7 @@ export function integrationTargets(global: unknown = {}, repo: unknown = {}, ali
     }
     if (target.reconcile_program !== undefined && !path.isAbsolute(target.reconcile_program))
       throw new Error("Reconciliation requires an absolute installer program.");
+    validateReconciliation(target);
     const local = ["isolated", "workspace", "program"].includes(target.driver);
     if (local && (typeof target.program !== "string" || !path.isAbsolute(target.program)))
       throw new Error("Expected absolute installer program for " + name);

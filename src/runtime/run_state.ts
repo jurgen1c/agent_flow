@@ -957,7 +957,7 @@ export class AgentFlowRunStateStore {
     this.assertOpen();
     return this.database.all<{ step_id: string }>(
       `SELECT step_id FROM events WHERE run_id = ? AND type = 'step.completed'
-       AND step_id IS NOT NULL ORDER BY sequence`, [runId]
+       AND step_id IS NOT NULL AND json_type(payload_json, '$.parentStepId') IS NULL ORDER BY sequence`, [runId]
     ).map(({ step_id }) => step_id);
   }
 
@@ -1188,7 +1188,7 @@ export class AgentFlowRunStateStore {
          JOIN run_locks locks ON locks.run_id = runs.id
          JOIN agent_flow_held_run_locks held ON held.run_id = locks.run_id
            AND held.owner_token = locks.owner_token AND held.acquisition_id = locks.acquisition_id
-         WHERE runs.id = ? AND locks.expires_at > ?`, [runId, this.currentTimestamp()]
+         WHERE runs.id = ? AND locks.expires_at > ?`, [runId, new Date().toISOString()]
       );
       if (!active) throw runLockLostError(runId);
       if (active.status !== "running") throw new AgentFlowRunStateError("External dispatch interrupted.");

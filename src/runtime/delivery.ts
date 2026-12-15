@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { type Target, program } from "./integrations";
+import { type Target, program, validateReconciliation } from "./integrations";
 import type { AgentFlowRunStateValue } from "./run_state";
 
 interface Delivery {
@@ -95,6 +95,14 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
     if (!response.ok) throw new Error("Service rejected request.");
     return response.status === 204 ? {} : await response.json();
   };
+  validateReconciliation(d.target);
+  // Apply the same approved staging checks before dispatch and before a lookup.
+  const deployment = driver === "github.deploy" ? data() : undefined;
+  if (driver === "github.deploy" && (
+    key("revision_input") === "environment" || deployment?.verified !== true ||
+    deployment.environment !== key("from_environment") || deployment.repository !== key("repository") ||
+    !["health", "migrations", "browser"].every(k => deployment[k] === true)
+  )) throw new Error("Missing verified staging evidence.");
   const lookup = d.reconcile && d.target.reconcile_program;
   if (lookup || driver === "program") {
     const environment = driver === "program" && s.environment !== undefined;
@@ -117,6 +125,11 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
         throw new Error("Unverified receipt.");
       // The correlation key is proof for this lookup, not part of the persisted payload.
       delete receipt.idempotencyKey;
+    }
+    if (driver === "github.deploy") {
+      if (receipt.repository !== deployment.repository || receipt.sha !== revision(deployment.sha) ||
+          !/^[1-9][0-9]*$/.test(receipt.id)) throw new Error("Deployment lookup does not match the approved revision.");
+      return { id: receipt.id, sha: receipt.sha, repository: receipt.repository, url: required(receipt.url) };
     }
     if (checkedSha && receipt.sha !== checkedSha) throw new Error("Published revision does not match the checked workspace.");
     if (environment && (
@@ -274,22 +287,17 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
     if (!result.merged) throw new Error("Merge unconfirmed.");
     return { id: String(number), sha: revision(result.sha), repository: repo };
   }
-  if (
-    driver !== "github.deploy" ||
-    key("revision_input") === "environment" ||
-    data().verified !== true ||
-    data().environment !== key("from_environment") ||
-    data().repository !== repo ||
-    !["health", "migrations", "browser"].every((k) => data()[k] === true)
-  )
-    throw new Error("Missing verified staging evidence.");
+  if (driver !== "github.deploy") throw new Error("Unsupported GitHub action.");
   const ref = key("ref");
   if ((await github(prefix + "/commits/" + encodeURIComponent(ref))).sha !== sha)
     throw new Error("Release ref moved.");
   const run = await github(prefix + "/actions/workflows/" + encodeURIComponent(key("workflow")) + "/dispatches", {
     ref,
     return_run_details: true,
-    inputs: { environment: key("environment"), [key("revision_input")]: sha }
+    inputs: {
+      environment: key("environment"), [key("revision_input")]: sha,
+      ...(s.correlation_input ? { [s.correlation_input]: d.digest } : {})
+    }
   });
   if (!run.workflow_run_id) throw new Error("Dispatch unconfirmed.");
   return { id: String(run.workflow_run_id), sha, repository: repo, url: required(run.html_url) };

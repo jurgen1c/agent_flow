@@ -68,7 +68,7 @@ import {
   disagreementReview,
   isReviewBoundary,
   collectAgentFlowReviewCyclePathReviewIds,
-  collectAgentFlowReviewCycleStepIds,
+  workflowReviewCycleStepIds,
   defaultAgentFlowDisagreementOutputPath,
   parseAgentFlowDisagreementPolicy,
   type AgentFlowDisagreementDecision
@@ -299,7 +299,7 @@ export function simulateAgentFlowWorkflow(
     maxRecoveryCycles: workflowRecoveryLimit(workflow),
     maxReviewCycles: workflowReviewLimit(workflow),
     reviewCyclePathReviewIds: collectAgentFlowReviewCyclePathReviewIds(workflow.steps),
-    reviewCycleStepIds: collectAgentFlowReviewCycleStepIds(workflow.steps),
+    reviewCycleStepIds: workflowReviewCycleStepIds(workflow),
     disagreementEpisodes: new Map(),
     disagreementFixturePositions: new Map(),
     disagreementRounds: new Map(),

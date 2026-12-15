@@ -153,7 +153,7 @@ import {
   isReviewBoundary,
   canReplaceReviewOutput,
   collectAgentFlowReviewCyclePathReviewIds,
-  collectAgentFlowReviewCycleStepIds,
+  workflowReviewCycleStepIds,
   defaultAgentFlowDisagreementOutputPath,
   parseAgentFlowDisagreementPolicy,
   parseAgentFlowDisagreementResult,
@@ -7286,7 +7286,7 @@ function createSuccessfulRoutingBudget(
     && collaboration.max_review_cycles > 0
     ? collaboration.max_review_cycles
     : undefined;
-  const reviewCycleStepIds = collectAgentFlowReviewCycleStepIds(workflow.steps);
+  const reviewCycleStepIds = workflowReviewCycleStepIds(workflow);
   const reviewCyclePathReviewIds = collectAgentFlowReviewCyclePathReviewIds(workflow.steps);
   return {
     terminalEffects: {

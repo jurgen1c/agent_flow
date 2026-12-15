@@ -218,6 +218,10 @@ arbiter, fall back from an arbiter to the user, let the reviewed owner decide,
 or fail. Resolution rounds are persisted under unique per-episode paths below
 `disagreements/`, and the run event log records the selected resolution path.
 
+When both settings are present, completed reviews count toward the limit
+even inside a bounded polling loop. An interrupted group keeps its attempt
+history and consumes a review cycle only after publishing all results.
+
 When a parallel review group reaches its limit, the policy runs once for the
 whole group. The resolver sees the shared inputs and every review output.
 An approval or change request updates all review results together before the

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { AgentFlowWorkflowStep } from "./workflow";
+import type { AgentFlowWorkflow, AgentFlowWorkflowStep } from "./workflow";
 
 export const AGENT_FLOW_DISAGREEMENT_STRATEGIES = [
   "ask_user",
@@ -192,6 +192,31 @@ export function disagreementReview(step: AgentFlowWorkflowStep): AgentFlowWorkfl
     artifacts: [...new Set(members.flatMap(member => member.artifacts as string[]))],
     outputs: members.flatMap(member => member.outputs as string[])
   };
+}
+
+// A bounded polling loop alone is not a disagreement policy. When one is
+// explicitly configured, repeated reviews also consume its cycle budget.
+export function workflowReviewCycleStepIds(workflow: AgentFlowWorkflow): Set<string> {
+  const ids = collectAgentFlowReviewCycleStepIds(workflow.steps);
+  const policy = workflow.collaboration;
+  if (!isRecord(policy) || policy.on_disagreement === undefined || policy.max_review_cycles === undefined) return ids;
+  function visit(steps: AgentFlowWorkflowStep[], repeated: boolean) {
+    for (const step of steps) {
+      if (!isRecord(step)) continue;
+      const type = nonEmptyString(step.type);
+      const id = nonEmptyString(step.id);
+      if (repeated && id && isReviewBoundary(step)) ids.add(id);
+      const repeatsBody = type === "loop" && step.max_iterations !== 1;
+      for (const field of ["body", "steps", "branches"] as const) {
+        const children = step[field];
+        if (Array.isArray(children) && (field !== "branches" || type === "parallel")) {
+          visit(children.filter(isRecord) as AgentFlowWorkflowStep[], repeated || (field === "body" && repeatsBody));
+        }
+      }
+    }
+  }
+  visit(workflow.steps, false);
+  return ids;
 }
 
 export function collectAgentFlowReviewCycleStepIds(steps: AgentFlowWorkflowStep[]): Set<string> {

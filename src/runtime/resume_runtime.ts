@@ -7,7 +7,7 @@ import { createAgentFlowFixtureSessionProvider, type AgentFlowSessionProviderRes
 import { createAgentFlowConfiguredProviderRegistry } from "./provider_drivers";
 import { loadAgentFlowProviderCatalog } from "./provider_config";
 import { createAgentFlowWorkflowRegistry, createAgentFlowWorkflowRegistryFromSnapshot, type AgentFlowWorkflowRegistry } from "./recovery";
-import { collectAgentFlowReviewCycleStepIds, parseAgentFlowDisagreementPolicy, type AgentFlowDisagreementDecision } from "./disagreement";
+import { workflowReviewCycleStepIds, parseAgentFlowDisagreementPolicy, type AgentFlowDisagreementDecision } from "./disagreement";
 
 interface ResolutionError { exitCode: number; stderr?: string }
 
@@ -278,7 +278,7 @@ function fixtureProviderHandlesSessionStep(
   if (providerForSessionRequestStep(workflow, step) === "fixture") return true;
   if (String(step.type ?? "").trim() !== "review") return false;
   const stepId = String(step.id ?? "").trim();
-  if (!collectAgentFlowReviewCycleStepIds(workflow.steps).has(stepId)) return false;
+  if (!workflowReviewCycleStepIds(workflow).has(stepId)) return false;
   const collaboration = workflow.collaboration;
   if (collaboration === null || typeof collaboration !== "object" || Array.isArray(collaboration)
       || collaboration.on_disagreement === undefined) return false;
@@ -371,7 +371,7 @@ function collectDisagreementResolverSessions(
   const policy = parseAgentFlowDisagreementPolicy(collaboration.on_disagreement);
   if (policy.arbiter !== undefined) return [policy.arbiter];
   if (policy.strategy !== "owner_decides") return [];
-  const reviewCycleIds = collectAgentFlowReviewCycleStepIds(workflow.steps);
+  const reviewCycleIds = workflowReviewCycleStepIds(workflow);
   return sessionRequestSteps
     .filter((step) => typeof step.type === "string" && step.type.trim() === "review"
       && reviewCycleIds.has(String(step.id ?? "").trim()))

@@ -14,6 +14,19 @@
       "type": "object",
       "additionalProperties": {
         "type": "object", "required": ["driver"], "additionalProperties": false,
+        "if": { "required": ["reconcile_program"] },
+        "then": {
+          "oneOf": [
+            { "properties": { "driver": { "const": "program" } } },
+            {
+              "required": ["settings"],
+              "properties": {
+                "driver": { "const": "github.deploy" },
+                "settings": { "type": "object", "required": ["correlation_input"] }
+              }
+            }
+          ]
+        },
         "properties": {
           "driver": { "enum": ["isolated", "workspace", "program", "github.pr", "github.merge", "github.deploy", "jira.create", "jira.comment", "jira.update", "slack", "gmail", "calendar"] },
           "program": { "type": "string", "minLength": 1 },

@@ -38,7 +38,7 @@ import {
   approvalCanFallThrough,
   isReviewBoundary,
   reviewMembers,
-  collectAgentFlowReviewCycleStepIds,
+  workflowReviewCycleStepIds,
   defaultAgentFlowDisagreementOutputPath,
   parseAgentFlowDisagreementPolicy
 } from "./disagreement";
@@ -1932,7 +1932,7 @@ function validateDisagreementArtifactOutputs(
     return;
   }
   if (policy.strategy === "ask_user" || policy.strategy === "fail") return;
-  const reservations = [...collectAgentFlowReviewCycleStepIds(workflow.steps)].map((reviewId) => {
+  const reservations = [...workflowReviewCycleStepIds(workflow)].map((reviewId) => {
     const firstOutput = defaultAgentFlowDisagreementOutputPath(reviewId, 1);
     return { reviewId, prefix: firstOutput.slice(0, firstOutput.lastIndexOf("/") + 1) };
   });
@@ -2345,7 +2345,7 @@ function validateReviewArtifactPaths(
   } catch {
     // The collaboration validator reports missing or malformed disagreement policies.
   }
-  const cyclicReviews = disagreementUsesResolver ? collectAgentFlowReviewCycleStepIds(workflow.steps) : new Set<string>();
+  const cyclicReviews = disagreementUsesResolver ? workflowReviewCycleStepIds(workflow) : new Set<string>();
   for (const context of contexts) {
     if (context.type === "parallel" && context.id && cyclicReviews.has(context.id)) {
       const paths = reviewMembers(context.step).flatMap(member =>
@@ -2944,7 +2944,7 @@ function validateCollaborativeReviewBounds(
     return;
   }
 
-  const cyclicReviewIds = collectAgentFlowReviewCycleStepIds(workflow.steps);
+  const cyclicReviewIds = workflowReviewCycleStepIds(workflow);
   const cyclicReviews = contexts.filter((context) =>
     context.type === "review" && context.id !== undefined && cyclicReviewIds.has(context.id)
   );
