@@ -769,3 +769,89 @@ test("external dispatch compares lease expiry to wall time even with an injected
     expect(store.receipt(id, "external:test")?.status).toBe("running");
   });
 });
+
+test("an existing offline run rejects a conflicting --live request before execution", async () => {
+  const data = definition([{ id: "work", type: "command", command: "echo ran > trace" }, done]);
+  write("flow.yml", data);
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(data));
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  const result = await cli("run", "flow.yml", "--id", id, "--live");
+  expect(result.code, result.output).toBe(2);
+  expect(result.output).toContain("--live");
+  expect(store.getRun(id)?.status).toBe("pending");
+  expect(fs.existsSync(file("trace"))).toBe(false);
+});
+
+test("successful pause continuations still enforce the cycle limit", async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "check", type: "review", reviewer: "reader", subject: "author", artifacts: ["patch.md"],
+      outputs: ["review.json"], then: "pause", overwrite: true },
+    { ...gate("again"), on_approve: "check" }
+  ], { style: "collaborative", sessions: { author, reader: reviewer }, limits: { max_recovery_cycles: 4 },
+    collaboration: { enabled: true, max_review_cycles: 1, on_disagreement: { strategy: "fail" } } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  store.writeArtifact({ id: "patch", runId: id, path: "patch.md", kind: "fixture", contentType: "text/plain", content: "diff" });
+  let calls = 0;
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", () => {
+    calls++;
+    return { outputs: { "review.json": JSON.stringify({ status: "approved", findings: [] }) } };
+  });
+  const runtime = { sessionProviders: providers };
+  expect((await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers)).status).toBe("paused");
+  expect((await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "resume" }, runtime)).snapshot.waiting?.stepId).toBe("again");
+  const result = await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "approve" }, runtime);
+  expect(calls).toBe(1);
+  expect(result.status).toBe("failed");
+});
+
+test("a jump out of a loop retires the frame before a later direct body jump", async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { type: "loop", id: "repeat", max_iterations: 2, body: [{ ...gate("a"), on_approve: "outside" }, gate("b")] },
+    { ...gate("outside"), on_approve: "b" }
+  ])));
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  const approve = () => executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "approve" });
+  await executeAgentFlowCommandPipeline(store, id, workflow);
+  expect((await approve()).snapshot.waiting?.stepId).toBe("outside");
+  expect((await approve()).snapshot.waiting?.stepId).toBe("b");
+  expect((await approve()).status).toBe("completed");
+  expect(store.latestStepRecoveryState(id, "repeat")?.status).not.toBe("running");
+  expect(store.listSteps(id).filter(row => row.stepId === "a")).toHaveLength(1);
+});
+
+test("reviewer attempt limits pause at the parent group and record the exhausted member", async () => {
+  const workflow = group(5);
+  const started = Promise.withResolvers<void>();
+  let count = 0;
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", async request => {
+    if (++count <= 2) {
+      if (count === 2) started.resolve();
+      await new Promise<void>(resolve => request.signal.addEventListener("abort", () => resolve(), { once: true }));
+    }
+    return { outputs: { [request.outputs[0]!]: JSON.stringify({ status: "approved", findings: [] }) } };
+  });
+  const running = executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers);
+  await started.promise;
+  await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "pause" });
+  await running;
+  const result = await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "resume" },
+    { sessionProviders: providers });
+  expect(result.status).toBe("paused");
+  expect(store.getRun(id)?.currentStepId).toBe("reviews");
+  expect(count).toBe(2);
+  expect(store.listFailures(id)).toContainEqual(expect.objectContaining({ stepId: "database", classification: "step_attempt_limit" }));
+  expect(store.listEvents(id)).toContainEqual(expect.objectContaining({ stepId: "database", type: "recovery.limit_reached" }));
+  expect(store.getArtifact(id, "logic.json")).toBeNull();
+  expect(store.getArtifact(id, "database.json")).toBeNull();
+});
+
+for (const type of ["parallel", "loop"]) test("simulation applies the success route for a " + type, () => {
+  const command = { id: "command", type: "command", command: "true" };
+  const step = type === "loop" ? { id: "container", type, body: [command], max_iterations: 1, then: "pause" }
+    : { id: "container", type, steps: [command], strategy: "fail_fast", goto: "pause" };
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([step, { ...done, status: "failed" }])));
+  const result = simulateAgentFlowWorkflow(workflow, { steps: { container: { iterations: 1 }, command: { exit_code: 0 } } });
+  expect(result.status).toBe("paused");
+  expect(result.visitedSteps.map(step => step.id)).not.toContain("done");
+});

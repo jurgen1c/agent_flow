@@ -479,6 +479,9 @@ async function runLifecycleCommand(
     if (command === "run") {
       const runArgs = parsedRun as ParsedRunLifecycleArgs;
       const existingRun = store.getRun(runArgs.runId);
+      if (runArgs.live && existingRun !== null && existingRun.context.livePin === undefined) {
+        return { exitCode: 2, stderr: "Cannot use --live to reopen an offline run." };
+      }
       const workflowRegistryName = existingRun !== null
           && typeof existingRun.context.workflowRegistryName === "string"
           && existingRun.context.workflowRegistryName.trim().length > 0

@@ -1110,6 +1110,15 @@ async function runAgentFlowCommandPipeline(
       }
     }
     if (stepType === "parallel" || stepType === "handoff" || stepType === "external_action") {
+      if (stepType === "parallel") {
+        // Check the entire group before starting any model. Only workers that start consume attempts.
+        for (const member of (step.steps ?? step.branches) as AgentFlowWorkflowStep[]) {
+          const memberId = requiredStepId(member);
+          if (stepAttemptExhausted(routingBudget, memberId)) {
+            return stepAttemptLimitResult(store, runId, completedSteps, memberId, routingBudget, stepId);
+          }
+        }
+      }
       const operation = stepType === "external_action" ? externalOperation(store, runId, step) : undefined;
       const recovering = !!operation?.existing;
       const attempt = stepType === "external_action"
@@ -7015,6 +7024,24 @@ function recoveredConsultWasBlocked(
   }
 }
 
+function retireExitedLoops(
+  store: AgentFlowRunStateStore, runId: string, parent: RuntimeStepLocation,
+  destination: RuntimeStepLocation, target: string
+): void {
+  const retained = new Set<RuntimeStepLocation>();
+  for (let loop = destination.parentLoop; loop; loop = loop.parentLoop) retained.add(loop);
+  store.withRunStateTransaction(runId, () => {
+    for (let loop: RuntimeStepLocation | undefined = parent; loop && !retained.has(loop); loop = loop.parentLoop) {
+      const stepId = requiredStepId(loop.steps[loop.index]!);
+      const frame = store.latestStepRecoveryState(runId, stepId);
+      if (frame?.status !== "running") continue;
+      const output = { attempt: frame.attempt, termination: "routed", target };
+      store.upsertStep({ runId, stepId, attempt: frame.attempt, status: "skipped", output });
+      store.appendRunEvent(runId, { type: "loop.exited", stepId, payload: output });
+    }
+  });
+}
+
 function routeAfterSuccessfulStep(
   store: AgentFlowRunStateStore,
   runId: string,
@@ -7045,6 +7072,9 @@ function routeAfterSuccessfulStep(
   if (nextLocation !== undefined) {
     const failure = successfulTransitionFailure(store, runId, completedSteps, stepId, target, budget);
     if (failure !== undefined) return { result: failure };
+    if (parent && parent !== nextLocation.parentLoop) {
+      retireExitedLoops(store, runId, parent, nextLocation, target);
+    }
     return { steps: nextLocation.steps, nextIndex: nextLocation.index };
   }
   if (target === "continue" || target === "ignore") {
@@ -7352,11 +7382,15 @@ function allocateExternalAttempt(
 }
 
 function allocateStepAttempt(budget: SuccessfulRoutingBudget, stepId: string): number | undefined {
+  if (stepAttemptExhausted(budget, stepId)) return undefined;
   const attempt = (budget.attempts.get(stepId) ?? 0) + 1;
-  const limit = budget.stepAttemptLimits.get(stepId);
-  if (limit !== undefined && attempt > limit) return undefined;
   budget.attempts.set(stepId, attempt);
   return attempt;
+}
+
+function stepAttemptExhausted(budget: SuccessfulRoutingBudget, stepId: string): boolean {
+  const limit = budget.stepAttemptLimits.get(stepId);
+  return limit !== undefined && (budget.attempts.get(stepId) ?? 0) >= limit;
 }
 
 function stepAttemptLimitResult(
@@ -7364,7 +7398,8 @@ function stepAttemptLimitResult(
   runId: string,
   completedSteps: string[],
   stepId: string,
-  budget: SuccessfulRoutingBudget
+  budget: SuccessfulRoutingBudget,
+  cursorStepId = stepId
 ): AgentFlowCommandPipelineResult {
   const limit = budget.stepAttemptLimits.get(stepId)!;
   const attempt = (budget.attempts.get(stepId) ?? 0) + 1;
@@ -7393,7 +7428,7 @@ function stepAttemptLimitResult(
     payload: { limit: "max_step_attempts", configured: limit, message: failure.message, outcome }
   });
   return finishFailure(
-    store, runId, completedSteps, stepId, failure,
+    store, runId, completedSteps, cursorStepId, failure,
     outcome === "fail" ? "failed" : "paused", budget.terminalEffects
   );
 }

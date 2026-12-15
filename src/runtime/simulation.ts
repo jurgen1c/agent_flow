@@ -717,8 +717,10 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
       created_at: "1970-01-01T00:00:00.000Z"
     }, true);
   }
-  if (type === "loop") return loopControl(step, stepFixture, id, state);
-  if (type === "parallel") return parallelControl(step, state, insideLoop);
+  if (type === "loop" || type === "parallel") {
+    const control = type === "loop" ? loopControl(step, stepFixture, id, state) : parallelControl(step, state, insideLoop);
+    if (control.kind !== "done") return control;
+  }
   if (type === "result") {
     const resultStatus = nonEmptyString(step.status) ?? "completed";
     state.terminalStates.push({ stepId: id, status: resultStatus });

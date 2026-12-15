@@ -213,10 +213,15 @@ test("communication adapters preserve destinations and never resend on uncertain
   const calendar = mock(
     "calendar",
     { to: "test@example.invalid", calendar: "team", subject: "Hello", meet: "true", start: "today", end: "tomorrow" },
-    [event, event]
+    [event, { ...event, conferenceData: { createRequest: { status: { statusCode: "pending" } } } },
+      { ...event, conferenceData: { createRequest: { status: { statusCode: "failure" } } } },
+      { ...event, conferenceData: { createRequest: { status: { statusCode: "success" } } } },
+      { ...event, conferenceData: { createRequest: { status: { statusCode: "success" } },
+        entryPoints: [{ entryPointType: "video", uri: "https://meet.google.com/abc-defg-hij" }] } }]
   );
-  await calendar.send();
-  await calendar.send(true);
+  await expect(calendar.send()).rejects.toThrow();
+  for (let i = 0; i < 3; i++) await expect(calendar.send(true)).rejects.toThrow();
+  expect(await calendar.send(true)).toMatchObject({ meetUrl: "https://meet.google.com/abc-defg-hij" });
   expect(calendar.requests[0]?.body).toMatchObject({ conferenceData: { createRequest: { requestId: sha } } });
   expect(calendar.requests[1]?.method).toBe("GET");
   expect(calendar.count()).toBe(1);

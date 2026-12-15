@@ -283,7 +283,8 @@ function collectReviewCycleGraph(steps: AgentFlowWorkflowStep[]): {
       : type === "approval"
         ? !approvalCanFallThrough(step, locations)
         : hasStaticSuccessTarget(step.then, locations) || hasStaticSuccessTarget(step.goto, locations);
-    const next = type === "result" || hasExplicitSuccess
+    const resumesAtSibling = !locations.has("pause") && targets.some(target => nonEmptyString(target) === "pause");
+    const next = type === "result" || (hasExplicitSuccess && !resumesAtSibling)
       ? undefined
       : nonEmptyString(location.steps[location.index + 1]?.id);
     if (next !== undefined && locations.has(next)) graph.get(id)!.add(next);

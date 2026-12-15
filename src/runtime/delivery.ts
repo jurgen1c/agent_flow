@@ -156,11 +156,22 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
             attendees: key("to")
               .split(",")
               .map((email) => ({ email: email.trim() })),
-            ...(s.meet === "true" ? { conferenceData: { createRequest: { requestId: d.digest } } } : {})
+            ...(s.meet === "true" ? {
+              conferenceData: { createRequest: { requestId: d.digest, conferenceSolutionKey: { type: "hangoutsMeet" } } }
+            } : {})
           }
     );
     if (result.id !== d.digest || result.status === "cancelled") throw new Error("Event unconfirmed.");
-    return { id: d.digest, url: required(result.htmlLink) };
+    const event = { id: d.digest, url: required(result.htmlLink) };
+    if (s.meet !== "true") return event;
+    const conference = result.conferenceData;
+    const video = conference?.entryPoints?.find((entry: { entryPointType?: string }) => entry.entryPointType === "video");
+    if (conference?.createRequest?.status?.statusCode !== "success" ||
+        (conference.conferenceSolution && conference.conferenceSolution.key?.type !== "hangoutsMeet") ||
+        typeof video?.uri !== "string" || !/^https:\/\/meet\.google\.com\/[a-z0-9-]+$/i.test(video.uri)) {
+      throw new Error("Meet conference unconfirmed.");
+    }
+    return { ...event, meetUrl: video.uri };
   }
   if (d.reconcile) throw new Error("No safe automatic reconciliation for this operation.");
   if (driver === "workspace") {
