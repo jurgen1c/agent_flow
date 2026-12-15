@@ -151,8 +151,8 @@ test("an unowned file cannot be overwritten even when receipt replacement is ena
   expect(fs.readFileSync(target, "utf8")).toBe("unrelated");
 });
 
-test("a file created during dispatch is preserved when publishing the receipt", async () => {
-  const program = "cat >> trace; printf unrelated > \"$(cat receipt-path)\"; echo '{\"verified\":true,\"id\":\"sent\"}'";
+for (const directory of [false, true]) test("preserve a receipt conflict during dispatch, directory=" + directory, async () => {
+  const program = "cat >> trace; " + (directory ? "mkdir " : "printf unrelated > ") + "\"$(cat receipt-path)\"; echo '{\"verified\":true,\"id\":\"sent\"}'";
   expect((await delivery("message.md", "deny", program, false, true)).code).toBe(3);
   const runtime = { config: { configPath: file("installer.yml") } };
   await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "provide_input", answer: "hello" }, runtime);
@@ -161,7 +161,10 @@ test("a file created during dispatch is preserved when publishing the receipt", 
   expect(result.status).toBe("paused");
   expect(store.recentReceipts(id)[0]?.status).toBe("completed");
   expect(store.getArtifact(id, "sent.json")).toBeNull();
-  expect(fs.readFileSync(receiptPath(), "utf8")).toBe("unrelated");
+  if (directory) {
+    expect(fs.statSync(receiptPath()).isDirectory()).toBe(true);
+    expect((await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "resume" }, runtime)).status).toBe("paused");
+  } else expect(fs.readFileSync(receiptPath(), "utf8")).toBe("unrelated");
   fs.renameSync(receiptPath(), file("preserved"));
   const resumed = await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "resume" }, runtime);
   expect(resumed.status).toBe("completed");
@@ -1510,6 +1513,10 @@ test("an expired loop stops a paused child before accepting another decision", a
   const frame = store.latestStepRecoveryState(id, "timer")!;
   store.upsertStep({ runId: id, stepId: "timer", attempt: frame.attempt, status: "running",
     input: { type: "loop" }, output: { iteration: 1, startedAt: Date.now() - 90_000 } });
+  const direct = buildAgentFlowRunActionSnapshot(store, childId);
+  await expect(executeAgentFlowRunAction(store, childId, { action: "approve", guard: direct.guard }, { workflows }))
+    .rejects.toThrow(/loop.*deadline/i);
+  expect(store.getRun(childId)?.status).toBe("paused");
   const result = await executeAgentFlowRunAction(store, id, { action: "approve", guard: snapshot().guard }, { workflows });
   expect(result.status).toBe("failed");
   expect(store.getRun(childId)?.status).toBe("cancelled");
@@ -1567,4 +1574,32 @@ test("live preflight resolves review subject aliases on startup and resume", asy
   expect(store.getRun(id)?.context.providerBindings).toHaveProperty("writer");
   const result = await executeAgentFlowRunAction(store, id, { action: "approve", guard: snapshot().guard }, { config: { configPath: file("config.yml") } });
   expect(result.snapshot.waiting?.stepId).toBe("later");
+});
+
+test("external actions cannot route past a failed delivery", () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "ask", type: "input_request", question: "Text?", save_as: "x.md" },
+    { id: "gate", type: "approval", reviewer: "human", artifacts: ["x.md"], on_approve: "send" },
+    { id: "send", type: "external_action", integration: "post", approval: "gate", artifacts: ["x.md"], output: "receipt.json",
+      on_failure: { then: "continue", allowed: true } }, done
+  ])));
+  expect(validateAgentFlowWorkflow(workflow).errors.map(e => e.code)).toContain("workflow.external.on_failure");
+  const result = simulateAgentFlowWorkflow(workflow, {
+    steps: { ask: { input: "hello" }, gate: { input: "approve" }, send: { outcome: "failed" } }
+  });
+  expect(result.status).toBe("paused");
+  expect(result.availableArtifacts).not.toContain("receipt.json");
+  expect(result.visitedSteps.map(step => step.id)).not.toContain("done");
+});
+
+test("until conditions reject ambiguous artifact aliases before running a loop", () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "repeat", type: "loop", max_iterations: 2, until: "artifacts.job_status.done == true", body: [
+      { id: "first", type: "command", command: "true", outputs: ["job-status.json"] },
+      { id: "second", type: "command", command: "true", outputs: ["job_status.json"] }
+    ] }
+  ])));
+  expect(validateAgentFlowWorkflow(workflow).errors).toContainEqual(expect.objectContaining({
+    code: "workflow.condition.artifact.ambiguous", path: "steps[0].until"
+  }));
 });

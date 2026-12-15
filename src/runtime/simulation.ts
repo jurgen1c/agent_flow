@@ -601,6 +601,10 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
 
   if (outcome === "failed") {
     state.failureAttempts.set(id, Math.max(state.failureAttempts.get(id) ?? 0, visit + 1));
+    if (type === "external_action") {
+      state.terminalStates.push({ stepId: id, status: "paused" });
+      return { kind: "terminal", status: "paused" };
+    }
     if (type === "artifact_transform") {
       return failureControl(step, stepFixture, id, state);
     }

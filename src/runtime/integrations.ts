@@ -239,6 +239,7 @@ export function checkBoundaries(
         throw new Error("Guarded workflows cannot invoke recovery adapters.");
       if (type === "external_action") {
         if (!live || nested) throw new Error("External actions require --live and top-level execution.");
+        if (step.on_failure !== undefined) throw new Error("External actions cannot declare on_failure.");
         if (step.outputs !== undefined) throw new Error("External actions use a single output receipt.");
         const t = runtime?.targets[String(step.integration)];
         if (!runtime || !t || t.driver === "isolated" || !ready(t, runtime.env))

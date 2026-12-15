@@ -185,6 +185,8 @@ export function validateAgentFlowWorkflow(
         ((step.steps ?? step.branches) as AgentFlowWorkflowStep[]).some(child => jumps.has(String(child.id).trim())))
       addStepIssue(errors, context, "workflow.parallel.branch.route", "steps", "Route to the review group instead of a single member.");
     if (type === "external_action") {
+      if (step.on_failure !== undefined)
+        addStepIssue(errors, context, "workflow.external.on_failure", "on_failure", "External actions use receipt recovery and cannot declare on_failure.");
       if (step.outputs !== undefined)
         addStepIssue(errors, context, "workflow.external.outputs", "outputs", "Use output for the single action receipt.");
       const gate = workflow.steps.find(candidate => candidate.id === step.approval);
@@ -312,11 +314,12 @@ function validateConditionExpressions(
   errors: AgentFlowWorkflowIssue[]
 ): void {
   for (const context of contexts) {
-    if (context.type !== "condition") continue;
-    const branches = Array.isArray(context.step.branches) ? context.step.branches : [];
+    const loop = context.type === "loop" && context.step.until !== undefined;
+    if (context.type !== "condition" && !loop) continue;
+    const branches = !loop && Array.isArray(context.step.branches) ? context.step.branches : [];
     const usesBranches = branches.length > 0;
     const expressions: Array<{ value: AgentFlowYamlValue | undefined; path: string }> = usesBranches ? [] : [
-      { value: context.step.if, path: `${context.path}.if` }
+      loop ? { value: context.step.until, path: `${context.path}.until` } : { value: context.step.if, path: `${context.path}.if` }
     ];
     if (usesBranches) {
       branches.forEach((branch, index) => {
@@ -327,10 +330,10 @@ function validateConditionExpressions(
       const value = typeof expression.value === "string" && expression.value.trim().length > 0
         ? expression.value
         : undefined;
-      const expressionError = value === undefined ? undefined : agentFlowConditionExpressionError(value);
+      const expressionError = value === undefined ? (loop ? "Loop until requires a condition." : undefined) : agentFlowConditionExpressionError(value);
       if (expressionError !== undefined) {
         errors.push({
-          code: "workflow.condition.expression.unsupported",
+          code: loop ? "workflow.loop.until.invalid" : "workflow.condition.expression.unsupported",
           message: expressionError,
           path: expression.path,
           ...(context.id === undefined ? {} : { stepId: context.id })
@@ -370,6 +373,7 @@ function validateConditionExpressions(
       }
     }
 
+    if (loop) continue;
     const targets: Array<{ value: AgentFlowYamlValue | undefined; path: string }> = [
       { value: context.step.then, path: `${context.path}.then` },
       { value: context.step.else, path: `${context.path}.else` }
@@ -1655,11 +1659,6 @@ function validateLoopBounds(contexts: StepContext[], errors: AgentFlowWorkflowIs
         addStepIssue(errors, context, "workflow.loop.bound.invalid", field, `Invalid loop ${field}.`);
       }
     }
-    if (context.step.until !== undefined) {
-      const expression = nonEmptyString(context.step.until);
-      const issue = expression === undefined ? "Loop until requires a condition." : agentFlowConditionExpressionError(expression);
-      if (issue) addStepIssue(errors, context, "workflow.loop.until.invalid", "until", issue);
-    }
     const bounded = ["max_iterations", "max_duration_seconds", "max_duration_minutes"]
       .some((field) => typeof context.step[field] === "number" && Number(context.step[field]) > 0);
 
@@ -1829,6 +1828,7 @@ function validateInputReferences(
   const inputs = new Set(Object.keys(workflow.inputs ?? {}));
   const seen = new Set<string>();
   const parsedConditionPaths = new Set(contexts.flatMap((context) => {
+    if (context.type === "loop") return [`${context.path}.until`];
     if (context.type !== "condition") return [];
     const paths = [`${context.path}.if`];
     if (Array.isArray(context.step.branches)) {

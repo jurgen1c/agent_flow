@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { lintAgentFlowWorkflow, validateAgentFlowWorkflow } from "./validation";
 import {
+  assertAncestorLoopDeadlines,
   executeAgentFlowCommandPipeline,
   hasPlainResumeCursor,
   preflightExecutionBindings,
@@ -372,6 +373,16 @@ export function buildAgentFlowRunActionSnapshot(
     activeApprovalBlockReason,
     refreshable
   );
+  if (run.parentRunId && run.status === "paused") {
+    try {
+      assertAncestorLoopDeadlines(store, runId);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : "Cannot verify the enclosing loop deadline.";
+      for (const action of actions) {
+        if (action.action !== "cancel") Object.assign(action, { enabled: false, reason });
+      }
+    }
+  }
   const guardPayload = {
     repository: store.repoRoot,
     lineage: guardedLineage,

@@ -68,6 +68,9 @@ new operation key, including when the evidence is unchanged. Recovery uses
 the original operation key. If a file appears or changes during dispatch,
 Agent Flow pauses before overwriting it. After resolving the conflict,
 resume to publish the confirmed receipt without sending the action again.
+The same recovery applies if a directory blocks publication or a local write fails.
+External actions do not accept `on_failure` handlers. A failed delivery fixture
+simulates an unconfirmed effect and pauses before any downstream steps.
 
 Live runs reject fixtures, pass-through native models, unrestricted command
 and MCP steps, child workflows, transforms and notification rules.

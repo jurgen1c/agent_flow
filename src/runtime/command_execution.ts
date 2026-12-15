@@ -240,6 +240,7 @@ export async function executeAgentFlowCommandPipeline(
   beforeSuccessfulFinalization?: (resultStatus?: string) => void
 ): Promise<AgentFlowCommandPipelineResult> {
   return store.withRunLock(runId, "run", (lock) => {
+    assertAncestorLoopDeadlines(store, runId);
     beforeRecovery?.();
     let run = assertPersistedWorkflowIdentity(store, runId, workflow);
     ({ run, workflow, workflows } = pinnedWorkflowRegistry(store, run, workflow, workflows, sessionProviders));
@@ -269,6 +270,7 @@ export async function resumeAgentFlowCommandPipeline(
   beforeSuccessfulFinalization?: (resultStatus?: string) => void
 ): Promise<AgentFlowCommandPipelineResult> {
   return store.withRunLock(runId, "resume", (lock) => {
+    assertAncestorLoopDeadlines(store, runId);
     prepareResume?.();
     let run = assertPersistedWorkflowIdentity(store, runId, workflow);
     ({ run, workflow, workflows } = pinnedWorkflowRegistry(store, run, workflow, workflows, sessionProviders));
@@ -719,7 +721,6 @@ async function runAgentFlowCommandPipeline(
       throw new AgentFlowRunStateError("Loop requires a body and a positive bound.", "AGENT_FLOW_WORKFLOW_INVALID");
     }
     loops.set(body, location);
-    for (const member of body) stepLocations.get(requiredStepId(member))!.parentLoop = location;
     bodies.set(requiredStepId(step), body);
   }
   validateRuntimeRecoveryTargets(
@@ -1213,9 +1214,12 @@ async function runAgentFlowCommandPipeline(
         const message = redactAgentFlowSensitiveText(error instanceof Error ? error.message : String(error));
         store.upsertStep({ ...record, status: "failed", error: message });
         store.appendRunEvent(runId, { type: "step.failed", stepId, payload: { attempt, message } });
-        // A confirmed delivery can publish its stored result after the operator resolves a collision.
+        // A local storage failure must not strand a confirmed effect. The
+        // original operation key will replay the saved result after repair.
         const receiptConflict = stepType === "external_action" && error instanceof AgentFlowRunStateError &&
-          (error.code === "AGENT_FLOW_ARTIFACT_STALE" || error.code === "AGENT_FLOW_ARTIFACT_COLLISION");
+          (error.code === "AGENT_FLOW_ARTIFACT_STALE" || error.code === "AGENT_FLOW_ARTIFACT_COLLISION" ||
+            (operation && store.receipt(runId, operation.key)?.status === "completed" &&
+              (error.code === "AGENT_FLOW_ARTIFACT_PATH" || error.code === "AGENT_FLOW_ARTIFACT_WRITE")));
         return finishFailure(store, runId, completedSteps, stepId, { exitCode: null, timedOut: false, message },
           error instanceof UncertainDelivery || receiptConflict || (stepType === "parallel" && failureThen(step) === "pause")
             ? "paused" : "failed", routingBudget.terminalEffects);
@@ -7405,9 +7409,33 @@ function createSuccessfulRoutingBudget(
   };
 }
 
+// Direct child actions do not traverse resumeNestedWorkflowWaitingStep. Follow
+// the persisted links before accepting a response or changing a paused cursor.
+export function assertAncestorLoopDeadlines(store: AgentFlowRunStateStore, runId: string): void {
+  let child = store.getRun(runId);
+  const seen = new Set([runId]);
+  while (child?.parentRunId) {
+    const parent = store.getRun(child.parentRunId);
+    if (!parent || seen.has(parent.id)) throw new AgentFlowRunStateError("Invalid run ancestry.", "AGENT_FLOW_RESUME_STATE");
+    seen.add(parent.id);
+    const waiting = mapping(parent.context.waiting);
+    if (waiting?.kind === "workflow" && waiting.childRunId === child.id) {
+      const workflow = mapping(parent.context.workflow) as AgentFlowWorkflow;
+      const location = collectRuntimeStepLocations(workflow.steps).get(String(waiting.stepId));
+      if (Date.now() >= activeLoopDeadline(store, parent.id, location?.parentLoop)) {
+        throw new AgentFlowRunStateError(
+          `Enclosing loop deadline expired. Resume parent run ${parent.id} to settle the timeout.`, "AGENT_FLOW_RESUME_STATE"
+        );
+      }
+    }
+    child = parent;
+  }
+}
+
 function collectRuntimeStepLocations(
   steps: AgentFlowWorkflowStep[],
-  locations = new Map<string, RuntimeStepLocation>()
+  locations = new Map<string, RuntimeStepLocation>(),
+  parentLoop?: RuntimeStepLocation
 ): Map<string, RuntimeStepLocation> {
   steps.forEach((step, index) => {
     if (normalizedTarget(step.type) !== undefined) {
@@ -7418,18 +7446,20 @@ function collectRuntimeStepLocations(
           "AGENT_FLOW_STEP_AMBIGUOUS"
         );
       }
-      locations.set(stepId, { steps, index });
+      locations.set(stepId, { steps, index, parentLoop });
     }
 
     for (const field of ["body", "steps"] as const) {
       const nested = step[field];
       if (Array.isArray(nested)) {
-        collectRuntimeStepLocations(nested.filter(isWorkflowStep), locations);
+        const loop = field === "body" && normalizedTarget(step.type) === "loop"
+          ? locations.get(requiredStepId(step)) : parentLoop;
+        collectRuntimeStepLocations(nested.filter(isWorkflowStep), locations, loop);
       }
     }
 
     if (normalizedTarget(step.type) === "parallel" && Array.isArray(step.branches)) {
-      collectRuntimeStepLocations(step.branches.filter(isWorkflowStep), locations);
+      collectRuntimeStepLocations(step.branches.filter(isWorkflowStep), locations, parentLoop);
     }
   });
 
