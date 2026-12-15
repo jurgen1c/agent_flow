@@ -52,7 +52,10 @@ unzip -t exports/run-123.zip
 
 Portable ZIP creation is supported on Linux. Archive and export fail closed on
 other platforms until they provide an equivalent descriptor-relative
-publication primitive.
+publication primitive. Keep the output inside the repository. Portable
+archive content is capped at 64 MiB. You may see hidden staging links with
+random names alongside the ZIP. Agent Flow leaves them in place because Node
+cannot verify a file’s identity and unlink it in a single operation.
 
 Portable ZIPs include a manifest, run state, ordered events, approvals,
 failures, sessions, and available registered artifacts. They can contain

@@ -1,402 +1,174 @@
 # Agent Flow
 
-Agent Flow is a standalone, persistent workflow runtime and CLI for
-policy-aware agent pipelines.
+Define a workflow in YAML, run it in a Git repository, and pause for a human decision. Agent Flow saves each run in SQLite so you can close the terminal, review the evidence, and resume from the same step.
 
-It validates and simulates workflow YAML, runs command, MCP, session-request,
-formal review, approval, decision-record, condition, bounded loop, and artifact-transform
-steps, persists lifecycle state in SQLite, and records artifacts, failures,
-notifications, and retention outcomes.
+[First workflow](#run-your-first-workflow) · [Inspector demo](#inspect-a-run) · [Examples](#choose-an-example) · [Documentation](docs/README.md) · [CLI reference](docs/command-reference.md)
+
+![Agent Flow inspector paused for developer review, showing a proposed code change, test results and two independent reviews](docs/images/dev-review.png)
+
+*The offline Dev Flow demo pauses with the proposed diff open. You can inspect the tests and both reviews before approving or asking for changes.*
+
+> **Which version should I use?** The first workflow below runs on the published `@jurgen1c/agent-flow@0.6.0` package. The inspector, parallel reviews and live integrations require a build of this checkout. Skip to [Inspect a run](#inspect-a-run) for the offline demo.
+
+## Run your first workflow
+
+You'll need **Node.js 25.9.0 or newer** and a Git repository. This example asks you to draft a release note, then records your decision. It needs no model or credentials and sends nothing.
+
+### 1. Install the CLI
+
+From the root of your project, install Agent Flow as a development dependency.
+
+```sh
+npm install --save-dev @jurgen1c/agent-flow
+npx agent-flow --version
+```
+
+Add `.agent-flow/` to `.gitignore`. Keep the workflow YAML in Git and the generated run history on your machine.
+
+### 2. Define the two steps
+
+Save [release-note.yml](examples/first-run/release-note.yml) in your project root.
+
+```yaml
+name: release-note
+version: 1
+style: pipeline
+maturity: draft
+
+steps:
+  - id: draft
+    type: input_request
+    question: What changed for users?
+    save_as: note.md
+
+  - id: review
+    type: approval
+    reviewer: human
+    message: Is this note ready to share?
+    artifacts: [note.md]
+    on_approve: complete
+    on_reject: cancel
+```
+
+The first step saves your answer as a run artifact. The second asks you to approve that specific version of `note.md`.
+
+### 3. Run, answer and approve
+
+```sh
+npx agent-flow validate release-note.yml
+npx agent-flow run release-note.yml --id note-1
+```
+
+Expect `Status: paused` at `draft`. A pause returns **exit code 3**. Run the next commands separately if your shell stops on nonzero exit codes.
+
+```sh
+npx agent-flow resume note-1 --answer "Archived classes no longer appear in the active class picker."
+npx agent-flow status note-1
+```
+
+You should now see `Current step: review` and `Waiting reason: approval`. Finish the run and list what it saved.
+
+```sh
+npx agent-flow resume note-1 --outcome approve
+npx agent-flow artifacts note-1
+```
+
+Look for `Status: completed` and three artifacts — `note.md`, `approvals/review.json` and `final-summary.md`. To try the rejection path, start a new run with another ID and choose `--outcome reject` at review. This workflow routes rejection to `cancel`, so expect `Status: cancelled` and exit code 1.
 
 ## Inspect a run
 
-Run `agent-flow inspect` in a repository and open the private URL it prints.
-The default view is read-only. Use `agent-flow inspect --actions` when you
-intend to respond to a request, pause, resume, or cancel work. Keep the
-process running during execution. Anyone with the URL can use its permissions.
-
-To try human review from this checkout after installing dependencies, run
+With Node.js 25.9.0 or newer and Bun installed, try the [offline development workflow](examples/workflows/dev-flow.yml) from the root of **this Agent Flow checkout**. It uses [sample responses](examples/fixtures/dev-flow/offline.json) for the implementation, reviews and release checklists. No external services are contacted during the rehearsal.
 
 ```sh
+bun install --frozen-lockfile
 bun run build
-node dist/agent-flow.js run examples/workflows/dev-flow.yml --id dev-demo --fixture examples/fixtures/dev-flow/offline.json
+node dist/agent-flow.js run examples/workflows/dev-flow.yml --id dev-demo \
+  --fixture examples/fixtures/dev-flow/offline.json
+```
+
+After the plan pauses for approval, start the inspector in the same repository.
+
+```sh
 node dist/agent-flow.js inspect --actions --port 0
 ```
 
-The run deliberately pauses with exit code 3. Open **Needs review**, select
-**dev-demo** and approve the plan. Inspect the diff, test cases and two
-independent reviews. Try **Request changes** with a note asking for historical
-report coverage. The engineer receives the note in `approvals/developer.json`.
-Review the revised evidence and decide separately on staging and production.
+Open the private URL printed in your terminal. Keep the server running while you work. Omit `--actions` for read-only access. Anyone with the URL can use the permissions you enabled.
 
-The [development rehearsal](examples/workflows/dev-flow.yml) uses canned
-responses, test results and environment checklists. No model, ticket service,
-deployment or messaging system is contacted. Reviewers run concurrently with
-separate sessions. The example allows two revisions and asks for human
-judgment on review findings. Its fixture supplies the ticket and checklists,
-so lint reports those external inputs and the workflow length. Use a new run
-ID for another rehearsal.
+1. Select **Needs review** and open **dev-demo**. Read `plan.md` and approve the plan.
+2. Open `change.diff`, `tests.json` and the two reviews. Enter *Please add a test that historical reports still include archived classes.* Choose **Request changes**.
+3. Compare the revised diff and tests. Approve the change, then decide separately on the simulated staging and production checklists.
+4. Switch to **All runs** and open **Approvals** to see the original rejection alongside the new decision.
 
-For a configurable workflow with real checks and individually approved actions,
-see [Live Dev Flow](docs/dev-flow.md). Each inspector serves one repository.
+![Approval history for the demo with the first developer attempt rejected and the second approved](docs/images/decisions.png)
 
-## Install
+[Inspector walkthrough](docs/inspector.md) · [Troubleshooting](docs/troubleshooting.md) · [Inspection API](docs/run-inspection-api.md)
 
-```bash
-npm install @jurgen1c/agent-flow
+## How the review loop works
+
+The reviewers get the same evidence in separate sessions. Each writes its own result. The workflow waits for both before it routes the change.
+
+```mermaid
+flowchart TD
+  A[Plan approval] --> B[Change and checks]
+  B --> C[Logic review]
+  B --> D[Database review]
+  C --> E{Findings?}
+  D --> E
+  E -->|Yes| F[Clarify and revise]
+  F --> B
+  E -->|No| G{Developer decision}
+  G -->|Revise| B
+  G -->|Approve| H[Release gates]
 ```
 
-Node.js 25.9.0 or newer is required. Bun is used for development and testing.
+The demo allows two revisions. If a reviewer fails to produce valid output, the group publishes no partial results. See [reviews and approvals](docs/workflow-reference.md#reviews-and-approvals) for authority, limits and stale evidence.
 
-Install the bundled workflow authoring and review skills into the current
-repository's `.agents/skills` directory or into the Codex user skill directory
-(`$CODEX_HOME/skills`, falling back to `~/.codex/skills`):
+## Choose an example
 
-```bash
-agent-flow skills list
-agent-flow skills install --destination agents
-agent-flow skills install --destination codex
-agent-flow config validate
-agent-flow providers list
-agent-flow providers doctor
+| I want to… | Start here | What to expect |
+|---|---|---|
+| Collect input and a decision | [Release note](examples/first-run/release-note.yml) | Two pauses, no model |
+| Review code or marketing copy | [Code review](examples/workflows/implement-review-collab.yml) · [Content review](examples/workflows/content-review-collab.yml) | Offline fixtures for approval, revision and escalation |
+| Explore failed checks | [CI triage](examples/workflows/ci-triage.yml) | Simulate a flaky test or a failure that needs help |
+| Bound a polling loop | [PR feedback](examples/workflows/pr-feedback-loop.yml) | Simulate remediation or a timeout |
+| Mix local and cloud models | [Multiple providers](examples/workflows/multi-provider.yml) | Configure provider aliases and model budgets |
+| Deliver a real change | [Live Dev Flow](docs/dev-flow.md) | Configure tools, destinations and separate approvals |
+
+**Preview a failure without running commands.** From the built checkout, simulate a polling loop that exhausts its limit.
+
+```sh
+node dist/agent-flow.js simulate examples/workflows/pr-feedback-loop.yml \
+  --fixture examples/fixtures/pr-feedback-loop/timeout.json
 ```
 
-Installation refuses to replace an existing skill directory. The skills only
-author, inspect, review, debug, simplify, or policy-harden workflow YAML; they
-do not invoke workflow lifecycle commands.
+Look for `Status: timed_out`. The simulation stops at the loop limit and skips the completion step. A real `run` can execute repository commands even when you supply `--fixture`. Review the [execution boundaries](docs/execution-security.md) before running unfamiliar YAML.
 
-## Create a workflow with an agent
+## Use your own tools
 
-After installing the skills, give your coding agent a concrete process and ask
-it to use the workflow designer. For example:
+- **Author with a coding agent.** [Install the bundled skills](docs/quickstart.md#have-an-agent-author-a-workflow) and give `$workflow-designer` your checks, failure rules and approval points.
+- **Connect models.** Put machine-specific targets in your [user configuration](docs/quickstart.md#configure-local-or-cloud-models) and portable aliases in `.agent-flow.yml`. Reference secrets by environment variable name.
+- **Enable external actions.** The [live template](examples/dev-flow/live.yml) uses `--live` and separate approvals for ticketing, publication, merging, deployments and messages. [Installer programs](docs/dev-flow.md#installer-programs) provide isolation, repository checks, branch publication and environment verification.
 
-```text
-Use $workflow-designer to create workflows/pr-check.yml for this repository.
+## Use the TypeScript API
 
-The workflow should run the repository's formatter, tests, and type checker in
-that order. If a check fails, preserve useful failure evidence and stop; do not
-attempt an automatic fix. Keep generated run state out of version control,
-choose the simplest supported workflow style, and add explicit limits and
-least-authority policies wherever they apply.
-
-After writing the YAML, run agent-flow validate, lint, explain, and graph.
-Do not run the workflow. Summarize any assumptions I need to review.
-```
-
-Replace the process and filename with your own. Add requirements such as a
-local model, a cloud model, recovery, review, or human approval only when the
-workflow needs them. The [quickstart](docs/quickstart.md#have-an-agent-author-a-workflow)
-contains a reusable prompt template.
-
-## CLI
-
-```bash
-agent-flow help
-agent-flow skills list
-agent-flow skills install --destination agents
-agent-flow validate workflow.yml
-agent-flow lint workflow.yml
-agent-flow explain workflow.yml
-agent-flow graph workflow.yml
-agent-flow simulate workflow.yml --fixture fixture.json
-agent-flow run workflow.yml --id example-run
-agent-flow run workflow.yml --id alternate-model --provider drafter=gemma-local
-agent-flow resume example-run --reset-session coder
-agent-flow inject example-run fixer "Additional remediation context"
-agent-flow status example-run
-agent-flow logs example-run
-agent-flow artifacts example-run
-agent-flow pause example-run
-agent-flow cancel example-run
-agent-flow cleanup example-run
-agent-flow cleanup --older-than 30d --status completed
-agent-flow archive example-run
-agent-flow export example-run --format zip
-```
-
-Repository-local state is stored in `.agent-flow/`. Do not commit it.
-Cleanup applies each persisted workflow's retention policy while preserving
-SQLite run state and events, final summaries, failure evidence, decision
-records, and approved evidence. `archive` writes to `.agent-flow/archives/`;
-`export` writes a portable ZIP in the repository root. Both ZIP forms contain
-run state, ordered events, artifact metadata, failures, approvals, sessions,
-and every available registered artifact. Use `--output <file>` to select a
-different repository-contained file destination. On Linux, publication walks
-each output directory from a repository-root descriptor and refuses directory
-replacement races; other platforms fail closed until they provide an equivalent
-descriptor-relative primitive. Portable archive
-content is capped at 64 MiB, with JSON encoded incrementally against the same
-bound before buffers are materialized. Publication staging links use randomized
-hidden names and are retained because Node does not expose an identity-bound
-unlink primitive; this avoids deleting a pathname concurrently replaced by
-another process.
-
-## API
+Validate a file before executing it. The same package also exposes the [CLI router and JSON schemas](docs/workflow-reference.md#package-exports).
 
 ```ts
-import {
-  createAgentFlowWorkflowRegistry,
-  injectAgentFlowRecoveryContext,
-  openAgentFlowRunState,
-  parseAgentFlowFailureClassification,
-  parseAgentFlowWorkflowOrThrow,
-  validateAgentFlowWorkflow
-} from "@jurgen1c/agent-flow";
+import { readFileSync } from "node:fs";
+import { parseAgentFlowWorkflowOrThrow, validateAgentFlowWorkflow } from "@jurgen1c/agent-flow";
 
-const workflow = parseAgentFlowWorkflowOrThrow(source);
-const ciTriageWorkflow = parseAgentFlowWorkflowOrThrow(ciTriageSource);
-const validation = validateAgentFlowWorkflow(workflow);
-const classification = parseAgentFlowFailureClassification(classifierOutput);
-const store = await openAgentFlowRunState({ cwd: process.cwd() });
-const recoveryWorkflows = createAgentFlowWorkflowRegistry()
-  .register("ci-triage", ciTriageWorkflow);
-// While a recovery provider is running:
-// injectAgentFlowRecoveryContext(store, runId, "fixer", "New user context");
+const workflow = parseAgentFlowWorkflowOrThrow(readFileSync("release-note.yml", "utf8"));
+const result = validateAgentFlowWorkflow(workflow);
+if (!result.valid) throw new Error(JSON.stringify(result.errors));
+console.log(workflow.name, workflow.steps.length); // release-note 2
 ```
 
-The CLI loads concrete model targets from the user config and portable aliases
-from the repository. Programmatic registration remains available for custom
-integrations; see [Session provider boundaries](docs/session-providers.md).
-The configuration layer is additive: the original fixture, local, frontier,
-named Codex-profile, and custom registry APIs remain supported. A workflow
-host can continue registering `kind: "custom"` adapters without either config
-file. The installed CLI cannot load arbitrary application code, so those
-providers still run through the programmatic API.
+## Contribute
 
-Put concrete models and endpoints in
-`${XDG_CONFIG_HOME:-~/.config}/agent-flow/config.yml`:
-
-```yaml
-version: 1
-targets:
-  codex-main:
-    kind: frontier
-    driver: codex-cli
-    model: YOUR_CODEX_MODEL
-    profile: deep-review
-    reasoning_effort: high
-    enabled: true
-  claude-main:
-    kind: frontier
-    driver: claude-code
-    model: YOUR_CLAUDE_MODEL
-    enabled: true
-  qwen-local:
-    kind: local
-    driver: openai-compatible
-    base_url: http://127.0.0.1:11434/v1
-    model: qwen3
-    enabled: true
-```
-
-Map stable workflow aliases in the committed `.agent-flow.yml`:
-
-```yaml
-version: 1
-providers:
-  implementer: { kind: frontier, target: codex-main }
-  drafter: { kind: local, target: qwen-local }
-workflows: workflows
-```
-
-Steps select sessions, and sessions select those aliases:
-
-```yaml
-sessions:
-  writer: { provider: drafter }
-
-policies:
-  model_usage:
-    allowed_providers: [drafter]
-
-limits:
-  max_model_calls: 2
-```
-
-API targets name a credential environment variable with `api_key_env`; secrets
-never belong in either YAML file. Use `--provider alias=target` on a new run to
-swap Qwen for Gemma, Claude for Codex, or another same-kind target. See
-[Configure local or cloud models](docs/quickstart.md#configure-local-or-cloud-models)
-for native CLI and HTTP drivers plus a multi-model workflow. `codex-cli` and
-`claude-code` use the developer's existing CLI installation and login. Codex
-can also be selected directly with `provider: codex`, without an Agent Flow
-provider catalog. Model, profile, and reasoning overrides may be declared on a
-session or step, or supplied to `agent-flow run`; omitted settings come from
-Codex's normal configuration.
-Sessions with
-`resume: true` persist the native Codex thread or Claude session across steps.
-If that external session disappears, inspect the paused run and explicitly
-start a fresh native session with
-`agent-flow resume <run-id> --reset-session <session-name>`.
-
-Codex runs at the repository root with the normal process environment and owns
-its configuration, authentication, permissions/sandbox, rules, skills,
-plugins, and MCP servers. Agent Flow does not add an outer `bubblewrap` or
-`flock` boundary and does not suppress ambient Codex features. Claude and HTTP
-provider boundaries are unchanged.
-
-Codex-mediated `mcp_call` steps declare one output artifact. Agent Flow verifies
-the exact completed MCP event and derives that artifact from the tool result,
-not from the model's final response.
-
-Run inputs can come from a fixture, a JSON object file, or repeatable CLI flags:
-
-```bash
-agent-flow run workflow.yml --id AF-123 \
-  --input-file inputs.json --input ticket_key=AF-123 --input dry_run=true
-```
-
-They merge in that order, with later sources winning. Duplicate `--input` keys,
-unknown inputs, and missing required inputs fail before run creation.
-
-Inside a `session_request`, `inputs` remains an artifact-path list. Use
-`context` for scalar run values; both may be supplied together. Context values
-may be strings, finite numbers, booleans, or `null`, and exact
-`{{ inputs.<name> }}` references preserve that scalar type. Agent Flow appends
-the resolved mapping to the provider prompt as deterministic JSON after applying
-the workflow's sensitive-input policy.
-
-```yaml
-- id: fetch_jira_ticket
-  type: session_request
-  session: jira_reader
-  prompt: prompts/fetch-jira-ticket.md
-  context:
-    ticket_key: "{{ inputs.ticket_key }}"
-  inputs: []
-  outputs:
-    - jira/ticket.json
-    - jira/ticket.md
-```
-
-With a Codex-backed `jira_reader`, the prompt may ask Codex to use its installed
-Atlassian MCP server. Agent Flow supplies the ticket key as bounded context; it
-does not require a hard-coded `mcp_call`. Use `inputs` as well when the same
-request also needs artifact content.
-
-Ordinary custom registrations preserve the previous behavior: Agent Flow pins
-the provider name in the workflow but cannot fingerprint changes inside
-application-owned adapter code. Applications that want configured-provider
-drift protection for their own adapter can use `registerConfigured` with a
-complete local/frontier descriptor and a privacy-safe target fingerprint.
-
-Nested `type: workflow` steps execute a referenced workflow as a linked child
-run. By default the CLI resolves referenced workflows from the entry workflow's
-directory; set `workflows:` in `.agent-flow.yml` to use an explicit registry
-file or directory. The child receives the declared `inputs`, pauses and resumes
-through its parent, and promotes only the paths declared by the parent step's
-`outputs` after the child completes. Every requested path must also be declared
-as an output by a step in the child workflow; mismatches, missing, duplicate,
-and recursive workflow references fail before execution. Programmatic hosts pass the workflow registry
-as the final `executeAgentFlowCommandPipeline` argument. Child input expressions
-must occupy the whole value and may use only `step.id`, `inputs.<name>`, or
-`artifacts.<path>`; plain values without expression delimiters remain literal.
-
-Recovery session providers
-report `metadata.recovery_status` as `remediated` or `unresolved`.
-Routed remediation that writes repository files must explicitly authorize them
-through the existing session authority and layered `file_scope` policy. Codex
-remediation still requires those declarations, but Codex's own sandbox is the
-filesystem enforcement boundary for the pass-through provider. Context
-injected into an active recovery session marks it dirty and reruns the provider
-with a persisted `recovery-context/injected.md` input.
-
-Programmatic CLI routing is exported from `@jurgen1c/agent-flow/cli`.
-Schemas are exported from `@jurgen1c/agent-flow/schemas/approval`,
-`@jurgen1c/agent-flow/schemas/challenge`,
-`@jurgen1c/agent-flow/schemas/config`, `@jurgen1c/agent-flow/schemas/consult`,
-`@jurgen1c/agent-flow/schemas/decision-record`,
-`@jurgen1c/agent-flow/schemas/disagreement`,
-`@jurgen1c/agent-flow/schemas/failure-classification`,
-`@jurgen1c/agent-flow/schemas/review`, and
-`@jurgen1c/agent-flow/schemas/workflow`.
-
-Collaborative workflows opt in with `collaboration.enabled: true`. Their
-sessions declare roles and may declare ownership, authority, and file scopes;
-sessions remain advisory unless stronger authority is explicit. Both `explain`
-and `graph` surface the normalized role and authority model.
-Formal `review` steps invoke the declared reviewer session, require explicit
-`can_request_changes` and `can_approve` authority, and publish JSON artifacts
-with `approved`, `changes_requested`, or `unresolved` status plus a structured
-`findings` array. Conditions can route directly from those persisted results.
-Bounded `consult` and `challenge` steps invoke their declared target session
-with one static question and explicit input artifacts. Consults publish advice
-and recommendations and may block only when both the step and target authority
-allow it. Challenges persist an answered or unresolved rationale. Both result
-types are strict JSON artifacts and malformed provider output fails closed.
-Approval steps either invoke a declared session with `can_approve: true` or
-pause for `reviewer: human`; both paths persist the outcome in run state.
-Top-level `approvals.<step-id>.invalidated_by` declarations watch normalized
-artifact paths. Changes mark the approved attempt and its output stale, and a
-fresh attempt is required before workflow completion or a `can_merge` session.
-Decision-record steps publish durable JSON under `decision-records/` by
-default, validate every referenced artifact at execution time, and are exempt
-from default retention deletion.
-A `loop` executes its body before evaluating `until`. Set a positive
-`max_iterations`, `max_duration_seconds`, or `max_duration_minutes`.
-Without `until`, an iteration count runs exactly that many passes. Reaching
-the deadline or exhausting the count with an unmet condition fails the run.
-`every_seconds` waits between passes. Deadlines are checked at step boundaries
-and while waiting. Set individual command timeouts to limit in-flight work.
-A human pause preserves the iteration and consumes wall-clock time.
-A body result of `continue` ends that pass. Ordinary attempt budgets
-still apply across iterations.
-
-`parallel` executes independent read-only reviews over the same evidence.
-`max_concurrency` defaults to two. Each session starts fresh and writes a
-distinct result. A branch failure prevents publication of the entire group.
-`handoff` delivers checksummed artifacts to the named recipient's next model
-request without transferring authority. Other parallel shapes remain
-simulation-only. Execution checks referenced workflows before starting commands.
-
-Collaborative `parallel` steps must declare `strategy: fail_fast`. Read-only
-sessions may share scopes. Simulation of writers requires non-overlapping effective
-`file_scope` declarations unless `allow_overlap: true` and a non-empty
-`conflict_policy` explicitly authorize reconciliation.
-Collaborative review loops declare both `max_review_cycles` and an
-`on_disagreement` terminal policy. Policies may ask the user, invoke a bounded
-arbiter, fall back from an arbiter to the user, let the reviewed owner decide,
-or fail. Resolution rounds are persisted under unique per-episode paths below
-`disagreements/`, and the run event log records the selected resolution path.
-Workflow completion, failure, pause, human approval waiting, and collaborative
-disagreement events can notify configured channels. `terminal` and `system`
-are built in; applications can inject synchronous `email`, `slack`, `webhook`,
-and `command` adapters or register other named channels. Delivery failures are
-recorded and remain non-terminal unless the notification rule is required.
-
-## Architecture
-
-Agent Flow depends on `@jurgen1c/agent-core` for strict YAML, repository/path
-safety, and portable SQLite. It does not depend on Agent Memory and contains
-no Memory adapter. The optional integration adapter lives in
-`@jurgen1c/agentic-development`.
-
-See [docs/architecture.md](docs/architecture.md) for boundaries and
-[docs/specifications](docs/specifications) for workflow behavior.
-
-## Documentation
-
-The [documentation hub](docs/README.md) provides an end-to-end guide:
-
-- [Quickstart](docs/quickstart.md) for installation and a first persistent run.
-- [Command reference](docs/command-reference.md) for every active CLI command.
-- [Concepts and safety](docs/concepts-and-safety.md) for workflow styles,
-  policies, run state, artifacts, and the committed/generated file boundary.
-- [Execution security](docs/execution-security.md) for command and adapter
-  boundaries, sensitive-input handling, and deny-by-default unsafe channels.
-- [Packages and Memory integration](docs/packages-and-memory.md) for the roles of
-  Agent Flow, Agent Memory, Agentic Development, and Agent Core.
-- [Operations and packaging](docs/operations-and-packaging.md) for validation,
-  simulation, cleanup, archives, package verification, and release expectations.
-- [Run inspection API](docs/run-inspection-api.md) for token-protected local run
-  state, timelines, failures, approvals, and decisions.
-
-## Development
-
-```bash
+```sh
 bun install --frozen-lockfile
 bun run ci
 bun run verify:package
 ```
 
-Release instructions are in [docs/releasing.md](docs/releasing.md).
+[Architecture](docs/architecture.md) · [Workflow specifications](docs/specifications/) · [Release checklist](docs/releasing.md) · [MIT license](LICENSE)

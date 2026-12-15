@@ -1,7 +1,7 @@
 # Live Dev Flow
 
 Each run belongs to the Git repository selected by the working directory.
-Start with the [offline rehearsal](../README.md#inspect-a-run). It runs two
+Start with the [offline rehearsal](inspector.md). It runs two
 independent fixture reviewers and exercises revisions without service access.
 
 ## Configure an installation
