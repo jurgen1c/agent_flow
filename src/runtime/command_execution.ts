@@ -898,6 +898,11 @@ async function runAgentFlowCommandPipeline(
     } else {
       if (isPersistedDisagreementResolution(recoveredCompletedCursorPayload)) {
         const output = mapping(recoveredCompletedCursorPayload)!;
+        // A committed resolution with an open round predates the routing
+        // checkpoint. A settled checkpoint already includes this visit.
+        if ((routingBudget.disagreementRounds.get(stepId) ?? 0) > 0) {
+          routingBudget.visits.set(stepId, (routingBudget.visits.get(stepId) ?? 0) + 1);
+        }
         routingBudget.disagreementRounds.set(stepId, 0);
         routingBudget.attempts.set(stepId, Math.max(
           routingBudget.attempts.get(stepId) ?? 0,
