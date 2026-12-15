@@ -375,7 +375,7 @@ export function buildAgentFlowRunActionSnapshot(
   );
   if (run.parentRunId && run.status === "paused") {
     try {
-      assertAncestorLoopDeadlines(store, runId);
+      assertAncestorLoopDeadlines(store, run);
     } catch (error) {
       const reason = error instanceof Error ? error.message : "Cannot verify the enclosing loop deadline.";
       for (const action of actions) {

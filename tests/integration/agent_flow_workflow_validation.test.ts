@@ -89,6 +89,7 @@ describe("Agent Flow workflow validation", () => {
       "workflow.step.target.unresolved",
       "workflow.command.unsafe",
       "workflow.session.undeclared",
+      "workflow.input.undeclared",
       "workflow.loop.unbounded"
     ]);
     expect(unsafe.errors[0]).toMatchObject({ path: "steps[0].then", stepId: "erase" });

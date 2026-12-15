@@ -240,9 +240,12 @@ export async function executeAgentFlowCommandPipeline(
   beforeSuccessfulFinalization?: (resultStatus?: string) => void
 ): Promise<AgentFlowCommandPipelineResult> {
   return store.withRunLock(runId, "run", (lock) => {
-    assertAncestorLoopDeadlines(store, runId);
-    beforeRecovery?.();
     let run = assertPersistedWorkflowIdentity(store, runId, workflow);
+    assertAncestorLoopDeadlines(store, run);
+    if (beforeRecovery) {
+      beforeRecovery();
+      run = assertPersistedWorkflowIdentity(store, runId, workflow);
+    }
     ({ run, workflow, workflows } = pinnedWorkflowRegistry(store, run, workflow, workflows, sessionProviders));
     assertOrPersistConfiguredProviderBindings(store, run, workflow, sessionProviders, workflows);
     const recoveredExecution = recoverInterruptedExecution(store, lock);
@@ -270,9 +273,9 @@ export async function resumeAgentFlowCommandPipeline(
   beforeSuccessfulFinalization?: (resultStatus?: string) => void
 ): Promise<AgentFlowCommandPipelineResult> {
   return store.withRunLock(runId, "resume", (lock) => {
-    assertAncestorLoopDeadlines(store, runId);
     prepareResume?.();
     let run = assertPersistedWorkflowIdentity(store, runId, workflow);
+    assertAncestorLoopDeadlines(store, run);
     ({ run, workflow, workflows } = pinnedWorkflowRegistry(store, run, workflow, workflows, sessionProviders));
     assertOrPersistConfiguredProviderBindings(store, run, workflow, sessionProviders, workflows);
     const recoveredExecution = recoverInterruptedExecution(store, lock);
@@ -7411,10 +7414,10 @@ function createSuccessfulRoutingBudget(
 
 // Direct child actions do not traverse resumeNestedWorkflowWaitingStep. Follow
 // the persisted links before accepting a response or changing a paused cursor.
-export function assertAncestorLoopDeadlines(store: AgentFlowRunStateStore, runId: string): void {
-  let child = store.getRun(runId);
-  const seen = new Set([runId]);
-  while (child?.parentRunId) {
+export function assertAncestorLoopDeadlines(store: AgentFlowRunStateStore, run: AgentFlowRunRecord): void {
+  let child = run;
+  const seen = new Set([run.id]);
+  while (child.parentRunId) {
     const parent = store.getRun(child.parentRunId);
     if (!parent || seen.has(parent.id)) throw new AgentFlowRunStateError("Invalid run ancestry.", "AGENT_FLOW_RESUME_STATE");
     seen.add(parent.id);
