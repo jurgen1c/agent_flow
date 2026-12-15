@@ -6,7 +6,7 @@ import type { AgentFlowRunStateStore, AgentFlowRunStateValue, WriteAgentFlowArti
 import type { AgentFlowWorkflow, AgentFlowWorkflowStep } from "./workflow";
 import type { AgentFlowSessionProviderRegistry, AgentFlowSessionProviderAdapter } from "./session_request";
 import { redactAgentFlowSensitiveText } from "./failure_payload";
-import { checkExternalEvidence, MAX_EXTERNAL_EVIDENCE_BYTES } from "./execution_security";
+import { checkExternalEvidence, isSafeIntegrationJson, MAX_EXTERNAL_EVIDENCE_BYTES } from "./execution_security";
 import { compareApprovalRecency, latestStaleApprovalStepIds } from "./approval_state";
 import type { AgentFlowConfiguredTarget } from "./provider_config";
 import { deliver, WorkspaceVerificationFailure } from "./delivery";
@@ -81,6 +81,7 @@ export function validateDeliverySettings(target: Target): void {
     let fields: unknown;
     try { fields = JSON.parse(settings.fields); } catch { throw new Error("Invalid Jira fields JSON."); }
     if (!record(fields)) throw new Error("Jira fields must be a JSON object.");
+    if (!isSafeIntegrationJson(fields, settings.fields)) throw new Error("Sensitive Jira fields are not allowed.");
   }
   validateReconciliation(target);
 }
@@ -552,7 +553,7 @@ export async function executeExternal(
         });
       }
     }
-    if (redactAgentFlowSensitiveText(json) !== json) throw new Error("Sensitive receipt.");
+    if (!isSafeIntegrationJson(result, json)) throw new Error("Sensitive receipt.");
   } catch (error) {
     if (error instanceof UncertainDelivery) throw error;
     if (!dispatched)
@@ -566,7 +567,7 @@ export async function executeExternal(
         new WorkspaceVerificationFailure("Workspace check did not complete.", { stage: "workspace" });
       if (!store.runLockInterruption()) {
         const json = JSON.stringify(failure.evidence);
-        const safe = redactAgentFlowSensitiveText(json) === json
+        const safe = isSafeIntegrationJson(failure.evidence, json)
           ? json : JSON.stringify({ stage: "workspace", withheld: true });
         await store.settleExternalReceipt(runId, key, "failed", safe);
       }

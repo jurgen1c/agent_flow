@@ -917,7 +917,12 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
 
   function duration(run) {
     if (!run.startedAt) return "—";
-    var seconds = Math.max(0, Math.floor(((run.finishedAt ? Date.parse(run.finishedAt) : Date.now()) - Date.parse(run.startedAt)) / 1000));
+    var end = run.finishedAt;
+    if (!end && run.stepId && run.status !== "running") {
+      if (!run.updatedAt) return "—";
+      end = run.updatedAt;
+    }
+    var seconds = Math.max(0, Math.floor(((end ? Date.parse(end) : Date.now()) - Date.parse(run.startedAt)) / 1000));
     return Math.floor(seconds / 60) + "m " + seconds % 60 + "s";
   }
 
@@ -983,11 +988,20 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
         view.nextOffset = null;
         return;
       }
+      var expanded = new Set();
       if (refresh) {
+        view.panel.querySelectorAll("details[data-record]").forEach(function (item) {
+          if (item.open) expanded.add(item.dataset.record);
+        });
         view.loaded = false;
         view.count = 0;
       }
       appendSectionPage(id, view, items, page.nextOffset);
+      if (expanded.size) {
+        view.panel.querySelectorAll("details[data-record]").forEach(function (item) {
+          if (expanded.has(item.dataset.record)) item.open = true;
+        });
+      }
     } catch (error) {
       if (requestId !== state.detailRequestId || runId !== state.selectedRunId) return;
       view.error = sectionError(error, function () {
@@ -1068,6 +1082,7 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
   function renderSteps(panel, steps) {
     steps.forEach(function (step) {
       var details = node("details", "detail-card");
+      details.dataset.record = JSON.stringify([step.stepId, step.attempt]);
       var summary = node("summary");
       summary.append(statusBadge(step.status), document.createTextNode("  " + (step.parentStepId ? step.parentStepId + " / " : "") + step.stepId + " · attempt " + step.attempt + " · " + duration(step)));
       var body = node("div", "detail-body");
@@ -1105,6 +1120,7 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
 
   function preview(runId, path, checksum, open) {
     var details = node("details", "evidence");
+    details.dataset.record = JSON.stringify([path, checksum]);
     details.append(textNode("summary", "Review " + path), textNode("small", checksum));
     details.ontoggle = async function () {
       if (!details.open || details.dataset.loaded) return;
@@ -1127,6 +1143,7 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
   function renderArtifacts(panel, artifacts) {
     artifacts.forEach(function (artifact) {
       var details = node("details", "detail-card");
+      details.dataset.record = JSON.stringify([artifact.declaredPath]);
       var summary = node("summary");
       summary.append(statusBadge(artifact.status), document.createTextNode("  " + artifact.declaredPath));
       var body = node("div", "detail-body");
@@ -1165,6 +1182,7 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
   function renderApprovals(panel, approvals) {
     approvals.forEach(function (approval) {
       var details = node("details", "detail-card");
+      details.dataset.record = JSON.stringify([approval.id]);
       var summary = node("summary");
       summary.append(statusBadge(approval.status), document.createTextNode("  " + approval.id));
       var body = node("div", "detail-body");
@@ -1183,6 +1201,7 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
     decisions.forEach(function (decision) {
       var documentValue = decision.document;
       var details = node("details", "detail-card");
+      details.dataset.record = JSON.stringify([decision.artifact.declaredPath]);
       var summary = node("summary");
       summary.append(statusBadge(decision.error ? "unavailable" : "available"));
       summary.append(document.createTextNode("  " + (documentValue && documentValue.topic ? documentValue.topic : decision.artifact.declaredPath)));

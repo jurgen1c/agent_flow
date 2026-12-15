@@ -414,3 +414,11 @@ test("HTTP confirmations stop reading oversized streams", async () => {
   expect(sent).toBeLessThan(12);
   expect(mail.count()).toBe(1);
 });
+
+test("Jira rejects sensitive nested settings before rendering the proposal", () => {
+  const configure = (fields: object) => integrationTargets({ jira: { driver: "jira.create", token_env: "TOKEN",
+    endpoint: "https://example.invalid", settings: { project: "EX", type: "1", summary: "task", fields: JSON.stringify(fields) } } });
+  expect(() => configure({ priority: { id: "3" } })).not.toThrow();
+  expect(() => configure({ customfield_12: { password: "sample-value" } })).toThrow(/sensitive/i);
+  expect(() => configure({ customfield_12: JSON.stringify({ password: "sample-value" }) })).toThrow(/sensitive/i);
+});

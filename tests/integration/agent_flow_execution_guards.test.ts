@@ -1328,7 +1328,7 @@ test("a parallel provider error honors a group pause and publishes only the succ
   expect(store.getArtifact(id, "right.json")).not.toBeNull();
 });
 
-for (const stage of ["apply", "verify", "untracked", "oversized", "encoding", "large_diff"]) test("a known workspace failure settles the receipt at " + stage, async () => {
+for (const stage of ["apply", "verify", "untracked", "oversized", "encoding", "large_diff", "unsafe_success", "unsafe_failure"]) test("a known workspace failure settles the receipt at " + stage, async () => {
   const { execFileSync } = await import("node:child_process");
   const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
   git("init", "-q");
@@ -1341,6 +1341,12 @@ for (const stage of ["apply", "verify", "untracked", "oversized", "encoding", "l
   if (stage === "untracked" || stage === "encoding") {
     git("config", "status.showUntrackedFiles", "no");
     fs.writeFileSync(file("check"), '#!/bin/sh\ncat >/dev/null\n' + (stage === "untracked" ? 'touch untracked\n' : '') + '\nprintf \'{"passed":true,"sha":"%s"}\\n\' "$(git rev-parse HEAD)"\n');
+  }
+  if (stage.startsWith("unsafe_")) {
+    fs.writeFileSync(file("check"), `#!/usr/bin/env node
+process.stdin.resume();
+const sha = require("node:child_process").execSync("git rev-parse HEAD").toString().trim();
+console.log(JSON.stringify({passed:${stage === "unsafe_success"},sha,diagnostic:JSON.stringify({password:"sample-value"})}));`);
   }
   if (stage === "oversized") {
     fs.writeFileSync(file("check"), '#!/usr/bin/env node\nprocess.stdin.resume(); console.log(JSON.stringify({passed:true,sha:require("node:child_process").execSync("git rev-parse HEAD").toString().trim(),log:"é".repeat(1048576)}));\n');
@@ -1365,6 +1371,11 @@ for (const stage of ["apply", "verify", "untracked", "oversized", "encoding", "l
     const receipt = store.recentReceipts(id)[0]!;
     expect(receipt.status).toBe("failed");
     const details = JSON.parse(store.receipt(id, receipt.id)!.result!);
+    if (stage.startsWith("unsafe_")) {
+      expect(JSON.stringify([details, store.listEvents(id), store.listFailures(id)])).not.toContain("sample-value");
+      expect(store.getArtifact(id, "checked.json")).toBeNull();
+      return;
+    }
     expect(details.stage).toBe(stage === "untracked" ? "verify" : stage === "large_diff" ? "oversized" : stage);
     if (stage === "oversized" || stage === "large_diff") {
       expect(details.limit).toBe(2_097_152);

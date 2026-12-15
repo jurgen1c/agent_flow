@@ -2187,7 +2187,9 @@ function decodeChunkedBody(body: string): string {
 test("inspector keeps loaded step pages when live polling refreshes the visible tab", async () => {
   const { AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT: js } = await import("../../src/runtime/run_inspection_ui");
   const run = { id: "live", status: "running" };
-  const view = { panel: { hidden: false, replaceChildren() {}, append() {}, querySelector() { return {}; } },
+  let records = [{ dataset: { record: "step-299" }, open: true }];
+  const view = { panel: { hidden: false, replaceChildren() { records = []; }, append() {}, querySelector() { return {}; },
+    querySelectorAll() { return records; } },
     loaded: true, count: 300, nextOffset: 300, loading: false };
   const snapshot = { receipts: [], actions: [] };
   const state = { selectedRunId: run.id, model: { run, lastSequence: 1, actionSnapshot: snapshot },
@@ -2201,7 +2203,10 @@ test("inspector keeps loaded step pages when live polling refreshes the visible 
     state, document: {}, elements: { tokenPanel: { hidden: true }, workspace: { querySelector: () => ({ replaceWith() {} }) } },
     runHeader() {}, renderRunList() {}, setConnection() {}, RUN_ID_HEADER: "run", EVENT_PAGE_SIZE: 100,
     loadingPanel() {}, sectionHeading() {}, node() {}, textNode: () => ({ addEventListener() {} }),
-    appendSectionItems: (_id: string, _container: unknown, items: number[]) => rendered.push(...items),
+    appendSectionItems: (_id: string, _container: unknown, items: number[]) => {
+      rendered.push(...items);
+      records.push(...items.map(value => ({ dataset: { record: "step-" + value }, open: false })));
+    },
     api: async (url: string) => {
       if (url.endsWith("overview")) return { run, lastSequence: 2 };
       if (url.endsWith("actions")) return snapshot;
@@ -2215,6 +2220,7 @@ test("inspector keeps loaded step pages when live polling refreshes the visible 
   await poll();
   await Bun.sleep(0);
   expect(rendered).toEqual(Array.from({ length: 300 }, (_, i) => i));
+  expect(records.filter(item => item.open).map(item => item.dataset.record)).toEqual(["step-299"]);
   expect(view.count).toBe(300);
   expect(view.nextOffset).toBe(300);
 });
@@ -2248,4 +2254,12 @@ test("inspector refreshes loaded review pages without keeping resolved runs", as
   expect(state.runs).toEqual(rows.slice(0, 250));
   expect(state.nextCursor).toBe("250");
   expect(requests.every(q => q.get("review") === "1" && q.get("q") === "docs" && Number(q.get("limit")) <= 200)).toBe(true);
+});
+
+test("inspector freezes elapsed time for interrupted attempts", async () => {
+  const { AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT: js } = await import("../../src/runtime/run_inspection_ui");
+  const duration = vm.runInNewContext(js.slice(js.indexOf("function duration("), js.indexOf("function activateTab(")) + "duration");
+  const step = { stepId: "worker", status: "paused", startedAt: "2025-01-01T00:00:00Z", updatedAt: "2025-01-01T00:00:07Z" };
+  expect(duration(step)).toBe("0m 7s");
+  expect(duration({ ...step, status: "running" })).not.toBe("0m 7s");
 });

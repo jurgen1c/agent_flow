@@ -542,6 +542,16 @@ export function secureAgentFlowSensitiveJsonInputValue(
   return { value: secured.value.credential!, redacted: secured.redacted };
 }
 
+// Configuration and durable delivery evidence must be safe unchanged,
+// independently of model input permissions.
+export function isSafeIntegrationJson(value: unknown, json: string): boolean {
+  try {
+    return !secureJsonValue(value).redacted && redactAgentFlowSensitiveText(json) === json;
+  } catch {
+    return false;
+  }
+}
+
 function secureJsonValue(
   value: unknown,
   key?: string,
