@@ -2151,3 +2151,45 @@ test("inspector shows confirmed service identifiers without a receipt artifact",
   const event = store.listEvents(id).find(event => event.type === "step.completed" && event.stepId === "send");
   expect(event?.payload).not.toHaveProperty("service");
 });
+
+test("paused recovery child cannot outlive the loop that dispatched it", async () => {
+  const parent = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "timer", type: "loop", max_iterations: 1, max_duration_seconds: 60, body: [
+      { id: "check", type: "command", command: "exit 1", on_failure: {
+        route_to: { workflow: "repair" }, on_remediated: { return_to: "check" }, on_unresolved: { then: "pause" }
+      } }
+    ] }
+  ], { name: "parent", style: "recovery_pipeline", limits: { max_recovery_cycles: 1, max_step_attempts: { check: 2 } } })));
+  const repair = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    gate("permit"), { id: "late", type: "command", command: "touch late" },
+    { ...done, status: "remediated" }
+  ], { name: "repair", style: "recovery_pipeline" })));
+  const workflows = createAgentFlowWorkflowRegistry().register(parent.name, parent).register(repair.name, repair);
+  createAgentFlowLifecycleRun(store, { id, workflow: parent });
+  const result = await executeAgentFlowCommandPipeline(store, id, parent, undefined, undefined, undefined, undefined, workflows);
+  expect(result.status).toBe("paused");
+  const child = store.listRuns().find(run => run.recoveryOfRunId === id)!;
+  expect(child.status).toBe("paused");
+  store.upsertStep({ runId: id, stepId: "timer", attempt: 1, status: "running",
+    input: { type: "loop" }, output: { iteration: 1, startedAt: Date.now() - 90_000 } });
+  const guard = buildAgentFlowRunActionSnapshot(store, child.id).guard;
+  await expect(executeAgentFlowRunAction(store, child.id, { action: "approve", guard }, { workflows })).rejects.toThrow(/loop.*deadline/i);
+  expect(fs.existsSync(file("late"))).toBe(false);
+  expect(store.getRun(child.id)?.status).toBe("paused");
+});
+
+test("resume reattaches a child paused before the parent wrote its interruption", async () => {
+  const { childId, workflows } = await interruptParent();
+  const { waiting: _waiting, ...context } = store.getRun(id)!.context;
+  store.updateRun(id, { context });
+  store.upsertStep({ runId: id, stepId: "call", attempt: 1, status: "running",
+    input: { attempt: 1, workflow: "child", inputs: {} }, output: null });
+  store.acquireRunLock(id, "run", { ttlMs: 60_000 });
+  store.close();
+  store = await openAgentFlowRunState({ cwd });
+  await executeAgentFlowRunAction(store, id, { action: "resume", guard: snapshot().guard }, { workflows });
+  expect(snapshot().waiting?.childRunId).toBe(childId);
+  expect(store.latestStepRecoveryState(childId, "save")?.status).toBe("waiting");
+  expect(fs.readFileSync(file("trace"), "utf8")).toBe("first\n");
+  expect(store.listRuns()).toHaveLength(2);
+});

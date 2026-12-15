@@ -226,7 +226,7 @@ test("communication adapters preserve destinations and never resend on uncertain
   const event = { id: sha, htmlLink: "https://example.invalid/invite" };
   const calendar = mock(
     "calendar",
-    { to: "test@example.invalid", calendar: "team", subject: "Hello", meet: "true", start: "today", end: "tomorrow" },
+    { to: "test@example.invalid", calendar: "team", subject: "Hello", meet: "true", start: "2028-02-29T12:00:00Z", end: "2028-02-29T13:00:00Z" },
     [event, { ...event, conferenceData: { createRequest: { status: { statusCode: "pending" } } } },
       { ...event, conferenceData: { createRequest: { status: { statusCode: "failure" } } } },
       { ...event, conferenceData: { createRequest: { status: { statusCode: "success" } } } },
@@ -302,4 +302,25 @@ test("Gmail folds long MIME bodies and UTF-8 subjects without losing characters"
     return Buffer.from(match[1]!, "base64").toString();
   }).join("");
   expect(decoded).toBe(subject);
+});
+
+test("Calendar validates offset-aware start and end before pinning or dispatch", async () => {
+  const settings = { calendar: "team", to: "test@example.invalid", subject: "Hello" };
+  const start = "2028-02-29T09:30:00-06:00";
+  const end = "2028-02-29T16:00:00Z";
+  const configure = (start: string, end: string) => integrationTargets({
+    event: { driver: "calendar", token_env: "TOKEN", settings: { ...settings, start, end } }
+  });
+  expect(() => configure(start, end)).not.toThrow();
+  for (const [from, to] of [
+    ["today", "tomorrow"], ["2028-02-29T09:30:00", end], ["2027-02-29T12:00:00Z", end],
+    ["2028-02-28T24:00:00Z", end], [start, "2028-02-29T15:30:00Z"], [end, start],
+    [start, "2028-02-29T18:00:00+00:60"]
+  ] as const) {
+    expect(() => configure(from, to)).toThrow(/Calendar/);
+    const event = mock("calendar", { ...settings, start: from, end: to }, []);
+    await expect(event.send()).rejects.toThrow(/Calendar/);
+    expect(event.count()).toBe(0);
+    expect(event.requests).toHaveLength(0);
+  }
 });

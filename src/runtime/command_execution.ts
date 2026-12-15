@@ -1066,7 +1066,8 @@ async function runAgentFlowCommandPipeline(
         });
         try {
           const child = await executeNestedWorkflowStep(
-            store, runId, workflow, step, attempt, transforms, sessionProviders, mcpCalls, notifications, workflows
+            store, runId, workflow, step, attempt, transforms, sessionProviders, mcpCalls, notifications, workflows,
+            interrupted?.attempt === attempt
           );
           const stopped = activeStopStatus(store, runId);
           if (stopped !== undefined) {
@@ -4634,7 +4635,7 @@ async function routeAfterFailedStep(
     if (routeKind === "workflow") {
       const nested = await executeNestedRecoveryWorkflow(
         store, runId, workflow, stepId, step, failure.id, failure.attempt ?? 1, route,
-        transforms, sessionProviders, mcpCalls, notifications, workflows
+        transforms, sessionProviders, mcpCalls, notifications, workflows, deadline
       );
       status = nested.status;
       recoveryRunId = nested.runId;
@@ -5305,7 +5306,8 @@ async function executeNestedRecoveryWorkflow(
   sessionProviders: AgentFlowSessionProviderRegistry,
   mcpCalls: AgentFlowMcpCallRegistry,
   notifications: AgentFlowNotificationRegistry,
-  workflows: AgentFlowWorkflowRegistry
+  workflows: AgentFlowWorkflowRegistry,
+  deadline: number
 ): Promise<{ status: AgentFlowRecoveryStatus; runId: string; message?: string }> {
   const workflowName = normalizedTarget(route.workflow)!;
   const nestedWorkflow = workflows.get(workflowName);
@@ -5331,7 +5333,7 @@ async function executeNestedRecoveryWorkflow(
   );
   const inputs = preparedInputs.inputs;
   assertNestedRecoveryRequiredInputs(nestedWorkflow, inputs);
-  const recoveryRunId = `${parentRunId}:recovery:${safeId(stepId)}:attempt-${attempt}`;
+  const recoveryRunId = recoveryChildId(parentRunId, stepId, attempt);
   const existing = store.getRun(recoveryRunId);
   if (existing !== null) {
     assertExistingRecoveryRunIdentity(existing, workflowName, nestedWorkflow, inputs, parentRunId);
@@ -5359,7 +5361,11 @@ async function executeNestedRecoveryWorkflow(
         inputs,
         parentRunId,
         recoveryOfRunId: parentRunId,
-        context: nestedWorkflowRunContext(store.getRun(parentRunId)!, workflowName, nestedWorkflow, workflows)
+        context: {
+          ...nestedWorkflowRunContext(store.getRun(parentRunId)!, workflowName, nestedWorkflow, workflows),
+          // The recovery child can remain paused after its parent retires the loop frame.
+          ...(Number.isFinite(deadline) ? { recoveryDeadline: deadline } : {})
+        }
       });
       if (result.changed) {
         copyRecoveryInputArtifacts(store, parentRunId, recoveryRunId, preparedInputs);
@@ -7566,10 +7572,15 @@ function serviceIdentifiers(result: AgentFlowRunStateValue): Record<string, stri
 
 function interruptedWorkflowChild(store: AgentFlowRunStateStore, runId: string, stepId: string) {
   const latest = store.latestStepRecoveryState(runId, stepId);
-  if (latest?.status !== "paused") return;
-  const childRunId = mapping(latest.output)?.childRunId;
-  if (childRunId !== workflowChildId(runId, stepId, latest.attempt)
-      || store.getRun(childRunId)?.parentRunId !== runId) {
+  if (!latest) return;
+  // Lease recovery can mark an unfinished attempt cancelled before routing.
+  const incomplete = latest.status === "running" || (latest.status === "cancelled" && latest.output === null);
+  if (!incomplete && latest.status !== "paused") return;
+  const childRunId = workflowChildId(runId, stepId, latest.attempt);
+  const child = store.getRun(childRunId);
+  if (incomplete && !child) return;
+  if ((!incomplete && mapping(latest.output)?.childRunId !== childRunId)
+      || child?.parentRunId !== runId || child.recoveryOfRunId !== null) {
     throw new AgentFlowRunStateError("Invalid interrupted child workflow link.", "AGENT_FLOW_RESUME_STATE");
   }
   return { attempt: latest.attempt, childRunId };
@@ -7589,7 +7600,15 @@ export function assertAncestorLoopDeadlines(store: AgentFlowRunStateStore, run: 
     const waiting = mapping(parent.context.waiting);
     let stepId = waiting?.kind === "workflow" && waiting.childRunId === child.id
       ? String(waiting.stepId) : parent.status === "running" ? parent.currentStepId : null;
-    if (!stepId && parent.status === "paused" && parent.currentStepId && !waiting && !child.recoveryOfRunId) {
+    if (child.recoveryOfRunId === parent.id) {
+      // The failed step, not the current parent cursor, owns this recovery.
+      // The deterministic ID also works before recovery.completed commits.
+      const source = store.listFailures(parent.id).find(failure => failure.stepId &&
+        recoveryChildId(parent.id, failure.stepId, failure.attempt ?? 1) === child.id);
+      if (!source?.stepId) throw new AgentFlowRunStateError("Invalid recovery workflow link.", "AGENT_FLOW_RESUME_STATE");
+      stepId = source.stepId;
+      if (typeof child.context.recoveryDeadline === "number") deadline = Math.min(deadline, child.context.recoveryDeadline);
+    } else if (!stepId && parent.status === "paused" && parent.currentStepId && !waiting) {
       const interrupted = interruptedWorkflowChild(store, parent.id, parent.currentStepId);
       if (interrupted?.childRunId === child.id) stepId = parent.currentStepId;
     }
@@ -9244,6 +9263,10 @@ function workflowStepArtifactReferenceIsSensitive(
   ].some(agentFlowInputKeyLooksSensitive);
 }
 
+function recoveryChildId(parentRunId: string, stepId: string, attempt: number): string {
+  return `${parentRunId}:recovery:${safeId(stepId)}:attempt-${attempt}`;
+}
+
 function workflowChildId(parentRunId: string, stepId: string, attempt: number): string {
   return `${parentRunId}:workflow:${safeId(stepId)}:attempt-${attempt}`;
 }
@@ -9258,7 +9281,8 @@ async function executeNestedWorkflowStep(
   sessionProviders: AgentFlowSessionProviderRegistry,
   mcpCalls: AgentFlowMcpCallRegistry,
   notifications: AgentFlowNotificationRegistry,
-  workflows: AgentFlowWorkflowRegistry
+  workflows: AgentFlowWorkflowRegistry,
+  interrupted: boolean
 ): Promise<{ status: AgentFlowCommandPipelineResult["status"]; runId: string; message?: string; outputs: string[] }> {
   const stepId = requiredStepId(step);
   const workflowName = normalizedTarget(step.workflow)!;
@@ -9311,9 +9335,8 @@ async function executeNestedWorkflowStep(
       : [];
     return { status: current.status as "completed" | "failed" | "cancelled", runId: childRunId, outputs };
   }
-  if (current.status === "paused") {
-    return { status: "paused", runId: childRunId, outputs: [], message: `Child workflow ${workflowName} is paused.` };
-  }
+  const restart = interrupted && current.status === "paused" && current.context.waiting === undefined &&
+    hasPlainResumeCursor(current);
   const propagateParentStop = (): void => {
     const stopped = activeStopStatus(store, parentRunId);
     const child = store.getRun(childRunId);
@@ -9338,7 +9361,7 @@ async function executeNestedWorkflowStep(
       outputs
     };
   }
-  if (childBeforeStart.status === "paused") {
+  if (childBeforeStart.status === "paused" && (!restart || activeStopStatus(store, parentRunId))) {
     return {
       status: "paused",
       runId: childRunId,
@@ -9350,26 +9373,19 @@ async function executeNestedWorkflowStep(
   let result: AgentFlowCommandPipelineResult;
   let promotedOutputs: string[] | undefined;
   try {
-    result = await executeAgentFlowCommandPipeline(
-      store,
-      childRunId,
-      workflow,
-      transforms,
-      sessionProviders,
-      mcpCalls,
-      notifications,
-      workflows,
-      propagateParentStop,
-      undefined,
-      () => {
-        const parentStatus = store.getRun(parentRunId)?.status;
-        if (parentStatus === "running" || parentStatus === "paused") {
-          promotedOutputs = promoteWorkflowStepOutputs(
-            store, parentRunId, childRunId, step, parentStatus
-          );
-        }
+    const promote = () => {
+      const parentStatus = store.getRun(parentRunId)?.status;
+      if (parentStatus === "running" || parentStatus === "paused") {
+        promotedOutputs = promoteWorkflowStepOutputs(store, parentRunId, childRunId, step, parentStatus);
       }
-    );
+    };
+    result = restart
+      ? await restartPlainPausedNestedWorkflow(store, parentRunId, childRunId, workflow, transforms,
+          sessionProviders, mcpCalls, notifications, workflows, () => {
+            if (activeStopStatus(store, parentRunId)) throw new Error("Parent stopped before child restart.");
+          }, promote)
+      : await executeAgentFlowCommandPipeline(store, childRunId, workflow, transforms,
+          sessionProviders, mcpCalls, notifications, workflows, propagateParentStop, undefined, promote);
   } catch (error) {
     terminalizeNestedWorkflowAfterExecutionError(store, childRunId, workflow, error);
     throw error;
