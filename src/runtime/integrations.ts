@@ -228,8 +228,12 @@ export function program(
     child.on("close", (code) => {
       clearTimeout(timeout);
       signal.removeEventListener("abort", interrupt);
-      if (code === 0 && !interrupted) resolve(Buffer.concat(chunks).toString());
-      else failed();
+      if (code !== 0 || interrupted) return failed();
+      try {
+        resolve(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
+      } catch {
+        failed();
+      }
     });
     child.stdin.end(payload);
   });

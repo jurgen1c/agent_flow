@@ -115,7 +115,7 @@ that a release reached the environment.
 
 Programs are trusted code installed by the operator. Use absolute paths outside
 the checkout. Agent Flow launches them without a shell, sends one JSON object
-to stdin and reads one JSON result from stdout. The output limit is 8 MiB and
+to stdin and reads one UTF-8 JSON result from stdout. The output limit is 8 MiB and
 the timeout is ten minutes. Only PATH and an optional program-specific
 `AGENT_FLOW_CREDENTIAL` are forwarded. Environment filtering alone cannot
 isolate a process. Use a sandbox or container that denies access to host
@@ -129,7 +129,7 @@ credentials, agents, sockets, registries and unintended network destinations.
   a fresh isolated model for every call. Return
   `{"outputs":{"path":"text"}}`. No model receives service credentials.
 - **Workspace** creates a detached Git worktree at `base_sha`, applies the
-  full patch and creates a local commit. Its installer verifier receives
+  full patch and creates a local commit. The review diff must be valid UTF-8. Its installer verifier receives
   `{mode, tree, base, sha}` and must return `{"passed":true,"sha":"..."}`
   with test evidence. Keep the entire JSON receipt, including the encoded
   diff and verifier report, within the 2 MiB limit for a publication input.

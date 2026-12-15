@@ -46,6 +46,7 @@ async function workspace(d: Delivery) {
         cwd,
         signal: d.signal,
         timeout: 30000,
+        encoding: "buffer",
         maxBuffer: 2_097_152,
         env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null" }
       })
@@ -61,8 +62,14 @@ async function workspace(d: Delivery) {
   } finally {
     fs.rmSync(patch, { force: true });
   }
-  const diff = await git(tree, "diff", "--cached", "--no-ext-diff", "--no-textconv", "--binary",
+  const bytes = await git(tree, "diff", "--cached", "--no-ext-diff", "--no-textconv", "--binary",
     "--ignore-submodules=none", "--submodule=short");
+  let diff: string;
+  try {
+    diff = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    throw new WorkspaceVerificationFailure("Workspace diff is not valid UTF-8.", { stage: "encoding", tree, base });
+  }
   if (!diff) throw new Error("Empty change.");
   await git(
     tree,
@@ -74,13 +81,13 @@ async function workspace(d: Delivery) {
     "-m",
     required(d.target.settings.message)
   );
-  const sha = revision((await git(tree, "rev-parse", "HEAD")).trim());
+  const sha = revision((await git(tree, "rev-parse", "HEAD")).toString("ascii").trim());
   const report = JSON.parse(await program(d.target.program!, { sha, tree, base, mode: "check" }, tree, d.signal));
   if (
     report.sha !== sha ||
     report.passed !== true ||
-    (await git(tree, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")).trim() ||
-    (await git(tree, "rev-parse", "HEAD")).trim() !== sha
+    (await git(tree, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")).length ||
+    (await git(tree, "rev-parse", "HEAD")).toString("ascii").trim() !== sha
   )
     throw new WorkspaceVerificationFailure("Workspace verification failed.", { stage: "verify", tree, base, sha, report });
   return { id: sha, sha, base, tree, diff, report };

@@ -327,6 +327,10 @@ function collectReviewCycleGraph(steps: AgentFlowWorkflowStep[]): {
   reviewIds: string[];
 } {
   const locations = collectStepLocations(steps);
+  const reviewIds = [...locations]
+    .filter(([, location]) => isReviewBoundary(location.steps[location.index]!))
+    .map(([id]) => id);
+  if (!reviewIds.length) return { graph: new Map<string, Set<string>>(), reviewIds };
   const { graph } = executionGraph(steps, locations);
   for (const [id, location] of locations) {
     const group = location.steps[location.index]!;
@@ -342,9 +346,6 @@ function collectReviewCycleGraph(steps: AgentFlowWorkflowStep[]): {
       if (child) graph.set(child, new Set([...after, ...successRoutes(member).filter(target => locations.has(target))]));
     }
   }
-  const reviewIds = [...locations]
-    .filter(([, location]) => isReviewBoundary(location.steps[location.index]!))
-    .map(([id]) => id);
   return { graph, reviewIds };
 }
 
@@ -396,45 +397,66 @@ function executionGraph(steps: AgentFlowWorkflowStep[], locations: Map<string, S
   // into a nested body retains entered ancestors but skips its own header.
   const graph = new Map<string, Set<string>>([...locations.keys()].map(id => [id, new Set()]));
   const reachable = new Set<string>();
+  // Paths entering the same loop share its body. Only the innermost
+  // active frame matters until an exit. Pair each exit with each reachable
+  // parent, including parents discovered after the exit. Enumerating full
+  // stacks here would cost 2^depth for optional loop headers.
+  type Frame = string | null;
+  type Cursor = { id: string; from?: string };
+  const parents = new Map<string, Set<Frame>>();
+  const exits = new Map<string, Map<string, Cursor>>();
+  const pending: Array<Cursor & { frame: Frame }> = [];
   const visited = new Set<string>();
-  const first = nonEmptyString(steps[0]?.id);
-  const pending = first ? [{ id: first, frames: [] as string[] }] : [];
-  while (pending.length) {
-    const { id, frames } = pending.pop()!;
-    const key = JSON.stringify([id, ...frames]);
-    if (visited.has(key)) continue;
+  function enqueue(cursor: Cursor, frame: Frame) {
+    const key = JSON.stringify([cursor.id, cursor.from, frame]);
+    if (visited.has(key)) return;
     visited.add(key);
+    pending.push({ ...cursor, frame });
+  }
+  function exit(frame: string, cursor: Cursor) {
+    const routes = exits.get(frame) ?? new Map<string, Cursor>();
+    const key = JSON.stringify([cursor.id, cursor.from]);
+    if (routes.has(key)) return;
+    routes.set(key, cursor);
+    exits.set(frame, routes);
+    for (const parent of parents.get(frame) ?? []) enqueue(cursor, parent);
+  }
+  const first = nonEmptyString(steps[0]?.id);
+  if (first) enqueue({ id: first }, null);
+  while (pending.length) {
+    const { id, from, frame } = pending.pop()!;
     const location = locations.get(id);
     if (!location) continue;
+    if (frame !== null && !location.ancestors.includes(frame)) {
+      // A jump out of a body unwinds it without taking its success route.
+      exit(frame, { id, from });
+      continue;
+    }
     reachable.add(id);
     const step = location.steps[location.index]!;
-    const edges = graph.get(id)!;
-    if (nonEmptyString(step.type) === "loop" && Array.isArray(step.body)) {
+    const type = nonEmptyString(step.type);
+    const edges = graph.get(from ?? id)!;
+    if (from === undefined && type === "loop" && Array.isArray(step.body)) {
       const child = step.body[0];
       const entry = isRecord(child) ? nonEmptyString(child.id) : undefined;
-      // Validation also visits malformed definitions with duplicate IDs.
-      if (entry && locations.get(entry)?.ancestors.at(-1) === id && !frames.includes(id)) {
+      if (entry && locations.get(entry)?.ancestors.at(-1) === id) {
+        const callers = parents.get(id) ?? new Set<Frame>();
+        callers.add(frame);
+        parents.set(id, callers);
+        for (const cursor of exits.get(id)?.values() ?? []) enqueue(cursor, frame);
         edges.add(entry);
-        pending.push({ id: entry, frames: [...frames, id] });
+        enqueue({ id: entry }, id);
       }
       continue;
     }
-
-    // Leaving a body follows the active loop's success routes, without
-    // introducing a review-cycle edge for a bounded iteration itself.
-    let source = id;
-    let active = frames;
-    let advance = nonEmptyString(step.type) === "result" && nonEmptyString(step.status) === "continue";
-    for (;;) {
-      for (const target of routes.get(source) ?? []) {
-        const ancestors = locations.get(target)!.ancestors;
-        edges.add(target);
-        pending.push({ id: target, frames: active.filter(frame => ancestors.includes(frame)) });
-      }
-      if (!active.length || (!advance && !fallsThrough.has(source))) break;
-      source = active.at(-1)!;
-      active = active.slice(0, -1);
-      advance = false;
+    for (const target of routes.get(id) ?? []) {
+      edges.add(target);
+      enqueue({ id: target }, frame);
+    }
+    // Retain the original step as the source of loop completion edges.
+    // Bounded iterations themselves do not introduce review cycles.
+    if (frame !== null && (fallsThrough.has(id) || (type === "result" && nonEmptyString(step.status) === "continue"))) {
+      exit(frame, { id: frame, from: from ?? id });
     }
   }
   // Keep disconnected routes available to definition-time cycle checks.

@@ -1328,18 +1328,19 @@ test("a parallel provider error honors a group pause and publishes only the succ
   expect(store.getArtifact(id, "right.json")).not.toBeNull();
 });
 
-for (const stage of ["apply", "verify", "untracked", "oversized"]) test("a known workspace failure settles the receipt at " + stage, async () => {
+for (const stage of ["apply", "verify", "untracked", "oversized", "encoding"]) test("a known workspace failure settles the receipt at " + stage, async () => {
   const { execFileSync } = await import("node:child_process");
   const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
   git("init", "-q");
-  fs.writeFileSync(file("file"), "old\n");
+  const original = stage === "encoding" ? "old\ncontext\ncafé\n" : "old\n";
+  fs.writeFileSync(file("file"), original, "latin1");
   git("add", "file");
   git("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base");
   const base = git("rev-parse", "HEAD");
   fs.writeFileSync(file("check"), "#!/bin/sh\ncat >/dev/null\necho '{\"passed\":false,\"diagnostic\":\"lint failed\"}'\n", { mode: 0o700 });
-  if (stage === "untracked") {
+  if (stage === "untracked" || stage === "encoding") {
     git("config", "status.showUntrackedFiles", "no");
-    fs.writeFileSync(file("check"), '#!/bin/sh\ncat >/dev/null\ntouch untracked\nprintf \'{"passed":true,"sha":"%s"}\\n\' "$(git rev-parse HEAD)"\n');
+    fs.writeFileSync(file("check"), '#!/bin/sh\ncat >/dev/null\n' + (stage === "untracked" ? 'touch untracked\n' : '') + '\nprintf \'{"passed":true,"sha":"%s"}\\n\' "$(git rev-parse HEAD)"\n');
   }
   if (stage === "oversized") {
     fs.writeFileSync(file("check"), '#!/usr/bin/env node\nprocess.stdin.resume(); console.log(JSON.stringify({passed:true,sha:require("node:child_process").execSync("git rev-parse HEAD").toString().trim(),log:"é".repeat(1048576)}));\n');
@@ -1355,7 +1356,8 @@ for (const stage of ["apply", "verify", "untracked", "oversized"]) test("a known
   const runtime = { config: { configPath } };
   const start = await cli("run", "flow.yml", "--id", id, "--config", configPath, "--live");
   expect(start.code, start.output).toBe(3);
-  const answer = stage === "apply" ? "invalid patch" : "--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n";
+  const answer = stage === "encoding" ? "--- a/file\n+++ b/file\n@@ -1,2 +1,2 @@\n-old\n+new\n context\n"
+    : stage === "apply" ? "invalid patch" : "--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n";
   await executeAgentFlowRunAction(store, id, { action: "provide_input", answer, guard: snapshot().guard }, runtime);
   try {
     const result = await executeAgentFlowRunAction(store, id, { action: "approve", guard: snapshot().guard }, runtime);
@@ -1374,7 +1376,7 @@ for (const stage of ["apply", "verify", "untracked", "oversized"]) test("a known
     if (stage === "verify") expect(failure?.message).toContain("lint failed");
     if (stage === "verify") expect(details.report).toMatchObject({ passed: false, diagnostic: "lint failed" });
     expect(store.getArtifact(id, "checked.json")).toBeNull();
-    expect(fs.readFileSync(file("file"), "utf8")).toBe("old\n");
+    expect(fs.readFileSync(file("file"), "latin1")).toBe(original);
   } finally {
     for (const entry of git("worktree", "list", "--porcelain").split("\n")) {
       if (entry.startsWith("worktree " + os.tmpdir() + "/agent-flow-") && entry.endsWith("/checkout")) {
@@ -3102,4 +3104,35 @@ for (const changes of [true, false]) test("live development reaches human resolu
   expect(simulation.status).toBe("paused");
   expect(simulation.visitedSteps.at(-1)?.id, JSON.stringify(simulation.terminalStates)).toBe("reviews:disagreement:user");
   expect(simulation.visitedSteps.filter(step => step.id === "checks")).toHaveLength(4);
+});
+
+test("invalid UTF-8 in a dispatched program response requires reconciliation", async () => {
+  const program = String.raw`cat >/dev/null; printf '{"verified":true,"id":"bad\377"}'`;
+  expect((await delivery("message.md", "deny", program)).code).toBe(3);
+  const runtime = { config: { configPath: file("installer.yml") } };
+  await executeAgentFlowRunAction(store, id, { action: "provide_input", guard: snapshot().guard, answer: "hello" }, runtime);
+  const result = await executeAgentFlowRunAction(store, id, { action: "approve", guard: snapshot().guard }, runtime);
+  expect(result.status).toBe("paused");
+  expect(store.recentReceipts(id)[0]?.status).toBe("uncertain");
+  expect(store.getArtifact(id, "sent.json")).toBeNull();
+});
+
+test("nested entry paths share reachability through optional loop headers", async () => {
+  const { reachableExecutionSteps } = await import("../../src/runtime/disagreement");
+  const levels = 32;
+  let body: { id: string; type: string; [key: string]: unknown }[] = [{ id: "leaf", type: "command", command: "true" }];
+  for (let level = levels; level > 0; level--) {
+    const id = "loop" + level;
+    body = [
+      { id: "route" + level, type: "condition", if: "inputs.enter == true", then: id, else: body[0]!.id },
+      { id, type: "loop", max_iterations: 1, body }
+    ];
+  }
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([...body, done], {
+    inputs: { enter: { type: "boolean" } }
+  })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const reached = reachableExecutionSteps(workflow.steps);
+  expect(reached.size).toBe(2 * levels + 2);
+  expect(reached.has("done")).toBe(true);
 });
