@@ -500,7 +500,7 @@ export function preflightExecutionBindings(
   return bindings;
 }
 
-function reachableProviderBindingWorkflows(
+export function reachableProviderBindingWorkflows(
   workflow: AgentFlowWorkflow,
   workflows: AgentFlowWorkflowRegistry
 ): AgentFlowWorkflow[] {
@@ -1149,7 +1149,12 @@ async function runAgentFlowCommandPipeline(
         if (delivery) result = delivery.result;
         if (stepType === "parallel") {
           group = await prepareReviewGroup(store, runId, workflow, step, sessionProviders,
-            id => allocateStepAttempt(routingBudget, id), () => activeStopStatus(store, runId));
+            (id, member) => {
+              // Another worker may have consumed budget since the group preflight.
+              const decision = evaluateRecoveryGuard(store, runId, workflow, member);
+              if (decision) throw new ReviewerGuardError(id, decision);
+              return allocateStepAttempt(routingBudget, id);
+            }, () => activeStopStatus(store, runId));
         }
         store.withRunFinalizationTransaction(runId, () => {
           if (group) result = group.publish();
@@ -1182,6 +1187,15 @@ async function runAgentFlowCommandPipeline(
           store.upsertStep({ ...record, status: stopped, output });
           store.appendRunEvent(runId, { type: "step.interrupted", stepId, payload: output });
           return interruptedPipelineResult(store, runId, completedSteps, stopped);
+        }
+        if (error instanceof ReviewerGuardError) {
+          // All workers have settled. Retain the group as the retry cursor.
+          const status = error.decision.forcePause || recoveryLimitOutcome(workflow) === "pause" ? "paused" : "failed";
+          const output = { attempt, status, member: error.memberId };
+          store.upsertStep({ ...record, status, output });
+          store.appendRunEvent(runId, { type: "step.interrupted", stepId, payload: output });
+          return finishRecoveryGuardFailure(store, runId, workflow, completedSteps, error.memberId,
+            routingBudget.terminalEffects, error.decision, stepId);
         }
         if (error instanceof AgentFlowSessionPolicyError) {
           const outcome = error.status === "pause" ? "pause" : "fail";
@@ -4720,6 +4734,32 @@ function recoveryOperationFileScopes(
   return [];
 }
 
+interface RecoveryGuardDecision {
+  eventType:
+    | "recovery.limit_reached"
+    | "recovery.short_circuited"
+    | "recovery.short_circuit_failed"
+    | "recovery.workspace_scope_violated"
+    | "recovery.workspace_snapshot_failed";
+  classification:
+    | "recovery_duration_limit"
+    | "recovery_short_circuit"
+    | "recovery_short_circuit_evaluation"
+    | "recovery_unrelated_files"
+    | "recovery_workspace_snapshot"
+    | "failure_classification_invalid"
+    | "failure_classification_unknown";
+  message: string;
+  payload: Record<string, AgentFlowRunStateValue>;
+  forcePause?: boolean;
+}
+
+class ReviewerGuardError extends Error {
+  constructor(readonly memberId: string, readonly decision: RecoveryGuardDecision) {
+    super(decision.message);
+  }
+}
+
 function recoveryGuardFailure(
   store: AgentFlowRunStateStore,
   runId: string,
@@ -4730,6 +4770,15 @@ function recoveryGuardFailure(
   budget: SuccessfulRoutingBudget,
   cursorStepId = stepId
 ): AgentFlowCommandPipelineResult | undefined {
+  const decision = evaluateRecoveryGuard(store, runId, workflow, step);
+  if (decision) return finishRecoveryGuardFailure(
+    store, runId, workflow, completedSteps, stepId, budget.terminalEffects, decision, cursorStepId
+  );
+}
+
+function evaluateRecoveryGuard(
+  store: AgentFlowRunStateStore, runId: string, workflow: AgentFlowWorkflow, step: AgentFlowWorkflowStep
+): RecoveryGuardDecision | undefined {
   if (workflow.style !== "recovery_pipeline") return undefined;
   const run = store.getRun(runId)!;
   const limits = mapping(workflow.limits);
@@ -4740,12 +4789,12 @@ function recoveryGuardFailure(
       : undefined;
   if (duration !== undefined && run.startedAt !== null &&
       Date.parse(store.currentTimestamp()) - Date.parse(run.startedAt) >= duration.milliseconds) {
-    return finishRecoveryGuardFailure(store, runId, workflow, completedSteps, stepId, budget.terminalEffects, {
+    return {
       eventType: "recovery.limit_reached",
       classification: "recovery_duration_limit",
       message: `Recovery duration exceeded limits.${duration.name} ${duration.value}.`,
       payload: { limit: duration.name, configured: duration.value }
-    }, cursorStepId);
+    };
   }
 
   const declarations = [workflow.short_circuit_if, step.short_circuit_if]
@@ -4778,7 +4827,7 @@ function recoveryGuardFailure(
       }
       const classificationError = error instanceof AgentFlowFailureClassificationError ? error : undefined;
       const evaluationError = redactAgentFlowSensitiveText(error instanceof Error ? error.message : String(error));
-      return finishRecoveryGuardFailure(store, runId, workflow, completedSteps, stepId, budget.terminalEffects, {
+      return {
         eventType: "recovery.short_circuit_failed",
         classification: classificationError?.code === "AGENT_FLOW_FAILURE_CLASSIFICATION_UNKNOWN"
           ? "failure_classification_unknown"
@@ -4786,16 +4835,16 @@ function recoveryGuardFailure(
         message: `Recovery short circuit ${JSON.stringify(expression)} could not be evaluated: ${evaluationError}`,
         payload: { expression, error: evaluationError },
         forcePause: true
-      }, cursorStepId);
+      };
     }
     if (matched) {
-      return finishRecoveryGuardFailure(store, runId, workflow, completedSteps, stepId, budget.terminalEffects, {
+      return {
         eventType: "recovery.short_circuited",
         classification: "recovery_short_circuit",
         message: `Recovery short circuit matched ${JSON.stringify(expression)}.`,
         payload: { expression },
         forcePause: true
-      }, cursorStepId);
+      };
     }
   }
   return undefined;
@@ -4967,25 +5016,7 @@ function finishRecoveryGuardFailure(
   completedSteps: string[],
   stepId: string,
   terminalEffects: AgentFlowPipelineTerminalEffects,
-  decision: {
-    eventType:
-      | "recovery.limit_reached"
-      | "recovery.short_circuited"
-      | "recovery.short_circuit_failed"
-      | "recovery.workspace_scope_violated"
-      | "recovery.workspace_snapshot_failed";
-    classification:
-      | "recovery_duration_limit"
-      | "recovery_short_circuit"
-      | "recovery_short_circuit_evaluation"
-      | "recovery_unrelated_files"
-      | "recovery_workspace_snapshot"
-      | "failure_classification_invalid"
-      | "failure_classification_unknown";
-    message: string;
-    payload: Record<string, AgentFlowRunStateValue>;
-    forcePause?: boolean;
-  },
+  decision: RecoveryGuardDecision,
   cursorStepId = stepId
 ): AgentFlowCommandPipelineResult {
   const outcome = decision.forcePause === true ? "pause" : recoveryLimitOutcome(workflow);
@@ -7076,7 +7107,10 @@ function routeAfterSuccessfulStep(
   }
   // An explicit jump (including a resumed gate) can bypass the normal body boundary.
   // Return to the expired frame so advanceLoop records the same timeout as fallthrough.
-  const nextLocation = stepLocations.get(target);
+  // Disagreement cancellation and failure are final operator decisions, even
+  // if a workflow has a step named after the selected outcome.
+  const terminalDecision = isReviewBoundary(step) && (selectedTarget === "cancel" || selectedTarget === "fail");
+  const nextLocation = terminalDecision ? undefined : stepLocations.get(target);
   const parent = stepLocations.get(stepId)?.parentLoop;
   if (parent && (nextLocation || target !== "cancel") && Date.now() >= activeLoopDeadline(store, runId, parent)) {
     return { steps: currentSteps, nextIndex: currentSteps.length };

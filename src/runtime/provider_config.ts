@@ -1,4 +1,4 @@
-import { integrationTargets, type Targets } from "./integrations";
+import { integrationTargets, ready, type Targets } from "./integrations";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -251,6 +251,12 @@ export function doctorAgentFlowProviderCatalog(
   const lines = Object.values(catalog.bindings)
     .sort((left, right) => left.alias.localeCompare(right.alias))
     .map((binding) => {
+      const target = catalog.integrations?.[binding.alias];
+      if (target?.driver === "isolated") {
+        if (ready(target, env)) return `${binding.alias}: ready (isolated ${binding.config.driver})`;
+        ok = false;
+        return `${binding.alias}: isolated model program is unavailable`;
+      }
       const keyName = binding.config.api_key_env;
       if (keyName !== undefined && !environmentValue(env, keyName)) {
         ok = false;

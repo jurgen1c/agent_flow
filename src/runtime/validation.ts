@@ -36,6 +36,7 @@ import { defaultAgentFlowDecisionRecordPath } from "./decision_record";
 import {
   AgentFlowDisagreementError,
   approvalCanFallThrough,
+  implicitInteractionTargets,
   isReviewBoundary,
   reviewMembers,
   workflowReviewCycleStepIds,
@@ -3419,7 +3420,8 @@ function outputField(step: AgentFlowWorkflowStep): string {
 }
 
 function directTargets(step: AgentFlowWorkflowStep): string[] {
-  return stepTargetReferences(step, "").map((target) => target.value);
+  const targets = stepTargetReferences(step, "").map((target) => target.value);
+  return targets.concat(implicitInteractionTargets(step));
 }
 
 function buildControlFlowGraph(contexts: StepContext[]): Map<string, string[]> {

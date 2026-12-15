@@ -259,6 +259,23 @@ export function approvalCanFallThrough(step: AgentFlowWorkflowStep, ids: { has(i
     || [step.on_reject, step.on_cancel].some(value => nonEmptyString(value) && !hasStaticSuccessTarget(value, ids));
 }
 
+export function implicitInteractionTargets(step: AgentFlowWorkflowStep): string[] {
+  const targets: string[] = [];
+  // Named steps have precedence over built-in terminal routes, even when the
+  // route was selected by a default interaction outcome.
+  const type = nonEmptyString(step.type);
+  if (type === "manual_gate" || type === "approval") {
+    const options = type === "manual_gate" ? (Array.isArray(step.options) ? step.options.map(nonEmptyString) : []) : ["reject", "cancel"];
+    if ((options.includes("reject") && !nonEmptyString(step.on_reject)) ||
+        (options.some(option => option === "cancel" || option === "cancelled") && !nonEmptyString(step.on_cancel))) {
+      targets.push("cancel");
+    }
+    if (options.some(option => option === "fail" || option === "failed")) targets.push("fail");
+    if (options.some(option => option === "complete" || option === "completed")) targets.push("complete");
+  }
+  return targets;
+}
+
 function collectReviewCycleGraph(steps: AgentFlowWorkflowStep[]): {
   graph: Map<string, Set<string>>;
   reviewIds: string[];
@@ -268,7 +285,8 @@ function collectReviewCycleGraph(steps: AgentFlowWorkflowStep[]): {
   const fallsThrough = new Set<string>();
   for (const [id, location] of locations) {
     const step = location.steps[location.index]!;
-    const targets = [step.then, step.goto, step.else, step.on_approve, step.on_reject, step.on_cancel];
+    const targets = [step.then, step.goto, step.else, step.on_approve, step.on_reject, step.on_cancel,
+      ...implicitInteractionTargets(step)];
     if (Array.isArray(step.branches)) {
       for (const branch of step.branches) {
         if (isRecord(branch)) targets.push(branch.then);
@@ -302,8 +320,12 @@ function collectReviewCycleGraph(steps: AgentFlowWorkflowStep[]): {
     const first = nonEmptyString(members[0]?.id);
     const last = nonEmptyString(members.at(-1)?.id);
     if (!first || !last || !graph.has(first) || !graph.has(last)) continue;
-    if (fallsThrough.has(last)) {
-      for (const target of graph.get(id)!) graph.get(last)!.add(target);
+    for (const member of members) {
+      const memberId = nonEmptyString(member.id);
+      const endsPass = member.type === "result" && nonEmptyString(member.status) === "continue";
+      if (memberId && graph.has(memberId) && (endsPass || (memberId === last && fallsThrough.has(last)))) {
+        for (const target of graph.get(id)!) graph.get(memberId)!.add(target);
+      }
     }
     graph.set(id, new Set([first]));
   }

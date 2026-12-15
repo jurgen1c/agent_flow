@@ -46,6 +46,11 @@ export function createAgentFlowConfiguredProviderRegistry(
 ): AgentFlowSessionProviderRegistry {
   const registry = createAgentFlowSessionProviderRegistry();
   for (const binding of Object.values(catalog.bindings)) {
+    const target = catalog.integrations?.[binding.alias];
+    const adapter = target?.driver === "isolated"
+      ? isolatedAdapter(target, binding.config)
+      : createAgentFlowConfiguredProviderAdapter(binding, options);
+    if (target?.driver === "isolated") adapter.preflight = assertUtf8Inputs;
     registry.registerConfigured({
       name: binding.alias,
       kind: binding.kind,
@@ -57,9 +62,7 @@ export function createAgentFlowConfiguredProviderRegistry(
         ? {}
         : { reasoningEffort: binding.config.reasoning_effort }),
       fingerprint: binding.fingerprint
-    }, catalog.integrations?.[binding.alias]?.driver === "isolated"
-      ? isolatedAdapter(catalog.integrations[binding.alias]!, binding.config)
-      : createAgentFlowConfiguredProviderAdapter(binding, options));
+    }, adapter);
   }
   if (!registry.names().includes("codex")) {
     registry.register("codex", createAgentFlowCodexCliProvider(options));

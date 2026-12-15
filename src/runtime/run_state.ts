@@ -948,6 +948,8 @@ export class AgentFlowRunStateStore {
         UNION ALL
         SELECT step_id, json_extract(payload_json, '$.attempt') FROM failures
           WHERE run_id = ? AND step_id IS NOT NULL AND classification != 'step_attempt_limit'
+            -- Guard decisions have their own ordinal, independent of execution attempts.
+            AND id NOT GLOB 'recovery:*:attempt-*'
             AND json_type(payload_json, '$.attempt') = 'integer'
        ) GROUP BY step_id`, [runId, runId]
     ).map((row) => [row.step_id, row.attempt]));

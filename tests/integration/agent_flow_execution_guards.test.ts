@@ -447,6 +447,7 @@ for (const target of ["continue", "ignore"]) test("parallel rejection via " + ta
 
 for (const outcome of ["cancel", "fail"]) test("stale recovery honors a committed parallel " + outcome, async () => {
   const workflow = reviewCycle("revise");
+  workflow.steps.push({ ...done, id: outcome });
   createAgentFlowLifecycleRun(store, { id, workflow });
   store.writeArtifact({ id: "patch", runId: id, path: "patch.md", kind: "fixture", contentType: "text/plain", content: "diff" });
   store.acquireRunLock(id, "run", { ttlMs: 60_000 });
@@ -893,9 +894,11 @@ test("resuming a pause route checks repeated targets before another command", as
   expect(store.listFailures(id)[0]?.message).toContain("max_recovery_cycles");
 });
 
-test("revisiting a single-pass loop enforces the inner review budget", async () => {
+for (const viaContinue of [true, false]) test("revisiting a single-pass loop enforces the inner review budget, continue=" + viaContinue, async () => {
   const workflow = reviewCycle("cancel");
-  workflow.steps = [{ id: "rounds", type: "loop", max_iterations: 1, body: [workflow.steps[0]!] },
+  const body = [workflow.steps[0]!];
+  if (viaContinue) body.push({ id: "advance", type: "result", status: "continue" });
+  workflow.steps = [{ id: "rounds", type: "loop", max_iterations: 1, body },
     { ...workflow.steps[1]!, on_approve: "rounds" }];
   workflow.limits = { max_recovery_cycles: 4 };
   Object.assign(workflow.collaboration!, { on_disagreement: { strategy: "fail" } });
@@ -968,4 +971,104 @@ test("async child approvals acknowledge the parent receipt while the child runs"
   } finally {
     await server.close();
   }
+});
+
+test("queued reviewers recheck budget guards before consuming their attempt", async () => {
+  const workflow = reviewCycle("cancel");
+  workflow.style = "recovery_pipeline";
+  workflow.limits = { max_model_calls: 2 };
+  workflow.steps = [workflow.steps[0]!];
+  workflow.steps[0]!.max_concurrency = 1;
+  Object.assign((workflow.steps[0]!.steps as object[])[1]!, { short_circuit_if: ["budget.model_calls_remaining == 1"] });
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  store.writeArtifact({ id: "patch", runId: id, path: "patch.md", kind: "fixture", contentType: "text/plain", content: "diff" });
+  const calls: string[] = [];
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", request => {
+    calls.push(request.sessionId);
+    return { outputs: { [request.outputs[0]!]: JSON.stringify({ status: "approved", findings: [] }) } };
+  });
+  const result = await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers);
+  expect(calls).toEqual(["left"]);
+  expect(result.status).toBe("paused");
+  expect(store.getRun(id)?.currentStepId).toBe("reviews");
+  expect(store.consumedAttempts(id).right).toBeUndefined();
+  expect(store.getArtifact(id, "left.json")).toBeNull();
+  expect(store.listFailures(id)[0]).toMatchObject({ stepId: "right", classification: "recovery_short_circuit" });
+});
+
+test("implicit cancellation cannot route to an independent parallel member", () => {
+  const workflow = reviewCycle("cancel");
+  const group = workflow.steps[0]!;
+  Object.assign((group.steps as object[])[0]!, { id: "cancel" });
+  workflow.steps = [gate("start"), group];
+  expect(validateAgentFlowWorkflow(workflow).errors.map(issue => issue.code)).toContain("workflow.parallel.branch.route");
+  expect(simulateAgentFlowWorkflow(workflow, {}).executionBlockers?.[0]).toContain("member cancel");
+});
+
+test("guard decisions leave the first actual attempt available after correction", async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "work", type: "command", command: "echo ok >> trace", short_circuit_if: ["risk.high == true"] }, done
+  ], { style: "recovery_pipeline", limits: { max_step_attempts: { work: 1 } } })));
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  const risk = (high: boolean) => store.writeArtifact({ id: "risk", runId: id, path: "risk.json",
+    kind: "fixture", contentType: "application/json", content: JSON.stringify({ high }), overwrite: true });
+  risk(true);
+  const resume = () => executeAgentFlowRunAction(store, id, { action: "resume", guard: snapshot().guard });
+  expect((await executeAgentFlowCommandPipeline(store, id, workflow)).status).toBe("paused");
+  expect((await resume()).status).toBe("paused");
+  risk(false);
+  expect((await resume()).status).toBe("completed");
+  expect(fs.readFileSync(file("trace"), "utf8")).toBe("ok\n");
+  expect(store.latestStepRecoveryState(id, "work")?.attempt).toBe(1);
+});
+
+for (const entryRequiresProvider of [false, true]) test("only reachable providers affect host resume, entry=" + entryRequiresProvider, async () => {
+  const basic = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([gate("wait"), done])));
+  const model = reviewCycle("cancel");
+  model.name = "requires-provider";
+  model.steps = [gate("wait"), model.steps[0]!];
+  const workflow = entryRequiresProvider ? model : basic;
+  const other = entryRequiresProvider ? basic : model;
+  const workflows = createAgentFlowWorkflowRegistry().register(other.name, other);
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  const initial = createAgentFlowSessionProviderRegistry().register("fixture", () => ({ outputs: {} }));
+  await executeAgentFlowCommandPipeline(store, id, workflow, undefined, initial);
+  const runtime = { workflows, sessionProviders: createAgentFlowSessionProviderRegistry() };
+  const approve = () => executeAgentFlowRunAction(store, id, { action: "approve", guard: snapshot().guard }, runtime);
+  if (entryRequiresProvider) {
+    await expect(approve()).rejects.toThrow("Missing provider fixture");
+    expect(snapshot().waiting?.stepId).toBe("wait");
+  } else expect((await approve()).status).toBe("completed");
+});
+
+for (const scenario of ["doctor", "encoding"]) test("isolated wrapper checks effective " + scenario, async () => {
+  const program = file("wrapper");
+  write(".agent-flow.yml", { version: 1, providers: { writer: { target: "model", kind: "frontier" } }, integrations: { writer: "wrapper" } });
+  write("installer.yml", { version: 1, targets: { model: { driver: "codex-cli", kind: "frontier", model: "base", enabled: true } },
+    integration_targets: { wrapper: { driver: "isolated", program } } });
+  fs.writeFileSync(program, "#!/bin/sh\ncat > " + file("trace") + "\necho '{\"outputs\":{\"plan.md\":\"ready\"}}'\n", { mode: 0o700 });
+  const configPath = file("installer.yml");
+  if (scenario === "doctor") {
+    const doctor = () => cli("providers", "doctor", "--config", configPath);
+    const available = await doctor();
+    expect(available.code, available.output).toBe(0);
+    expect(available.output).toContain("isolated");
+    fs.chmodSync(program, 0o600);
+    expect((await doctor()).code).toBe(2);
+    return;
+  }
+  fs.writeFileSync(file("prompt.md"), "Write a plan.");
+  write("flow.yml", definition([gate("start"), { id: "draft", type: "session_request", session: "author",
+    prompt: "prompt.md", inputs: ["raw.bin"], outputs: ["plan.md"] }], { policies: { sensitive_inputs: "allow" },
+    limits: { max_frontier_calls: 2 }, sessions: { author: { provider: "writer" } } }));
+  const start = await cli("run", "flow.yml", "--id", id, "--config", configPath);
+  expect(start.code, start.output).toBe(3);
+  store.writeArtifact({ id: "raw", runId: id, path: "raw.bin", kind: "fixture",
+    contentType: "application/octet-stream", content: Buffer.from([0xff, 0xfe]) });
+  const result = await executeAgentFlowRunAction(store, id, { action: "approve", guard: snapshot().guard }, { config: { configPath } });
+  expect(fs.existsSync(file("trace"))).toBe(false);
+  expect(result.status).not.toBe("completed");
+  expect(store.listFailures(id)[0]?.message).toContain("UTF-8");
+  expect(store.getBudget(id, "model:model_calls")?.used ?? 0).toBe(0);
 });

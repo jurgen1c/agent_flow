@@ -5,6 +5,7 @@ import { lintAgentFlowWorkflow, validateAgentFlowWorkflow } from "./validation";
 import {
   executeAgentFlowCommandPipeline,
   preflightExecutionBindings,
+  reachableProviderBindingWorkflows,
   resumeAgentFlowCommandPipeline,
   validateAgentFlowPipelineWaitingState
 } from "./command_execution";
@@ -391,7 +392,8 @@ export function resolveActionProviders(
   const workflow = persistedWorkflow(run);
   if (!workflow) throw new AgentFlowRunActionError("Missing workflow.", "AGENT_FLOW_ACTION_RUNTIME", 409);
   const registry = runtime.workflows ?? persistedWorkflowRegistry(run, workflow);
-  const required = new Set(registry.names().flatMap((name) => collectRequiredWorkflowProviders(registry.get(name)!)));
+  const required = new Set(reachableProviderBindingWorkflows(workflow, registry)
+    .flatMap(candidate => collectRequiredWorkflowProviders(candidate)));
   let providers = runtime.sessionProviders;
   if (!providers && !required.size && !runtime.config && run.context.livePin === undefined) providers = createAgentFlowSessionProviderRegistry();
   if (!providers) {

@@ -2438,7 +2438,7 @@ function sanitizedErrorCause(error: unknown): Error {
 export async function prepareReviewGroup(
   store: AgentFlowRunStateStore, runId: string, workflow: AgentFlowWorkflow,
   group: AgentFlowWorkflowStep, registry: AgentFlowSessionProviderRegistry,
-  allocateAttempt: (stepId: string) => number | undefined, stopStatus: () => AgentFlowRunStopStatus | undefined
+  allocateAttempt: (stepId: string, member: AgentFlowWorkflowStep) => number | undefined, stopStatus: () => AgentFlowRunStopStatus | undefined
 ) {
   const members = (group.steps ?? group.branches) as AgentFlowWorkflowStep[];
   const handoffs = mapping(store.getRun(runId)!.context.handoffs as AgentFlowYamlValue);
@@ -2471,7 +2471,7 @@ export async function prepareReviewGroup(
         verify();
         const stepId = requiredName(member.id, "Review step ID");
         const sessionId = requiredName(member.reviewer, "Reviewer");
-        const attempt = allocateAttempt(stepId);
+        const attempt = allocateAttempt(stepId, member);
         if (!attempt) throw new Error("Reviewer attempt limit reached for " + stepId);
         const record = { runId, stepId, sessionId, attempt, parentStepId };
         started.push(record);
