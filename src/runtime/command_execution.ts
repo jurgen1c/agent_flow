@@ -1149,8 +1149,22 @@ async function runAgentFlowCommandPipeline(
       } catch (error) {
         group?.abort();
         if (store.runLockInterruption()) throw error;
-        const stopped = stoppedPipelineResult(store, runId, completedSteps);
-        if (stopped) return stopped;
+        const stopped = activeStopStatus(store, runId);
+        if (stopped) {
+          const output = { attempt, status: stopped };
+          store.upsertStep({ ...record, status: stopped, output });
+          store.appendRunEvent(runId, { type: "step.interrupted", stepId, payload: output });
+          return interruptedPipelineResult(store, runId, completedSteps, stopped);
+        }
+        if (error instanceof AgentFlowSessionPolicyError) {
+          const outcome = error.status === "pause" ? "pause" : "fail";
+          persistSessionRequestFailure(store, runId, stepId, undefined, error.message, false, outcome, true, attempt,
+            modelLimitDetails(error));
+          recordModelLimitDecision(store, runId, stepId, workflow, error, false);
+          return finishFailure(store, runId, completedSteps, stepId, {
+            exitCode: null, timedOut: false, message: error.message
+          }, outcome === "pause" ? "paused" : "failed", routingBudget.terminalEffects);
+        }
         const message = redactAgentFlowSensitiveText(error instanceof Error ? error.message : String(error));
         store.upsertStep({ ...record, status: "failed", error: message });
         store.appendRunEvent(runId, { type: "step.failed", stepId, payload: { attempt, message } });
@@ -4967,7 +4981,7 @@ function recordModelLimitDecision(
   error: AgentFlowSessionPolicyError,
   persistFailure = true
 ): void {
-  if (workflow.style !== "recovery_pipeline" || error.code !== "policy.budget.exhausted") return;
+  if (workflow.style === "pipeline" || error.code !== "policy.budget.exhausted") return;
   const details = modelLimitDetails(error)!;
   if (persistFailure) {
     const attempt = Math.max(1, store.listFailures(runId).filter((failure) => failure.stepId === stepId).length + 1);

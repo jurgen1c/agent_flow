@@ -153,7 +153,7 @@ export function loadAgentFlowProviderCatalog(
       target: targetName,
       kind: definition.kind,
       config,
-      fingerprint: fingerprintTarget(config)
+      fingerprint: fingerprintTarget(config, integrations[alias])
     });
   }
   return Object.freeze({
@@ -555,9 +555,19 @@ function parseOverrides(values: readonly string[]): Record<string, string> {
 }
 
 function fingerprintTarget(
-  target: AgentFlowConfiguredTarget
+  target: AgentFlowConfiguredTarget,
+  adapter?: Targets[string]
 ): string {
+  // The catalog supplies both the persisted binding and the adapter descriptor.
+  // Pin the effective isolation program without exposing paths or settings in run state.
   const stable = JSON.stringify({
+    ...(adapter?.driver === "isolated" ? {
+      isolation: {
+        driver: adapter.driver,
+        program: adapter.program,
+        settings: Object.keys(adapter.settings).sort().map(key => [key, adapter.settings[key]])
+      }
+    } : {}),
     kind: target.kind,
     driver: target.driver,
     model: target.model,

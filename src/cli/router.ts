@@ -281,9 +281,9 @@ function renderHelp(topic?: string): string {
     "  agent-flow run <workflow> --id <run-id> [--profile <name>] [--model <name>] [--reasoning-effort <level>]",
     "  agent-flow run <workflow> --id <run-id> --fixture <file>",
     "  agent-flow run <workflow> --id <run-id> --live [--config <file>]",
-    "  agent-flow resume <run-id>",
-    "  agent-flow resume <run-id> --outcome <choice> [--reason <text>] [--fixture <file>]",
-    "  agent-flow resume <run-id> --answer <value> [--fixture <file>]",
+    "  agent-flow resume <run-id> [--fixture <file>] [--config <file>]",
+    "  agent-flow resume <run-id> --outcome <choice> [--reason <text>] [--fixture <file>] [--config <file>]",
+    "  agent-flow resume <run-id> --answer <value> [--fixture <file>] [--config <file>]",
     "  agent-flow resume <run-id> --reset-session <session-name> [--fixture <file>] [--config <file>]",
     "  agent-flow inject <run-id> <session-name> <context>",
     "  agent-flow status <run-id>",
@@ -980,28 +980,23 @@ function validateRunInputs(
 }
 
 function parseResumeLifecycleArgs(args: string[]): ParsedResumeLifecycleArgs | AgentFlowCliResult {
-  if (args[0] && args.length === 1) return { runId: args[0], responseKind: "resume", responseValue: "" };
-  if (!args[0] || (args[1] !== "--outcome" && args[1] !== "--answer" && args[1] !== "--reset-session") || args[2] === undefined) return { exitCode: 1 };
-  if ((args[1] === "--outcome" || args[1] === "--reset-session") && args[2].length === 0) return { exitCode: 1 };
-  let fixturePath: string | undefined;
-  let configPath: string | undefined;
-  let reason: string | undefined;
-  for (let index = 3; index < args.length; index += 2) {
+  if (!args[0]) return { exitCode: 1 };
+  const parsed: ParsedResumeLifecycleArgs = { runId: args[0], responseKind: "resume", responseValue: "" };
+  for (let index = 1; index < args.length; index += 2) {
     const flag = args[index];
     const value = args[index + 1];
-    if (!value) return { exitCode: 1 };
-    if (flag === "--reason" && args[1] === "--outcome" && !reason && value.trim() && value.length <= 4096) reason = value;
-    else if (flag === "--fixture" && fixturePath === undefined) fixturePath = value;
-    else if (flag === "--config" && configPath === undefined) configPath = value;
-    else return { exitCode: 1 };
+    if (value === undefined || (!value && flag !== "--answer")) return { exitCode: 1 };
+    if (flag === "--fixture" && parsed.fixturePath === undefined) parsed.fixturePath = value;
+    else if (flag === "--config" && parsed.configPath === undefined) parsed.configPath = value;
+    else if (flag === "--reason" && parsed.reason === undefined && value.trim() && value.length <= 4096) {
+      parsed.reason = value;
+    } else if (parsed.responseKind === "resume" && (flag === "--answer" || flag === "--outcome" || flag === "--reset-session")) {
+      parsed.responseKind = flag === "--outcome" ? "outcome" : flag === "--answer" ? "answer" : "reset_session";
+      parsed.responseValue = value;
+    } else return { exitCode: 1 };
   }
-  return {
-    runId: args[0],
-    responseKind: args[1] === "--outcome" ? "outcome" : args[1] === "--answer" ? "answer" : "reset_session",
-    responseValue: args[2], reason,
-    ...(fixturePath === undefined ? {} : { fixturePath }),
-    ...(configPath === undefined ? {} : { configPath })
-  };
+  if (parsed.reason !== undefined && parsed.responseKind !== "outcome") return { exitCode: 1 };
+  return parsed;
 }
 
 function reconcilePinnedProviderOverrides(

@@ -3565,6 +3565,11 @@ function hasPrimaryControlTarget(step: AgentFlowWorkflowStep, ids: ReadonlySet<s
     return hasElse && (hasThen || hasBranches);
   }
 
+  if (nonEmptyString(step.type) === "approval" && [step.on_approve, step.on_reject, step.on_cancel].some(value => {
+    const target = nonEmptyString(value);
+    return (target === "continue" || target === "ignore") && !ids.has(target);
+  })) return false;
+
   if (["goto", "on_approve", "return_to", "then"].some((field) => hasStaticControlTarget(step[field], ids))) {
     return true;
   }

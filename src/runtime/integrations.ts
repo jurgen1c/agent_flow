@@ -6,6 +6,7 @@ import type { AgentFlowRunStateStore, AgentFlowRunStateValue } from "./run_state
 import type { AgentFlowWorkflow, AgentFlowWorkflowStep } from "./workflow";
 import type { AgentFlowSessionProviderRegistry, AgentFlowSessionProviderAdapter } from "./session_request";
 import { redactAgentFlowSensitiveText } from "./failure_payload";
+import { secureAgentFlowTextInput } from "./execution_security";
 import { latestStaleApprovalStepIds } from "./approval_state";
 import { deliver } from "./delivery";
 
@@ -271,15 +272,16 @@ function proposal(
 ) {
   const runtime = runtimes.get(registry)!;
   const target = runtime.targets[String(step.integration)]!;
+  const workflow = store.getRun(runId)!.context.workflow as unknown as AgentFlowWorkflow;
   let total = 0;
   const inputs = (step.artifacts as string[]).map((path) => {
     const { artifact, content } = store.readArtifact(runId, path, { maxBytes: 2_097_152 });
     if ((total += content.byteLength) > 4_194_304) throw new Error("External action input limit exceeded.");
     const text = new TextDecoder("utf-8", { fatal: true }).decode(content);
-    if (!artifact.checksum || redactAgentFlowSensitiveText(text) !== text)
+    const secured = secureAgentFlowTextInput(workflow, "External action evidence", text, artifact.declaredPath, artifact.contentType);
+    if (!artifact.checksum || secured.redacted || secured.value !== text || redactAgentFlowSensitiveText(text) !== text)
       throw new Error("Unsafe or unverified action evidence.");
     if (target.driver === "github.deploy" && path === (step.artifacts as string[])[0]) {
-      const workflow = store.getRun(runId)!.context.workflow as unknown as AgentFlowWorkflow;
       const producer = workflow.steps.find((s) => s.type === "external_action" && s.output === path);
       if (artifact.kind !== "action_receipt" || artifact.producerStepId !== producer?.id)
         throw new Error("Expected original environment verification receipt.");
@@ -353,6 +355,18 @@ export async function executeExternal(
       proposal(store, runId, step, registry).digest !== digest
     )
       throw new Error("Delivery interrupted or evidence changed.");
+    // Check at the dispatch boundary, after any network preflight and before the first write.
+    if (typeof step.output === "string") {
+      const receiptId = "receipt:" + step.id;
+      const owner = store.getArtifact(runId, step.output);
+      const registered = store.getArtifactById(runId, receiptId);
+      const backing = store.getArtifactBackingSnapshot(runId, step.output);
+      if ((registered && registered.declaredPath !== step.output)
+          || (owner && (owner.id !== receiptId || owner.producerStepId !== step.id || owner.kind !== "action_receipt"))
+          || ((owner || backing.exists) && step.overwrite !== true)) {
+        throw new Error("Receipt destination is already occupied.");
+      }
+    }
     store.beginReceipt(runId, key, String(step.id));
     dispatched = true;
   };

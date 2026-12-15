@@ -2491,11 +2491,18 @@ export async function prepareReviewGroup(
   await Promise.all(Array.from({ length: Math.min(members.length, Number(group.max_concurrency ?? 2)) }, worker));
   const abort = () => {
     if (store.runLockInterruption()) return;
+    const stopped = stopStatus();
     for (const record of started) {
-      store.upsertStep({ ...record, status: "failed", error: "Review group interrupted." });
+      if (stopped) {
+        const output = { parentStepId, attempt, status: stopped };
+        store.upsertStep({ ...record, status: stopped, output });
+        store.appendRunEvent(runId, { type: "step.interrupted", stepId: record.stepId, payload: output });
+      } else {
+        store.upsertStep({ ...record, status: "failed", error: "Review group interrupted." });
+      }
       const provider = mapping(workflow.sessions?.[record.sessionId])?.provider;
       if (typeof provider === "string") store.upsertSession({ id: record.sessionId, runId, stepId: record.stepId,
-        provider, status: "paused", state: { interrupted: true } });
+        provider, status: stopped ?? "paused", state: { interrupted: true } });
     }
   };
   if (failure) { abort(); throw failure; }

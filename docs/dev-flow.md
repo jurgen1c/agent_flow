@@ -50,6 +50,15 @@ Each top-level `external_action` names one integration alias and one unique
 human approval whose `on_approve` points to it. Both declare the same ordered
 `artifacts`. The first artifact supplies the primary payload. `output` saves a
 JSON receipt. Each dispatch uses the approved target, revision and checksums.
+Agent Flow checks evidence paths, content types and text against the workflow's
+sensitive-input policy before proposing or dispatching an action. If the policy
+would redact the payload, supply a sanitized artifact for a new review. The
+approved bytes must match the delivered bytes.
+
+Use a separate receipt path for each action. If a workflow revisits an action,
+an existing receipt blocks another dispatch unless the same action owns the
+receipt and declares `overwrite: true`. Each dispatch still needs approval.
+
 Live runs reject fixtures, pass-through native models, unrestricted command
 and MCP steps, child workflows, transforms and notification rules.
 
@@ -124,6 +133,8 @@ credentials, agents, sockets, registries and unintended network destinations.
 Schema version 6 adds durable action receipts. Back up existing run databases
 before upgrading. An uncertain effect is never automatically resent.
 **Reconcile delivery** resumes the lookup using the original evidence.
+For a plain resume, pass the same installer configuration used at launch,
+for example `agent-flow resume release-01 --config /path/to/config.yml`.
 Programs receive `reconcile`, and Calendar looks up the deterministic event ID.
 For other services configure a read-only `reconcile_program` before starting.
 Return a verified receipt including the original `idempotencyKey`. Agent Flow
