@@ -1,6 +1,7 @@
 import { recoveryDuration } from "./recovery";
 import { executionBlockers, validHandoffSessions } from "./validation";
 import { isDeepStrictEqual } from "node:util";
+import { createHash } from "node:crypto";
 import type {
   AgentFlowWorkflow,
   AgentFlowWorkflowStep,
@@ -161,7 +162,7 @@ interface SimulationState {
   artifactValues: Map<string, AgentFlowYamlValue>;
   producedArtifacts: Map<string, number>;
   artifactProducers: Map<string, string>;
-  handoffs: Map<string, Map<string, AgentFlowYamlValue | undefined>>;
+  handoffs: Map<string, Map<string, string | undefined>>;
   deliveries: Map<string, { approvalVisit: number; dispatches: number }>;
   approvalStatuses: Map<string, "approved" | "stale">;
   approvalInvalidations: Map<string, number>;
@@ -497,6 +498,10 @@ function simulatedInputText(value: AgentFlowYamlValue): string {
   return typeof value === "string" ? value : `${JSON.stringify(value)}\n`;
 }
 
+function simulatedArtifactChecksum(value: AgentFlowYamlValue | undefined): string | undefined {
+  return value === undefined ? undefined : createHash("sha256").update(simulatedInputText(value)).digest("hex");
+}
+
 function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop: boolean): SequenceControl {
   const id = nonEmptyString(step.id) ?? "(unnamed)";
   const type = nonEmptyString(step.type) ?? "unknown";
@@ -665,7 +670,7 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
       state.terminalStates.push({ stepId: id, status });
       return { kind: "terminal", status };
     }
-    state.handoffs.set(recipient, new Map(paths.map(path => [path, state.artifactValues.get(path)])));
+    state.handoffs.set(recipient, new Map(paths.map(path => [path, simulatedArtifactChecksum(state.artifactValues.get(path))])));
   }
 
   if (outcome === "failed") {
@@ -682,21 +687,7 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
         || (type === "approval" && nonEmptyString(step.reviewer) !== "human")) {
       return simulateSessionRequestStep(step, stepFixture, id, state, true);
     }
-    if (type === "mcp_call") {
-      const contractError = simulationMcpContractError(step, id, state);
-      if (contractError !== undefined) {
-        return simulatedMcpContractFailure(step, stepFixture, id, state, contractError);
-      }
-      const collisionError = simulationMcpOutputCollisionError(step, id, state);
-      if (collisionError !== undefined) {
-        return simulatedMcpContractFailure(step, stepFixture, id, state, collisionError);
-      }
-      if (nonEmptyString(step.via) === "codex") {
-        const budgetControl = simulationModelBudgetControl(step, id, state);
-        if (budgetControl !== undefined) return budgetControl;
-      }
-      return simulatedSessionFailure(step, stepFixture, id, state, "Fixture marks the MCP call as failed.");
-    }
+    if (type === "mcp_call") return simulateMcpCallStep(step, stepFixture, id, state, true);
     return failureControl(step, stepFixture, id, state);
   }
 
@@ -1241,7 +1232,8 @@ function simulateMcpCallStep(
   step: AgentFlowWorkflowStep,
   fixture: AgentFlowSimulationStepFixture,
   stepId: string,
-  state: SimulationState
+  state: SimulationState,
+  failed = false
 ): SequenceControl {
   const contractError = simulationMcpContractError(step, stepId, state);
   if (contractError !== undefined) {
@@ -1271,6 +1263,7 @@ function simulateMcpCallStep(
       return budgetControl;
     }
   }
+  if (failed) return simulatedSessionFailure(step, fixture, stepId, state, "Fixture marks the MCP call as failed.");
   const declaredOutputs = new Set(
     (Array.isArray(step.outputs) ? step.outputs : [])
       .flatMap((output) => nonEmptyString(output) ?? [])
@@ -1371,8 +1364,8 @@ function simulatedMcpContractFailure(
 function addHandoffInputs(state: SimulationState, sessionId: string, inputs: string[]): void {
   const handoff = state.handoffs.get(sessionId);
   if (!handoff) return;
-  for (const [path, value] of handoff) {
-    if (!state.artifacts.has(path) || !isDeepStrictEqual(state.artifactValues.get(path), value))
+  for (const [path, checksum] of handoff) {
+    if (!state.artifacts.has(path) || simulatedArtifactChecksum(state.artifactValues.get(path)) !== checksum)
       throw new Error(`Handoff evidence changed: ${path}.`);
     if (!inputs.includes(path)) inputs.push(path);
   }
@@ -1983,8 +1976,8 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
     for (const member of reviewMembers(step)) {
       const pending = state.handoffs.get(nonEmptyString(member.reviewer) ?? "");
       const evidence = Array.isArray(member.artifacts) ? member.artifacts : [];
-      if (pending && [...pending].some(([path, value]) => !evidence.includes(path) || !state.artifacts.has(path)
-          || !isDeepStrictEqual(state.artifactValues.get(path), value))) {
+      if (pending && [...pending].some(([path, checksum]) => !evidence.includes(path) || !state.artifacts.has(path)
+          || simulatedArtifactChecksum(state.artifactValues.get(path)) !== checksum)) {
         state.visitedSteps.at(-1)!.outcome = "failed";
         return reviewGroupFailure(step, nonEmptyString(step.id)!, state);
       }
@@ -2967,7 +2960,7 @@ function markArtifactProduced(
   const previouslyHadValue = state.artifactValues.has(artifact);
   const previousValue = state.artifactValues.get(artifact);
   const changed = !existed || existed && !hasValue || previouslyHadValue !== hasValue
-    || hasValue && !isDeepStrictEqual(previousValue, value);
+    || hasValue && simulatedArtifactChecksum(previousValue) !== simulatedArtifactChecksum(value);
   state.artifacts.add(artifact);
   if (hasValue) state.artifactValues.set(artifact, value!);
   else state.artifactValues.delete(artifact);

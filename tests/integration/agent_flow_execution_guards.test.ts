@@ -2390,10 +2390,12 @@ test("rehearsal invalidates approvals when transferred evidence changes", () => 
     { id: "revise", type: "command", command: "true", outputs: ["audit.json"], overwrite: true }, done
   ], { style: "collaborative", collaboration: { enabled: true }, sessions: { author, reader: reviewer } })));
   expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
-  for (const changed of [true, false]) {
-    const sim = simulateAgentFlowWorkflow(workflow, { artifacts: { "audit.json": { v: 1 }, "plan.md": "original" }, steps: {
+  for (const revision of [{ v: 1, x: 2 }, { v: 2, x: 2 }, { x: 2, v: 1 }]) {
+    const original = { v: 1, x: 2 };
+    const changed = JSON.stringify(original) !== JSON.stringify(revision);
+    const sim = simulateAgentFlowWorkflow(workflow, { artifacts: { "audit.json": original, "plan.md": "original" }, steps: {
       check: { outputs: { "decision.json": { status: "approved", decision: "Approved both." } } },
-      revise: { outputs: { "audit.json": { v: changed ? 2 : 1 } } }
+      revise: { outputs: { "audit.json": revision } }
     } });
     expect(sim.status).toBe(changed ? "failed" : "completed");
     expect(sim.availableArtifacts.includes("decision.json")).toBe(!changed);
@@ -2964,4 +2966,75 @@ test("review publication rolls back when transitions run out between members", (
   expect(result.visitedSteps.at(-1)?.id).toBe("left");
   expect(result.availableArtifacts).toEqual(["patch.md"]);
   expect(result.visitedSteps.at(-2)).toMatchObject({ id: "reviews", outcome: "failed" });
+});
+
+test("workspace diff includes a gitlink hidden by submodule ignore settings", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const { deliver } = await import("../../src/runtime/delivery");
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  git("init", "-q");
+  fs.writeFileSync(file("file"), "old\n");
+  fs.writeFileSync(file(".gitmodules"), '[submodule "lib"]\n\tpath = lib\n\turl = ./lib\n');
+  git("add", "file", ".gitmodules");
+  const before = "1".repeat(40);
+  const after = "2".repeat(40);
+  git("update-index", "--add", "--cacheinfo", "160000," + before + ",lib");
+  git("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base");
+  const base = git("rev-parse", "HEAD");
+  git("update-index", "--cacheinfo", "160000," + after + ",lib");
+  fs.writeFileSync(file("file"), "new\n");
+  git("add", "file");
+  const text = git("diff", "--cached", "--binary", "--ignore-submodules=none") + "\n";
+  git("config", "submodule.lib.ignore", "all");
+  fs.writeFileSync(file("check"), '#!/bin/sh\ncat >/dev/null\nprintf \'{"passed":true,"sha":"%s"}\\n\' "$(git rev-parse HEAD)"\n', { mode: 0o700 });
+  try {
+    const result = await deliver({ target: { driver: "workspace", settings: { base_sha: base, message: "test" }, program: file("check") },
+      inputs: [{ path: "change.diff", text, checksum: "test" }], signal: new AbortController().signal,
+      root: cwd, digest: "test", reconcile: false }) as { diff: string };
+    expect(result.diff).toContain("+new");
+    expect(result.diff).toContain("+Subproject commit " + after);
+  } finally {
+    for (const entry of git("worktree", "list", "--porcelain").split("\n")) {
+      if (entry.startsWith("worktree " + os.tmpdir() + "/agent-flow-") && entry.endsWith("/checkout")) {
+        git("worktree", "remove", "--force", entry.slice(9));
+      }
+    }
+  }
+});
+
+function handoffInputs(to: string) {
+  const ask = { id: "ask", type: "input_request", question: "Evidence?", save_as: "patch.md" };
+  return [ask, { id: "pass", type: "handoff", from: "author", to, artifacts: ["patch.md"] },
+    { ...ask, id: "edit", overwrite: true }];
+}
+
+test("parallel review handoffs compare serialized input bytes before the first member", () => {
+  const workflow = reviewCycle("cancel");
+  workflow.steps = [...handoffInputs("right"), workflow.steps[0]!, done];
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const approved = { status: "approved", findings: [] };
+  const result = simulateAgentFlowWorkflow(workflow, { steps: {
+    ask: { input: { a: 1, b: 2 } }, edit: { input: { b: 2, a: 1 } },
+    left: { outputs: { "left.json": approved } }, right: { outputs: { "right.json": approved } }
+  } });
+  expect(result.status).toBe("failed");
+  expect(result.visitedSteps.at(-1)?.id).toBe("reviews");
+});
+
+for (const failed of [false, true]) test("Codex MCP checks handoff before model limits, failed=" + failed, () => {
+  const call = { id: "fetch", type: "mcp_call", via: "codex", session: "agent", server: "sample", tool: "read",
+    arguments: {}, outputs: ["out.json"] };
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { ...call, id: "prior", outputs: ["prior.json"] }, ...handoffInputs("agent"), call, done
+  ], { style: "recovery_pipeline", sessions: { author, agent: { provider: "codex", resume: true } },
+    limits: { max_frontier_calls: 1, max_recovery_cycles: 1 },
+    policies: { recovery_limits: "fail" } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const simulate = (input: string | { a: number; b: number }) => simulateAgentFlowWorkflow(workflow, { steps: {
+    prior: { outputs: { "prior.json": {} } }, ask: { input: { a: 1, b: 2 } }, edit: { input },
+    fetch: failed ? { outcome: "failed" } : { outputs: { "out.json": {} } }
+  } });
+  expect(simulate({ a: 1, b: 2 }).status).toBe("failed");
+  expect(simulate("changed").status).toBe("paused");
+  expect(simulate({ b: 2, a: 1 }).status).toBe("paused");
 });
