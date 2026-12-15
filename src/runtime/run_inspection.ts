@@ -773,7 +773,7 @@ export function inspectionPreview(store: AgentFlowRunStateStore, runId: string, 
   if (!artifact || artifact.checksum !== checksum || !["available", "overwritten"].includes(artifact.status)) return null;
   try {
     const snapshot = store.readArtifactRecordForInspection(artifact, { maxBytes: 128 * 1024 });
-    const raw = new TextDecoder("utf-8", { fatal: true }).decode(snapshot.content);
+    const raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(snapshot.content);
     if (raw.includes("\0") || raw.includes("PRIVATE KEY-----")) return null;
     const text = previewText(store, artifact, raw);
     if (text === null || !previewAllowed(store, artifact, raw, text)) return null;

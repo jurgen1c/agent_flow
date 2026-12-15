@@ -244,7 +244,9 @@ test("communication adapters preserve destinations and never resend on uncertain
   expect(Buffer.from((mail.requests[0]?.body as { raw: string }).raw, "base64url").toString()).toContain(
     "To: recipient@example.invalid"
   );
-  const event = { id: sha, htmlLink: "https://example.invalid/invite" };
+  const event = { id: sha, htmlLink: "https://example.invalid/invite", summary: "Hello", description: "message",
+    start: { dateTime: "2028-02-29T12:00:00Z" }, end: { dateTime: "2028-02-29T13:00:00Z" },
+    attendees: [{ email: "test@example.invalid" }] };
   const calendar = mock(
     "calendar",
     { to: "test@example.invalid", calendar: "team", subject: "Hello", meet: "true", start: "2028-02-29T12:00:00Z", end: "2028-02-29T13:00:00Z" },
@@ -375,4 +377,40 @@ test("Slack requires explicit boolean confirmation", async () => {
     const adapter = mock("slack", { channel: "C1" }, [{ ok, channel: "C1", ts: "111.222" }]);
     await expect(adapter.send()).rejects.toThrow("Message unconfirmed");
   }
+});
+
+test("Calendar binds confirmation and reconciliation to the approved invitation", async () => {
+  const settings = { calendar: "team", subject: "Hello", to: "one@example.invalid, two@example.invalid",
+    start: "2028-02-29T12:00:00Z", end: "2028-02-29T13:00:00Z" };
+  const event = { id: sha, htmlLink: "https://example.invalid/invite", summary: "Hello", description: "message",
+    start: { dateTime: "2028-02-29T06:00:00-06:00" }, end: { dateTime: "2028-02-29T13:00:00.000Z" },
+    attendees: [{ email: "two@example.invalid" }, { email: "ONE@example.invalid", responseStatus: "accepted" }] };
+  for (const reconcile of [false, true]) {
+    expect(await mock("calendar", settings, [event]).send(reconcile)).toMatchObject({ id: sha });
+    for (const edit of [{ summary: "changed" }, { description: "changed" }, { attendees: [] },
+      { attendeesOmitted: true }, { start: event.end }, { end: event.start }, { attendees: [event.attendees[0], event.attendees[0]] }]) {
+      await expect(mock("calendar", settings, [{ ...event, ...edit }]).send(reconcile)).rejects.toThrow();
+    }
+  }
+});
+
+test("HTTP confirmations stop reading oversized streams", async () => {
+  let cancelled = false;
+  let sent = 0;
+  const chunk = new Uint8Array(1024 * 1024).fill(32);
+  const body = new ReadableStream({
+    pull(controller) {
+      if (++sent <= 12) controller.enqueue(chunk);
+      else {
+        controller.enqueue(new TextEncoder().encode('{"id":"sent"}'));
+        controller.close();
+      }
+    },
+    cancel() { cancelled = true; }
+  });
+  const mail = mock("gmail", { to: "a@example.invalid", subject: "Hello" }, [new Response(body)]);
+  await expect(mail.send()).rejects.toThrow(/limit/);
+  expect(cancelled).toBe(true);
+  expect(sent).toBeLessThan(12);
+  expect(mail.count()).toBe(1);
 });

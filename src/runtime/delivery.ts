@@ -2,9 +2,9 @@ import { isDeepStrictEqual } from "node:util";
 import path from "node:path";
 import fs from "node:fs";
 import os from "node:os";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
-import { type Target, program, validateDeliverySettings } from "./integrations";
+import { spawn } from "node:child_process";
+import { MAX_EXTERNAL_EVIDENCE_BYTES } from "./execution_security";
+import { type Target, program, validateDeliverySettings, calendarInstant, MAX_INTEGRATION_RESPONSE_BYTES } from "./integrations";
 import type { AgentFlowRunStateValue } from "./run_state";
 
 interface Delivery {
@@ -41,17 +41,30 @@ export class WorkspaceVerificationFailure extends Error {
 async function workspace(d: Delivery) {
   const base = revision(d.target.settings.base_sha);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-flow-"));
-  const git = async (cwd: string, ...args: string[]) =>
-    (
-      await promisify(execFile)("git", ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", ...args], {
-        cwd,
-        signal: d.signal,
-        timeout: 30000,
-        encoding: "buffer",
-        maxBuffer: 2_097_152,
-        env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null" }
-      })
-    ).stdout;
+  const git = (cwd: string, ...args: string[]) => new Promise<Buffer>((resolve, reject) => {
+    const child = spawn("git", ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", ...args], {
+      cwd, signal: d.signal, timeout: 30000, stdio: ["ignore", "pipe", "ignore"],
+      env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null" }
+    });
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    child.on("error", reject);
+    child.stdout.on("error", reject);
+    child.stdout.on("data", (chunk: Buffer) => {
+      // Drain large diffs for an exact count without buffering the excess.
+      bytes += chunk.length;
+      if (bytes <= MAX_EXTERNAL_EVIDENCE_BYTES) chunks.push(chunk);
+    });
+    child.on("close", code => {
+      if (code !== 0) return reject(new Error("Workspace Git command failed."));
+      if (bytes > MAX_EXTERNAL_EVIDENCE_BYTES) {
+        return reject(new WorkspaceVerificationFailure("Workspace Git output exceeds the 2 MiB limit.", {
+          stage: "oversized", command: args[0]!, tree: cwd, base, bytes, limit: MAX_EXTERNAL_EVIDENCE_BYTES
+        }));
+      }
+      resolve(Buffer.concat(chunks, bytes));
+    });
+  });
   const tree = path.join(dir, "checkout");
   await git(d.root, "worktree", "add", "--detach", tree, base);
   const patch = path.join(dir, "change.patch");
@@ -115,6 +128,33 @@ function encodedSubject(subject: string): string {
   return words.join("\r\n ");
 }
 
+async function responseJson(response: Response) {
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error("Empty service response.");
+  let buffer = Buffer.alloc(4096);
+  let bytes = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > MAX_INTEGRATION_RESPONSE_BYTES) {
+        await reader.cancel();
+        throw new Error("Service response exceeds the 8 MiB limit.");
+      }
+      if (bytes > buffer.length) {
+        const next = Buffer.alloc(Math.min(MAX_INTEGRATION_RESPONSE_BYTES, Math.max(buffer.length * 2, bytes)));
+        buffer.copy(next);
+        buffer = next;
+      }
+      buffer.set(value, bytes - value.byteLength);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, bytes)));
+}
+
 export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
   const { driver, settings: s, endpoint } = d.target;
   const key = (name: string) => required(s[name]);
@@ -136,10 +176,11 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
     };
     if (body !== undefined && suffix !== "/graphql") d.beforeDispatch?.();
     const response = await (d.transport ?? fetch)(url.href, options);
-    if (!response.ok) throw new Error("Service rejected request.");
-    if (response.status === 204) return {};
-    const json = new TextDecoder("utf-8", { fatal: true }).decode(await response.arrayBuffer());
-    return JSON.parse(json);
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error("Service rejected request.");
+    }
+    return response.status === 204 ? {} : responseJson(response);
   };
   validateDeliverySettings(d.target);
   if (d.target.token_env) required(d.token);
@@ -188,6 +229,8 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
     return receipt;
   }
   if (driver === "calendar") {
+    const attendees = key("to").split(",").map(email => ({ email: email.trim() }));
+    const addresses = (list: Array<{ email: string }>) => list.map(item => required(item.email).trim().toLowerCase()).sort();
     const url = "/calendar/v3/calendars/" + encodeURIComponent(key("calendar")) + "/events";
     const result = await request(
       "https://www.googleapis.com",
@@ -200,15 +243,20 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
             description: text,
             start: { dateTime: key("start") },
             end: { dateTime: key("end") },
-            attendees: key("to")
-              .split(",")
-              .map((email) => ({ email: email.trim() })),
+            attendees,
             ...(s.meet === "true" ? {
               conferenceData: { createRequest: { requestId: d.digest, conferenceSolutionKey: { type: "hangoutsMeet" } } }
             } : {})
           }
     );
-    if (result.id !== d.digest || result.status === "cancelled") throw new Error("Event unconfirmed.");
+    if (result.id !== d.digest || result.status === "cancelled" ||
+        result.summary !== s.subject || result.description !== text ||
+        result.attendeesOmitted || !Array.isArray(result.attendees) ||
+        !isDeepStrictEqual(addresses(result.attendees), addresses(attendees)) ||
+        calendarInstant(result.start?.dateTime) !== calendarInstant(s.start) ||
+        calendarInstant(result.end?.dateTime) !== calendarInstant(s.end)) {
+      throw new Error("Event unconfirmed.");
+    }
     const event = { id: d.digest, url: required(result.htmlLink) };
     if (s.meet !== "true") return event;
     const conference = result.conferenceData;

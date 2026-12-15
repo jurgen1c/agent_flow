@@ -56,7 +56,7 @@ export function hash(value: unknown): string {
 export const integrationPin = (targets: Targets) => "v2:" + hash(targets);
 const versionedPin = (pin: unknown) => typeof pin === "string" && pin.startsWith("v2:");
 
-function calendarInstant(value: string | undefined) {
+export function calendarInstant(value: string | undefined) {
   const match = /^(\d{4}-\d\d-\d\d)T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/i.exec(value ?? "");
   const time = Date.parse(value ?? "");
   // Date.parse normalizes invalid days such as February 30.
@@ -181,6 +181,8 @@ export function ready(t: Target, env: Environment) {
   }
 }
 
+export const MAX_INTEGRATION_RESPONSE_BYTES = 8 * 1024 * 1024;
+
 export function program(
   executable: string,
   input: unknown,
@@ -222,7 +224,7 @@ export function program(
     child.stdin.on("error", interrupt);
     child.stdout.on("error", interrupt);
     child.stdout.on("data", (buf: Buffer) => {
-      if ((size += buf.length) > 8_388_608) interrupt();
+      if ((size += buf.length) > MAX_INTEGRATION_RESPONSE_BYTES) interrupt();
       else chunks.push(buf);
     });
     child.on("close", (code) => {

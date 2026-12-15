@@ -1328,11 +1328,11 @@ test("a parallel provider error honors a group pause and publishes only the succ
   expect(store.getArtifact(id, "right.json")).not.toBeNull();
 });
 
-for (const stage of ["apply", "verify", "untracked", "oversized", "encoding"]) test("a known workspace failure settles the receipt at " + stage, async () => {
+for (const stage of ["apply", "verify", "untracked", "oversized", "encoding", "large_diff"]) test("a known workspace failure settles the receipt at " + stage, async () => {
   const { execFileSync } = await import("node:child_process");
   const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
   git("init", "-q");
-  const original = stage === "encoding" ? "old\ncontext\ncafé\n" : "old\n";
+  const original = stage === "large_diff" ? "old\ncontext\n" + "x".repeat(2_097_152) + "\n" : stage === "encoding" ? "old\ncontext\ncafé\n" : "old\n";
   fs.writeFileSync(file("file"), original, "latin1");
   git("add", "file");
   git("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base");
@@ -1356,7 +1356,7 @@ for (const stage of ["apply", "verify", "untracked", "oversized", "encoding"]) t
   const runtime = { config: { configPath } };
   const start = await cli("run", "flow.yml", "--id", id, "--config", configPath, "--live");
   expect(start.code, start.output).toBe(3);
-  const answer = stage === "encoding" ? "--- a/file\n+++ b/file\n@@ -1,2 +1,2 @@\n-old\n+new\n context\n"
+  const answer = stage === "encoding" || stage === "large_diff" ? "--- a/file\n+++ b/file\n@@ -1,2 +1,2 @@\n-old\n+new\n context\n"
     : stage === "apply" ? "invalid patch" : "--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n";
   await executeAgentFlowRunAction(store, id, { action: "provide_input", answer, guard: snapshot().guard }, runtime);
   try {
@@ -1365,8 +1365,9 @@ for (const stage of ["apply", "verify", "untracked", "oversized", "encoding"]) t
     const receipt = store.recentReceipts(id)[0]!;
     expect(receipt.status).toBe("failed");
     const details = JSON.parse(store.receipt(id, receipt.id)!.result!);
-    expect(details.stage).toBe(stage === "untracked" ? "verify" : stage);
-    if (stage === "oversized") {
+    expect(details.stage).toBe(stage === "untracked" ? "verify" : stage === "large_diff" ? "oversized" : stage);
+    if (stage === "oversized" || stage === "large_diff") {
+      expect(details.limit).toBe(2_097_152);
       expect(details.bytes).toBeGreaterThan(2_097_152);
       expect(details.report).toBeUndefined();
     }
@@ -3135,4 +3136,13 @@ test("nested entry paths share reachability through optional loop headers", asyn
   const reached = reachableExecutionSteps(workflow.steps);
   expect(reached.size).toBe(2 * levels + 2);
   expect(reached.has("done")).toBe(true);
+});
+
+test("preview retains the BOM of approved UTF-8 evidence", async () => {
+  const { inspectionPreview } = await import("../../src/runtime/run_inspection");
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([done])));
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  const text = "\uFEFFRésumé";
+  const artifact = store.writeArtifact({ runId: id, id: "doc", path: "doc.md", kind: "fixture", contentType: "text/plain", content: text });
+  expect(inspectionPreview(store, id, "doc.md", artifact.checksum!)).toMatchObject({ text, redacted: false });
 });

@@ -89,7 +89,7 @@ and MCP steps, child workflows, transforms and notification rules.
 | `github.deploy` | Supply the verified staging report. Configure the workflow, ref, environment names and expected revision input. |
 | `slack` | Set the channel ID and optional parent timestamp `thread`. |
 | `gmail` | Set `to` and `subject`. The first artifact is plain text. |
-| `calendar` | Set `calendar`, `to`, `subject`, RFC 3339 `start` and `end` with explicit offsets or `Z`. The end must be later than the start. Set `meet: "true"` for a conference. Invites notify the attendees. |
+| `calendar` | Set `calendar`, `to`, `subject`, RFC 3339 `start` and `end` with explicit offsets or `Z`. The end must be later than the start. Set `meet: "true"` for a conference. Invites notify the attendees. Confirmation checks the subject, agenda, attendees and start and end instants, including during reconciliation. |
 
 Agent Flow rejects Slack messages above [Slack's 40,000-character limit](https://docs.slack.dev/reference/methods/chat.postMessage/)
 before sending. A truncation warning leaves delivery unconfirmed.
@@ -115,7 +115,7 @@ that a release reached the environment.
 
 Programs are trusted code installed by the operator. Use absolute paths outside
 the checkout. Agent Flow launches them without a shell, sends one JSON object
-to stdin and reads one UTF-8 JSON result from stdout. The output limit is 8 MiB and
+to stdin and reads one UTF-8 JSON result from stdout. Installer output and HTTP response bodies are limited to 8 MiB each and
 the timeout is ten minutes. Only PATH and an optional program-specific
 `AGENT_FLOW_CREDENTIAL` are forwarded. Environment filtering alone cannot
 isolate a process. Use a sandbox or container that denies access to host
