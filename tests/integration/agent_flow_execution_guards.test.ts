@@ -2262,3 +2262,74 @@ for (const policy of [undefined, "pause", " pause ", "fail"]) test("review group
     expect(sim.visitedSteps.some(visit => visit.id === "pause" || visit.id === "fail")).toBe(false);
   }
 });
+
+test("preview applies full sensitive path policy to renamed attachments", async () => {
+  const { inspectionPreview } = await import("../../src/runtime/run_inspection");
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([done], { policies: { sensitive_inputs: "allow" } })));
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  const content = "local fixture";
+  const original = store.writeArtifact({ runId: id, id: "source", kind: "fixture", path: ".ssh/config", contentType: "text/plain", content });
+  const copy = store.writeArtifact({ runId: id, id: "copy", kind: "failure_attachment", path: "attachments/config",
+    metadata: { sourcePath: original.declaredPath }, contentType: "text/plain", content });
+  expect(inspectionPreview(store, id, original.declaredPath, original.checksum!)).toBeNull();
+  expect(inspectionPreview(store, id, copy.declaredPath, copy.checksum!)).toBeNull();
+});
+
+test("injected recovery context cannot start a second call after expiry", async () => {
+  const { injectAgentFlowRecoveryContext } = await import("../../src/runtime");
+  fs.writeFileSync(file("prompt.md"), "Repair");
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "repeat", type: "loop", max_duration_seconds: 0.2, max_iterations: 1, body: [
+      { id: "work", type: "command", command: "false", on_failure: {
+        route_to: { session: "fixer", prompt: "prompt.md" },
+        on_remediated: { then: "complete" }, on_unresolved: { then: "fail" } } }
+    ] }
+  ], { style: "recovery_pipeline", sessions: { fixer: { provider: "fixture", resume: true } }, limits: { max_recovery_cycles: 1 } })));
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  let calls = 0;
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", async () => {
+    if (++calls === 1) {
+      injectAgentFlowRecoveryContext(store, id, "fixer", "Additional evidence");
+      await Bun.sleep(250);
+    }
+    return { outputs: {}, metadata: { recovery_status: "remediated" } };
+  });
+  const result = await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers);
+  expect(calls).toBe(1);
+  expect(result).toMatchObject({ status: "failed", timedOut: true });
+  expect(store.listEvents(id).some(event => event.type === "recovery.context.rerun")).toBe(false);
+});
+
+test("a new iteration cannot borrow earlier review visits for a self-route", async () => {
+  const workflow = reviewCycle("revise");
+  const group = workflow.steps[0]!;
+  const decide = { ...gate("again"), options: ["approve", "reject", "cancel"], on_approve: "continue", on_cancel: "reviews", on_reject: "again" };
+  workflow.steps = [{ id: "timer", type: "loop", max_iterations: 2, body: [group, decide] }, done];
+  workflow.collaboration = { enabled: true, max_review_cycles: 3, on_disagreement: { strategy: "fail" } };
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  store.writeArtifact({ id: "patch", runId: id, path: "patch.md", kind: "fixture", contentType: "text/plain", content: "diff" });
+  const sessionProviders = createAgentFlowSessionProviderRegistry().register("fixture", request => ({
+    outputs: { [request.outputs[0]!]: JSON.stringify({ status: "approved", findings: [] }) }
+  }));
+  await executeAgentFlowCommandPipeline(store, id, workflow, undefined, sessionProviders);
+  await executeAgentFlowRunAction(store, id, { action: "approve", guard: snapshot().guard }, { sessionProviders });
+  const result = await executeAgentFlowRunAction(store, id, { action: "reject", guard: snapshot().guard }, { sessionProviders });
+  expect(store.latestStepRecoveryState(id, "reviews")?.attempt).toBe(2);
+  expect(result.message).toContain("max_recovery_cycles");
+  expect(store.latestStepRecoveryState(id, "again")?.attempt).toBe(2);
+});
+
+for (const reachable of [false, true]) test("non-live group isolation follows reachability=" + reachable, async () => {
+  const workflow = reviewCycle("revise");
+  workflow.steps = [{ id: "first", type: "command", command: "echo ran >> trace", then: reachable ? "reviews" : "done" },
+    workflow.steps[0]!, done];
+  workflow.limits = { max_frontier_calls: 2 };
+  Object.assign(workflow.sessions!, { left: { ...reviewer, provider: "codex" } });
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  const execution = executeAgentFlowCommandPipeline(store, id, workflow);
+  if (reachable) await expect(execution).rejects.toThrow(/Guarded models/);
+  else expect((await execution).status).toBe("completed");
+  expect(fs.existsSync(file("trace"))).toBe(!reachable);
+});

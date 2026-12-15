@@ -255,7 +255,8 @@ export function bindIntegrations(
 export function checkBoundaries(
   workflow: AgentFlowWorkflow,
   registry: AgentFlowSessionProviderRegistry,
-  pin: unknown
+  pin: unknown,
+  reachableGroups?: ReadonlySet<string>
 ) {
   const runtime = runtimes.get(registry);
   const live = pin !== undefined;
@@ -313,7 +314,7 @@ export function checkBoundaries(
       for (const field of ["body", "steps", "branches"]) {
         const children = step[field];
         if (!Array.isArray(children)) continue;
-        if (type === "parallel")
+        if (type === "parallel" && (live || !reachableGroups || reachableGroups.has(String(step.id).trim())))
           for (const member of children as AgentFlowWorkflowStep[])
             if (record(member) && String(member.type).trim() === "review") groups.add(String(member.reviewer).trim());
         scan(children as AgentFlowWorkflowStep[], true);

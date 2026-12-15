@@ -1,4 +1,4 @@
-import { secureAgentFlowTextInput } from "./execution_security";
+import { agentFlowPathLooksSensitive, secureAgentFlowTextInput } from "./execution_security";
 import { collectWorkflowSteps } from "./resume_runtime";
 import type { AgentFlowWorkflow } from "./workflow";
 import { lintAgentFlowWorkflow, validateAgentFlowWorkflow } from "./validation";
@@ -732,7 +732,7 @@ function previewAllowed(store: AgentFlowRunStateStore, artifact: AgentFlowArtifa
   for (;;) {
     const path = artifact.declaredPath;
     const key = JSON.stringify([artifact.runId, artifact.id]);
-    if (seen.has(key) || artifact.kind === "input_request" ||
+    if (seen.has(key) || artifact.kind === "input_request" || agentFlowPathLooksSensitive(path) ||
         path.split(/[/.]/).some(agentFlowInputKeyLooksSensitive) ||
         /(?:^|\/)\.env(?:$|\.)|\.(?:pem|key|p12)$/i.test(path)) return false;
     seen.add(key);

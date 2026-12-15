@@ -28,7 +28,7 @@ import {
 } from "./artifact_transform";
 import {
   agentFlowCommandUnsafeReason,
-  executionBlockers,
+  executionPreflight,
   formatAgentFlowWorkflowIssues,
   MAX_AGENT_FLOW_COMMAND_RETRIES,
   MAX_AGENT_FLOW_COMMAND_TIMEOUT_SECONDS,
@@ -469,13 +469,15 @@ export function preflightExecutionBindings(
 ): Record<string, AgentFlowRunStateValue> {
   const bindings: Record<string, AgentFlowRunStateValue> = {};
   const bindingWorkflows = reachableProviderBindingWorkflows(workflow, workflows);
+  const groups = new Map<AgentFlowWorkflow, Set<string>>();
   for (const candidate of bindingWorkflows) {
     const issue = runtimeRecoveryLimitConfigurationIssue(candidate);
     if (issue) throw new AgentFlowRunStateError(
       `Agent Flow run ${run.id} cannot execute invalid recovery limits: ${issue.code} (${issue.path}): ${issue.message}`,
       "AGENT_FLOW_WORKFLOW_INVALID"
     );
-    const blockers = executionBlockers(candidate);
+    const { blockers, reachableGroups } = executionPreflight(candidate);
+    groups.set(candidate, reachableGroups);
     if (blockers.length) throw new AgentFlowRunStateError(blockers.join(" "), "AGENT_FLOW_EXECUTION_UNSUPPORTED");
   }
   for (const bindingWorkflow of bindingWorkflows) {
@@ -508,7 +510,7 @@ export function preflightExecutionBindings(
       "AGENT_FLOW_PROVIDER_CONFIG_DRIFT"
     );
   }
-  for (const candidate of bindingWorkflows) checkBoundaries(candidate, providers, run.context.livePin);
+  for (const candidate of bindingWorkflows) checkBoundaries(candidate, providers, run.context.livePin, groups.get(candidate)!);
   return bindings;
 }
 
@@ -2755,6 +2757,7 @@ function completeReviewDisagreementResolution(
     });
     routingBudget.disagreementRounds.set(stepId, 0);
     routingBudget.attempts.set(stepId, attempt);
+    routingBudget.visits.set(stepId, (routingBudget.visits.get(stepId) ?? 0) + 1);
     checkpointExecutionRouting(store, runId, routingBudget);
   });
 }
@@ -3521,6 +3524,7 @@ function persistWaitingStepResume(
         routingBudget
       };
     }
+    routingBudget.visits.set(waiting.stepId, (routingBudget.visits.get(waiting.stepId) ?? 0) + 1);
     output = { attempt: waiting.attempt, outcome, decidedBy: response.decidedBy?.trim() || "human" };
     selectedTarget = outcome === "fail" ? "fail" : outcome === "cancel" ? "cancel" : undefined;
   } else if (waiting.kind === "manual_gate" || waiting.kind === "approval") {
@@ -4646,14 +4650,11 @@ async function routeAfterFailedStep(
       recoveryRunId = nested.runId;
       message = nested.message;
     } else {
-      const sessionResult = resumingInterruptedRoute
-        ? recoveredRecoverySessionResult(store, runId, stepId, failure.id, target)
-          ?? await executeRecoverySession(
-            store, runId, workflow, stepId, step, failure.id, failure.payloadPath, route, sessionProviders
-          )
-        : await executeRecoverySession(
-          store, runId, workflow, stepId, step, failure.id, failure.payloadPath, route, sessionProviders
-        );
+      const recovered = resumingInterruptedRoute
+        ? recoveredRecoverySessionResult(store, runId, stepId, failure.id, target) : undefined;
+      const sessionResult = recovered ?? await executeRecoverySession(
+        store, runId, workflow, stepId, step, failure.id, failure.payloadPath, route, sessionProviders, deadline
+      );
       status = sessionResult.status;
       message = sessionResult.message;
     }
@@ -4735,6 +4736,7 @@ async function routeAfterFailedStep(
       })
     };
   }
+  if (Date.now() >= deadline) return timeout;
   if (unavailableSessionError !== undefined) {
     const providerMessage = redactAgentFlowSensitiveText(unavailableSessionError.message);
     const attempt = Math.max(1, failure.attempt ?? 1);
@@ -5681,8 +5683,12 @@ async function executeRecoverySession(
   failureId: string,
   failurePath: string | null,
   route: AgentFlowYamlMapping,
-  providers: AgentFlowSessionProviderRegistry
+  providers: AgentFlowSessionProviderRegistry,
+  deadline: number
 ): Promise<{ status: AgentFlowRecoveryStatus; message?: string }> {
+  const assertTimeRemaining = () => {
+    if (Date.now() >= deadline) throw new Error("Recovery session loop deadline expired.");
+  };
   const sessionId = normalizedTarget(route.session)!;
   const session = mapping(workflow.sessions?.[sessionId])!;
   const provider = normalizedTarget(session.provider)!;
@@ -5952,6 +5958,7 @@ async function executeRecoverySession(
   let contextInputWasRedacted = false;
   try {
     while (true) {
+      assertTimeRemaining();
       const activeSession = store.getSession(runId, sessionId)!;
       const activeRevision = recoveryContextRevision(activeSession.state);
       let rerunRevision: number | undefined;
@@ -6002,6 +6009,7 @@ async function executeRecoverySession(
         failureId,
         appliedContextRevision
       );
+      assertTimeRemaining();
       reserveAgentFlowSessionModelCallBudgets(
         store, runId, workflow, recoveryStepId, sessionId, provider, providerDescriptor.kind
       );
@@ -6046,6 +6054,7 @@ async function executeRecoverySession(
             : {})
       }));
       try {
+        assertTimeRemaining();
         response = await invokeAgentFlowSessionProvider(adapter, {
           runId,
           stepId: recoveryStepId,
@@ -7433,7 +7442,7 @@ function advancesBoundedReviewCycle(
   if (sourceReviewIds === undefined || targetReviewIds === undefined) return false;
   return [...sourceReviewIds].some((reviewId) => targetReviewIds.has(reviewId)
     && (target === reviewId
-      || (budget.visits.get(target) ?? 0) < (budget.attempts.get(reviewId) ?? 0)));
+      || (budget.visits.get(target) ?? 0) < (budget.visits.get(reviewId) ?? 0)));
 }
 
 function recoveryInvocationBudgetFailure(

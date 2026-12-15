@@ -3513,8 +3513,14 @@ function buildControlFlowGraph(contexts: StepContext[]): Map<string, string[]> {
 // Consider both condition arms, nested bodies, recovery routes and the continuation
 // behind a successful pause. A jump directly to a branch does not enter its container.
 export function executionBlockers(workflow: AgentFlowWorkflow): string[] {
+  return executionPreflight(workflow).blockers;
+}
+
+export function executionPreflight(workflow: AgentFlowWorkflow) {
   const contexts = collectStepContexts(workflow.steps);
-  if (!contexts.some(({ type }) => type === "parallel" || type === "handoff")) return [];
+  const reachableGroups = new Set<string>();
+  const blockers: string[] = [];
+  if (!contexts.some(({ type }) => type === "parallel" || type === "handoff")) return { blockers, reachableGroups };
   contexts.push(...collectDirectParallelBranchContexts(workflow.steps).filter(entry => entry.type !== undefined));
   const reviewChildren = new Set(contexts.flatMap(({ type, step }) =>
     type === "parallel" && executableReviewGroup(workflow, step)
@@ -3523,7 +3529,6 @@ export function executionBlockers(workflow: AgentFlowWorkflow): string[] {
   const byId = new Map(contexts.map((entry) => [entry.id, entry]));
   const pending = [contexts[0]?.id];
   const visited = new Set<string>();
-  const blockers: string[] = [];
   while (pending.length) {
     const id = pending.pop();
     if (!id || visited.has(id)) continue;
@@ -3531,6 +3536,7 @@ export function executionBlockers(workflow: AgentFlowWorkflow): string[] {
     const context = byId.get(id);
     if (!context) continue;
     const { step, type } = context;
+    if (type === "parallel") reachableGroups.add(id);
     if ((type === "parallel" && !executableReviewGroup(workflow, step)) ||
         (type === "handoff" && (step.output !== undefined || step.outputs !== undefined ||
           !supportedPauseOrFailPolicy(step) || !Array.isArray(step.artifacts) || !step.artifacts.length ||
@@ -3555,7 +3561,7 @@ export function executionBlockers(workflow: AgentFlowWorkflow): string[] {
       pending.push(contexts.find((candidate) => candidate.path === next)?.id);
     }
   }
-  return blockers;
+  return { blockers, reachableGroups };
 }
 
 function controlFlowDominators(contexts: StepContext[]): Map<string, Set<string>> {
