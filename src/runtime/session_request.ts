@@ -32,6 +32,8 @@ import {
 import type { AgentFlowConsultResult } from "./collaboration";
 import {
   createAgentFlowDisagreementPrompt,
+  disagreementReview,
+  isReviewBoundary,
   parseAgentFlowDisagreementResult,
   type AgentFlowDisagreementDecision,
   type AgentFlowDisagreementResult
@@ -703,8 +705,8 @@ async function prepareSessionStep(
   const label = kind === "session_request" ? "Session request" : `${kind[0]!.toUpperCase()}${kind.slice(1)}`;
   const stepId = requiredName(step.id, `${label} step ID`);
   const declaredStep = findWorkflowStep(workflow.steps, stepId);
-  const expectedStepType = kind === "disagreement" ? "review" : kind;
-  if (requiredName(step.type, `${label} ${stepId} type`) !== expectedStepType
+  const matchesKind = kind === "disagreement" ? isReviewBoundary(step) : requiredName(step.type, `${label} ${stepId} type`) === kind;
+  if (!matchesKind
       || !isDeepStrictEqual(run.context.workflow, workflow)
       || declaredStep === undefined || !isDeepStrictEqual(declaredStep, step)) {
     throw new AgentFlowSessionRequestError(
@@ -712,6 +714,8 @@ async function prepareSessionStep(
       "AGENT_FLOW_SESSION_WORKFLOW_MISMATCH"
     );
   }
+  // Only aggregate review evidence after matching the original persisted declaration.
+  if (kind === "disagreement") step = disagreementReview(step);
   store.validateApprovalInvalidationConfiguration(runId);
   const sessionId = requiredName(
     kind === "disagreement" ? options.resolverSessionId

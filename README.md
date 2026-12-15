@@ -101,7 +101,7 @@ Open the private URL printed in your terminal. Keep the server running while you
 
 ![Approval history for the demo with the first developer attempt rejected and the second approved](docs/images/decisions.png)
 
-[Inspector walkthrough](docs/inspector.md) · [Troubleshooting](docs/troubleshooting.md) · [Inspection API](docs/run-inspection-api.md)
+[Input, progress and approval screenshots](docs/inspector.md#what-the-operator-sees) · [Inspector walkthrough](docs/inspector.md) · [Troubleshooting](docs/troubleshooting.md) · [Inspection API](docs/run-inspection-api.md)
 
 ## How the review loop works
 

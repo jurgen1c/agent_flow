@@ -64,6 +64,9 @@ import {
   parseAgentFlowConsultResult
 } from "./collaboration";
 import {
+  canReplaceReviewOutput,
+  disagreementReview,
+  isReviewBoundary,
   collectAgentFlowReviewCyclePathReviewIds,
   collectAgentFlowReviewCycleStepIds,
   defaultAgentFlowDisagreementOutputPath,
@@ -474,9 +477,9 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
   const type = nonEmptyString(step.type) ?? "unknown";
   const priorVisits = state.visits.get(id) ?? 0;
   const stepFixture = state.fixture.steps?.[id] ?? {};
-  if (type === "review" && state.reviewCycleStepIds.has(id)
+  if (state.reviewCycleStepIds.has(id) && isReviewBoundary(step)
       && state.maxReviewCycles !== undefined && priorVisits >= state.maxReviewCycles) {
-    return simulateReviewDisagreement(step, stepFixture, id, state);
+    return simulateReviewDisagreement(disagreementReview(step), stepFixture, id, state);
   }
   if (type !== "approval" && type !== "review" && simulationStepCanMerge(step, state)) {
     const staleApprovalIds = staleSimulationApprovalIds(state);
@@ -901,8 +904,7 @@ function publishSimulationReviewDecision(
 ): boolean {
   const collision = declaredOutputArtifacts(step).find((output) =>
     state.artifacts.has(output)
-    && state.artifactProducers.get(output) !== stepId
-    && step.overwrite !== true
+    && !canReplaceReviewOutput(step, output, state.artifactProducers.get(output))
   );
   if (collision !== undefined) {
     const visit = state.visitedSteps.at(-1);

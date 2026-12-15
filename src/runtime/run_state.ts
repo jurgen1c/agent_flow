@@ -1137,8 +1137,13 @@ export class AgentFlowRunStateStore {
   }
 
   // A request owns its own store connection. Record acceptance in the same
-  // transaction as its first transition, never by observing another executor.
+  // transaction as its first mutation, never by observing another executor.
   actionRequest?: { runId: string; id: string; action: string };
+
+  acceptActionRequest(runId: string) {
+    if (this.actionRequest?.runId === runId && !this.receipt(runId, this.actionRequest.id))
+      this.beginReceipt(runId, this.actionRequest.id, this.actionRequest.action);
+  }
 
   receipt(runId: string, id: string) {
     return this.database.get<{ status: string; result: string | null }>(
@@ -1203,8 +1208,7 @@ export class AgentFlowRunStateStore {
           [input.status, timestamp, timestamp, runId]
         );
       }
-      if (this.actionRequest?.runId === runId && !this.receipt(runId, this.actionRequest.id))
-        this.beginReceipt(runId, this.actionRequest.id, this.actionRequest.action);
+      this.acceptActionRequest(runId);
       this.appendNextEvent(runId, input.event);
       const run = this.requireRun(runId);
       if (manageTransaction) this.database.exec("COMMIT");

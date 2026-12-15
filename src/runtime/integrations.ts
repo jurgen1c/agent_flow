@@ -78,6 +78,7 @@ export function integrationTargets(global: unknown = {}, repo: unknown = {}): Ta
     if (target.driver !== "program" && local && target.token_env)
       throw new Error("Isolated tools cannot receive integration credentials.");
     const required: Partial<Record<Target["driver"], string[]>> = {
+      program: target.settings.environment === undefined ? [] : ["repository", "environment"],
       "jira.create": ["project", "type", "summary"],
       "jira.update": ["issue"],
       "jira.comment": ["issue"],
@@ -205,6 +206,7 @@ export function checkBoundaries(
             !producer ||
             verifier?.driver !== "program" ||
             !verifier.settings.environment ||
+            verifier.settings.repository !== t.settings.repository ||
             verifier.settings.environment !== t.settings.from_environment
           )
             throw new Error("Deployment requires a configured environment verifier receipt.");
@@ -310,9 +312,7 @@ export function describeAction(
   const step = workflow.steps.find(
     (s) => s.type === "external_action" && (s.approval === gate.id || s.staging_consent === gate.id)
   );
-  if (!step) return gate;
-  const { summary } = proposal(store, runId, step, registry);
-  return { ...gate, message: String(gate.message ?? "Approve external action?") + "\n" + summary };
+  return step ? proposal(store, runId, step, registry).summary : undefined;
 }
 
 export class UncertainDelivery extends Error {}

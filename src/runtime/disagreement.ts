@@ -165,6 +165,35 @@ export function parseAgentFlowDisagreementResult(
   return parsed as unknown as AgentFlowDisagreementResult;
 }
 
+export function reviewMembers(step: AgentFlowWorkflowStep): AgentFlowWorkflowStep[] {
+  if (nonEmptyString(step.type) !== "parallel") return [step];
+  const members = step.steps ?? step.branches;
+  return Array.isArray(members) ? members as AgentFlowWorkflowStep[] : [];
+}
+
+export function isReviewBoundary(step: AgentFlowWorkflowStep): boolean {
+  const members = reviewMembers(step);
+  return members.length > 0 && members.every(member => isRecord(member) && nonEmptyString(member.type) === "review");
+}
+
+export function canReplaceReviewOutput(step: AgentFlowWorkflowStep, path: string, producer?: string | null): boolean {
+  return step.overwrite === true || step.id === producer || reviewMembers(step).some(member =>
+    member.id === producer && Array.isArray(member.outputs) && member.outputs.includes(path));
+}
+
+// Resolve the group once, with every review result bound to the same decision.
+export function disagreementReview(step: AgentFlowWorkflowStep): AgentFlowWorkflowStep {
+  if (nonEmptyString(step.type) !== "parallel") return step;
+  const members = reviewMembers(step);
+  return {
+    ...step,
+    reviewer: members.map(member => member.reviewer).join(", "),
+    subject: [...new Set(members.map(member => member.subject))].join(", "),
+    artifacts: [...new Set(members.flatMap(member => member.artifacts as string[]))],
+    outputs: members.flatMap(member => member.outputs as string[])
+  };
+}
+
 export function collectAgentFlowReviewCycleStepIds(steps: AgentFlowWorkflowStep[]): Set<string> {
   const { graph, reviewIds } = collectReviewCycleGraph(steps);
   const cycleIds = new Set<string>();
@@ -238,7 +267,7 @@ function collectReviewCycleGraph(steps: AgentFlowWorkflowStep[]): {
     for (const member of children) graph.set(String(member.id), new Set(after));
   }
   const reviewIds = [...locations]
-    .filter(([, location]) => nonEmptyString(location.steps[location.index]?.type) === "review")
+    .filter(([, location]) => isReviewBoundary(location.steps[location.index]!))
     .map(([id]) => id);
   return { graph, reviewIds };
 }

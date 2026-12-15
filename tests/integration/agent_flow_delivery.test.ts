@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { deliver } from "../../src/runtime/delivery";
 import { integrationTargets, type Target } from "../../src/runtime/integrations";
 
@@ -7,10 +10,11 @@ const base = "a".repeat(40);
 const repository = "example/project";
 
 function mock(driver: Target["driver"], settings: Record<string, string>, replies: unknown[], text = "message") {
-  const requests: Array<{ url: string; method: string; body: unknown }> = [];
+  const requests: Array<{ url: string; method: string; body: unknown; version: string | null }> = [];
   const transport = async (url: string, options: RequestInit) => {
-    requests.push({ url, method: options.method!, body: options.body ? JSON.parse(String(options.body)) : null });
-    return Response.json(replies.shift() ?? {});
+    requests.push({ url, version: new Headers(options.headers).get("X-GitHub-Api-Version"), method: options.method!, body: options.body ? JSON.parse(String(options.body)) : null });
+    const response = replies.shift();
+    return response instanceof Response ? response : Response.json(response ?? {});
   };
   let writes = 0;
   const send = (reconcile = false) =>
@@ -100,11 +104,52 @@ test("deployment requires exact verified revision and explicitly names its desti
   const api = mock(
     "github.deploy",
     settings,
-    [{ sha }, { workflow_run_id: 12, html_url: "https://example.invalid/run" }],
+    [{ sha }, { workflow_run_id: 12, run_url: "https://api.example.invalid/runs/12", html_url: "https://example.invalid/run" }],
     JSON.stringify(evidence)
   );
-  expect(await api.send()).toMatchObject({ id: "12", sha });
-  expect(api.requests[1]?.body).toEqual({ ref: "release", inputs: { environment: "prod", expected_sha: sha } });
+  expect(await api.send()).toEqual({ id: "12", sha, repository, url: "https://example.invalid/run" });
+  expect(api.requests[1]).toEqual({
+    method: "POST", version: "2022-11-28",
+    url: "https://example.invalid/repos/example/project/actions/workflows/release.yml/dispatches",
+    body: { ref: "release", return_run_details: true, inputs: { environment: "prod", expected_sha: sha } }
+  });
+  const empty = mock("github.deploy", settings, [{ sha }, new Response(null, { status: 204 })], JSON.stringify(evidence));
+  await expect(empty.send()).rejects.toThrow("Dispatch unconfirmed");
+  expect(empty.count()).toBe(1);
+});
+
+test("environment checks bind the source and report to the configured repository, including reconciliation", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "verify-repo-"));
+  const program = path.join(root, "verify");
+  const digest = "a".repeat(64);
+  const settings = { environment: "production", repository };
+  const report = { ...settings, sha, health: true, migrations: true, browser: true, id: "1", verified: true };
+  try {
+    for (const reconcile of [false, true]) {
+      const verify = (source: object, proof: object) => {
+        fs.writeFileSync(program, "#!/bin/sh\ncat >/dev/null\necho '" + JSON.stringify(proof) + "'\n", { mode: 0o700 });
+        return deliver({
+          target: { driver: "program", settings, program, reconcile_program: program },
+          root, digest, signal: new AbortController().signal, reconcile,
+          inputs: [{ path: "release.json", text: JSON.stringify(source), checksum: "test" }]
+        });
+      };
+      const source = { sha, repository };
+      const proof = { ...report, ...(reconcile ? { idempotencyKey: digest } : {}) };
+      expect(await verify(source, proof)).toEqual(report);
+      for (const wrong of [undefined, "other/repo"]) {
+        await expect(verify({ ...source, repository: wrong }, proof)).rejects.toThrow();
+        await expect(verify(source, { ...proof, repository: wrong })).rejects.toThrow();
+      }
+      if (reconcile) {
+        await expect(verify(source, report)).rejects.toThrow("Unverified receipt");
+        await expect(verify(source, { ...proof, idempotencyKey: "b".repeat(64) })).rejects.toThrow("Unverified receipt");
+        await expect(verify(source, { ...proof, health: false })).rejects.toThrow("Environment checks incomplete");
+      }
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("communication adapters preserve destinations and never resend on uncertain receipts", async () => {
@@ -147,6 +192,7 @@ test("Jira checks required fields before creation and reads the resulting ticket
 });
 
 test("rejects literal credentials, insecure endpoints and inline repository executables", () => {
+  expect(() => integrationTargets({ bad: { driver: "program", program: "/opt/check", settings: { environment: "prod" } } })).toThrow();
   expect(() => integrationTargets({ bad: { driver: "gmail", token: "secret" } })).toThrow();
   expect(() =>
     integrationTargets({ bad: { driver: "gmail", token_env: "KEY", endpoint: "http://example.invalid" } })

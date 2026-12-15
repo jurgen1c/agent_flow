@@ -149,6 +149,9 @@ import {
 } from "./approval_state";
 import { defaultAgentFlowDecisionRecordPath, executeAgentFlowDecisionRecord } from "./decision_record";
 import {
+  disagreementReview,
+  isReviewBoundary,
+  canReplaceReviewOutput,
   collectAgentFlowReviewCyclePathReviewIds,
   collectAgentFlowReviewCycleStepIds,
   defaultAgentFlowDisagreementOutputPath,
@@ -712,6 +715,7 @@ async function runAgentFlowCommandPipeline(
       throw new AgentFlowRunStateError("Loop requires a body and a positive bound.", "AGENT_FLOW_WORKFLOW_INVALID");
     }
     loops.set(body, location);
+    for (const member of body) stepLocations.get(requiredStepId(member))!.parentLoop = location;
     bodies.set(requiredStepId(step), body);
   }
   validateRuntimeRecoveryTargets(
@@ -829,7 +833,7 @@ async function runAgentFlowCommandPipeline(
     const step = currentSteps[stepIndex]!;
     const stepId = requiredStepId(step);
     let routed: SuccessfulRoute;
-    if (normalizedTarget(step.type) === "review"
+    if (isReviewBoundary(step)
         && (routingBudget.disagreementRounds.get(stepId) ?? 0) > 0
         && !isPersistedDisagreementResolution(recoveredCompletedCursorPayload)) {
       const disagreement = await resolveReviewDisagreement(
@@ -919,20 +923,7 @@ async function runAgentFlowCommandPipeline(
         if (typeof progress?.iteration !== "number" || typeof progress.startedAt !== "number") {
           throw new AgentFlowRunStateError(`Invalid loop checkpoint for ${loopId}.`, "AGENT_FLOW_RESUME_STATE");
         }
-        let deadline = progress.startedAt + Math.min(
-          Number(loop.max_duration_seconds ?? Infinity) * 1000,
-          Number(loop.max_duration_minutes ?? Infinity) * 60000
-        );
-        // Waiting in an inner loop must never extend an enclosing deadline.
-        for (let outer = loops.get(parent.steps); outer; outer = loops.get(outer.steps)) {
-          const enclosing = outer.steps[outer.index]!;
-          const active = store.latestStepRecoveryState(runId, requiredStepId(enclosing));
-          if (active?.status !== "running") break;
-          const started = mapping(active.output)?.startedAt;
-          if (typeof started !== "number") throw new AgentFlowRunStateError("Invalid loop timer.", "AGENT_FLOW_RESUME_STATE");
-          deadline = Math.min(deadline, started + Number(enclosing.max_duration_seconds ?? Infinity) * 1000,
-            started + Number(enclosing.max_duration_minutes ?? Infinity) * 60000);
-        }
+        const deadline = enclosingDeadline(store, runId, parent, progress.startedAt);
         if (stepIndex >= currentSteps.length || Date.now() >= deadline) {
           const route = await advanceLoop(store, runId, workflow, completedSteps, parent, currentSteps,
             stepLocations, routingBudget, frame.attempt, progress.iteration, progress.startedAt, deadline);
@@ -962,7 +953,7 @@ async function runAgentFlowCommandPipeline(
     const recoveryGuard = recoveryGuardFailure(store, runId, workflow, completedSteps, stepId, step, routingBudget);
     if (recoveryGuard !== undefined) return recoveryGuard;
     if (recoveredRetryAttemptIndex === undefined
-        && stepType === "review" && routingBudget.reviewCycleStepIds.has(stepId)
+        && isReviewBoundary(step) && routingBudget.reviewCycleStepIds.has(stepId)
         && routingBudget.maxReviewCycles !== undefined
         && (routingBudget.attempts.get(stepId) ?? 0) >= routingBudget.maxReviewCycles) {
       const disagreement = await resolveReviewDisagreement(
@@ -1108,7 +1099,8 @@ async function runAgentFlowCommandPipeline(
         }, "failed", routingBudget.terminalEffects);
       }
       try {
-        return pauseForInteraction(store, runId, describeAction(store,runId,workflow,step,sessionProviders), "approval", attempt, completedSteps, routingBudget);
+        return pauseForInteraction(store, runId, step, "approval", attempt, completedSteps, routingBudget,
+          describeAction(store, runId, workflow, step, sessionProviders));
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         persistApprovalInteractionFailure(store, runId, stepId, message, attempt);
@@ -1133,9 +1125,6 @@ async function runAgentFlowCommandPipeline(
             if (attempt > (routingBudget.stepAttemptLimits.get(id) ?? Infinity)) throw new Error("Reviewer attempt limit reached for " + id);
             routingBudget.attempts.set(id,attempt);
           }
-          if (routingBudget.maxReviewCycles && members.some(m => routingBudget.reviewCycleStepIds.has(requiredStepId(m))) &&
-              attempt > routingBudget.maxReviewCycles)
-            throw new Error("Review cycle limit reached. Human resolution required.");
           group = await prepareReviewGroup(store, runId, workflow, step, sessionProviders, attempt, () => activeStopStatus(store, runId));
         }
         store.withRunFinalizationTransaction(runId, () => {
@@ -2057,6 +2046,29 @@ type SuccessfulRoute =
 interface RuntimeStepLocation {
   steps: AgentFlowWorkflowStep[];
   index: number;
+  parentLoop?: RuntimeStepLocation;
+}
+
+function enclosingDeadline(
+  store: AgentFlowRunStateStore, runId: string, parent: RuntimeStepLocation, startedAt: number
+): number {
+  const loop = parent.steps[parent.index]!;
+  const deadline = startedAt + Math.min(
+    Number(loop.max_duration_seconds ?? Infinity) * 1000,
+    Number(loop.max_duration_minutes ?? Infinity) * 60000
+  );
+  return Math.min(deadline, activeLoopDeadline(store, runId, parent.parentLoop));
+}
+
+function activeLoopDeadline(
+  store: AgentFlowRunStateStore, runId: string, parent?: RuntimeStepLocation
+): number {
+  if (!parent) return Infinity;
+  const frame = store.latestStepRecoveryState(runId, requiredStepId(parent.steps[parent.index]!));
+  if (frame?.status !== "running") return Infinity;
+  const started = mapping(frame.output)?.startedAt;
+  if (typeof started !== "number") throw new AgentFlowRunStateError("Invalid loop timer.", "AGENT_FLOW_RESUME_STATE");
+  return enclosingDeadline(store, runId, parent, started);
 }
 
 interface SuccessfulRoutingBudget {
@@ -2129,12 +2141,13 @@ async function resolveReviewDisagreement(
   store: AgentFlowRunStateStore,
   runId: string,
   workflow: AgentFlowWorkflow,
-  reviewStep: AgentFlowWorkflowStep,
+  declaredStep: AgentFlowWorkflowStep,
   completedSteps: string[],
   routingBudget: SuccessfulRoutingBudget,
   sessionProviders: AgentFlowSessionProviderRegistry,
   resumePersistedRound = false
 ): Promise<ReviewDisagreementControl> {
+  const reviewStep = disagreementReview(declaredStep);
   const stepId = requiredStepId(reviewStep);
   const reviewer = requiredStaticString(reviewStep.reviewer, `Review ${stepId} reviewer`);
   const subject = requiredStaticString(reviewStep.subject, `Review ${stepId} subject`);
@@ -2300,7 +2313,7 @@ async function resolveReviewDisagreement(
         store,
         runId,
         workflow,
-        reviewStep,
+        declaredStep,
         resolver,
         round,
         outputPath,
@@ -2570,7 +2583,7 @@ function publishReviewDisagreementDecision(
   }
   store.writeArtifactsAtomically(outputs.map((outputPath, index) => {
     const existing = store.getArtifact(runId, outputPath);
-    const mayReplaceExisting = reviewStep.overwrite === true || existing?.producerStepId === stepId;
+    const mayReplaceExisting = canReplaceReviewOutput(reviewStep, outputPath, existing?.producerStepId);
     return {
       id: mayReplaceExisting && existing !== null
         ? existing.id
@@ -2716,15 +2729,18 @@ function pauseForInteraction(
   kind: "approval" | "manual_gate" | "input_request",
   attempt: number,
   completedSteps: string[],
-  routingBudget: SuccessfulRoutingBudget
+  routingBudget: SuccessfulRoutingBudget,
+  actionSummary?: string
 ): AgentFlowCommandPipelineResult {
   const stepId = requiredStepId(step);
   const run = store.getRun(runId)!;
-  const prompt = resolveInteractionPrompt(
-    kind === "manual_gate" ? step.message : kind === "approval" ? step.message ?? `Approve artifacts for step ${stepId}?` : step.question,
+  const defaultApproval = actionSummary === undefined ? `Approve artifacts for step ${stepId}?` : "Approve external action?";
+  const message = resolveInteractionPrompt(
+    kind === "manual_gate" ? step.message : kind === "approval" ? step.message ?? defaultApproval : step.question,
     run.inputs,
     `${kind === "manual_gate" ? "Manual gate message" : kind === "approval" ? "Approval message" : "Input request question"} for step ${stepId}`
   );
+  const prompt = actionSummary === undefined ? message : message + "\n" + actionSummary;
   const validOutcomes = kind === "manual_gate" ? normalizedStringList(step.options) : kind === "approval" ? ["approve", "reject", "cancel"] : [];
   const saveAs = kind === "input_request"
     ? requiredStaticString(step.save_as, `Input request artifact for step ${stepId}`)
@@ -3066,9 +3082,10 @@ function persistWaitingStepResume(
       "AGENT_FLOW_RESUME_STATE"
     );
   }
-  const step = location.steps[location.index]!;
-  const waitingStepType = waiting.kind === "disagreement" ? "review" : waiting.kind;
-  if (waiting.kind !== "provider_session" && normalizedTarget(step.type) !== waitingStepType) {
+  const declared = location.steps[location.index]!;
+  const step = waiting.kind === "disagreement" ? disagreementReview(declared) : declared;
+  if (waiting.kind === "disagreement" ? !isReviewBoundary(declared)
+      : waiting.kind !== "provider_session" && normalizedTarget(step.type) !== waiting.kind) {
     throw new AgentFlowRunStateError(
       `Agent Flow run ${runId} waiting state does not match workflow step ${waiting.stepId}.`,
       "AGENT_FLOW_RESUME_STATE"
@@ -3288,6 +3305,7 @@ function persistWaitingStepResume(
       );
     }
     if (outcome === "pause" || outcome === "paused") {
+      store.acceptActionRequest(runId);
       store.updateRun(runId, { context: store.getRun(runId)!.context });
       store.appendRunEvent(runId, {
         type: "manual_gate.paused",
@@ -6976,7 +6994,13 @@ function routeAfterSuccessfulStep(
   if (target === undefined) {
     return fallthroughAfterStep(store, runId, completedSteps, stepId, currentSteps, stepIndex, budget);
   }
+  // An explicit jump (including a resumed gate) can bypass the normal body boundary.
+  // Return to the expired frame so advanceLoop records the same timeout as fallthrough.
   const nextLocation = stepLocations.get(target);
+  const parent = stepLocations.get(stepId)?.parentLoop;
+  if (parent && (nextLocation || target !== "cancel") && Date.now() >= activeLoopDeadline(store, runId, parent)) {
+    return { steps: currentSteps, nextIndex: currentSteps.length };
+  }
   if (nextLocation !== undefined) {
     const failure = successfulTransitionFailure(store, runId, completedSteps, stepId, target, budget);
     if (failure !== undefined) return { result: failure };

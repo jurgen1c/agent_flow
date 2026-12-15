@@ -4,6 +4,15 @@
 
 Use the inspector to answer three questions. **Where did the workflow stop? What evidence led there? What would my decision do?**
 
+## What the operator sees
+
+These screenshots follow a local example called `picker-release` from a question to a decision. The example uses sample classes and a short delay so you can see the check in progress. Select an image to open it at full size.
+
+| 1. Supply input | 2. Follow progress | 3. Review the result |
+|---|---|---|
+| [![An operator types which classes the picker and reports should include](images/human-input.png)](images/human-input.png) | [![The workflow highlights the running test between two completed steps and a pending approval](images/running.png)](images/running.png) | [![The operator reviews three checks and types a decision note before approving](images/human-approval.png)](images/human-approval.png) |
+| Enter text or JSON and select **Provide input**. | Open **Workflow** to see the active step. **Pause** and **Cancel run** control execution. | Read the evidence and the destination of each choice. Add a **Decision note** and choose an outcome. |
+
 ## Start the offline rehearsal
 
 Use a checkout that includes `examples/workflows/dev-flow.yml`, Node.js 25.9.0 or newer, and Bun. Run from the checkout root. Installing packages may need network access. The rehearsal itself uses local fixture data.

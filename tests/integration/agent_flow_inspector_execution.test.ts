@@ -209,6 +209,27 @@ test("rehearses plan approval, independent reviews, feedback, renewed evidence a
   }
 });
 
+test("a manual gate pause returns a retrievable receipt without changing run status", async () => {
+  await start([{ ...gate, options: ["pause", "approve"] }]);
+  const server = await startAgentFlowRunInspectionApi({ cwd, port: 0 });
+  const headers = { "x-agent-flow-token": server.token, "x-agent-flow-run-id": "ticket", "content-type": "application/json" };
+  const url = server.url + "/api/run/actions";
+  try {
+    const response = await fetch(url, { method: "POST", headers,
+      body: JSON.stringify({ action: "choose", outcome: "pause", guard: snapshot().guard }) });
+    expect(response.status).toBe(200);
+    const result = await response.json();
+    expect(result).toMatchObject({ status: "paused", changed: true });
+    const state = await (await fetch(url, { headers })).json();
+    expect(state.receipts).toContainEqual(expect.objectContaining({
+      id: result.receiptId, status: "completed", action: "choose"
+    }));
+    expect(snapshot().waiting?.stepId).toBe("gate");
+  } finally {
+    await server.close();
+  }
+});
+
 test("acknowledges a durable approval before a long command settles and keeps cancellation available", async () => {
   await start([{ ...gate, options: ["approve", "cancel"] }, command("slow", "sleep 3"), command("next", "echo ran > trace")]);
   const server = await startAgentFlowRunInspectionApi({ cwd, port: 0 });
@@ -239,6 +260,18 @@ test("does not repeat the last successful effect on plain CLI resume", async () 
   const stream = { write: () => true };
   expect(await runCli(["resume", "ticket"], { stdout: stream, stderr: stream }, { cwd })).toBe(0);
   expect(trace()).toEqual(["once"]);
+});
+
+for (const target of ["later", "complete"]) test("expired enclosing loop blocks a gate jump to " + target, async () => {
+  const body = [{ ...gate, options: ["approve", "cancel"], on_approve: target }];
+  const result = await start([{ id: "outer", type: "loop", max_duration_seconds: 0.15,
+    body: target === "later" ? body : [{ id: "inner", type: "loop", max_iterations: 2, body }]
+  }, command("later", "echo escaped > trace")]);
+  expect(result.status).toBe("paused");
+  await Bun.sleep(200);
+  expect((await act("approve")).status).toBe("failed");
+  expect(store.listFailures("ticket").some(failure => failure.classification === "loop_limit")).toBe(true);
+  expect(fs.existsSync(path.join(cwd, "trace"))).toBe(false);
 });
 
 test("stops a polling loop during its interval at the duration bound", async () => {
@@ -298,6 +331,71 @@ for (const broken of [false,true]) test("review group shares verified evidence a
   expect(store.listArtifacts("ticket").length).toBe(broken?1:7);
 });
 
+for (const strategy of ["ask_user", "fail", "arbiter", "arbiter_then_user", "owner_decides"]) {
+  const usesArbiter = strategy === "arbiter" || strategy === "arbiter_then_user";
+  const fallback = strategy === "arbiter_then_user";
+  test("parallel review budget resolves the whole group via " + strategy, async () => {
+    const { createAgentFlowSessionProviderRegistry, validateAgentFlowWorkflow } = await import("../../src/runtime");
+    const names = ["logic", "database"];
+    const session = { provider: "fixture", role: "reviewer", resume: false,
+      authority: { can_approve: true, can_request_changes: true, can_modify_files: false } };
+    const workflow = definition([
+      { id: "reviews", type: "parallel", strategy: "fail_fast", steps: names.map(id => ({
+        id, type: "review", reviewer: id, subject: "author", artifacts: ["patch.md"], outputs: [id + ".json"]
+      })) },
+      { id: "route", type: "condition",
+        if: 'artifacts.logic.status == "approved" && artifacts.database.status == "approved"', then: "complete", else: "reviews" }
+    ], {
+      style: "collaborative", collaboration: { enabled: true, max_review_cycles: 1,
+        on_disagreement: usesArbiter ? { strategy, arbiter: "lead", max_rounds: 1 } : { strategy } },
+      sessions: { logic: session, database: session, author: { ...session, role: "author" }, lead: session }
+    });
+    expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+    const changes = { status: "changes_requested", findings: [{ summary: "Please clarify" }] };
+    const simulation = simulateAgentFlowWorkflow(workflow, {
+      artifacts: { "patch.md": "test" },
+      steps: {
+        logic: { outputs: { "logic.json": changes } },
+        database: { outputs: { "database.json": changes } },
+        reviews: { input: "approve", disagreement: [fallback ? "unresolved" : "approved"] }
+      }
+    });
+    expect(simulation.status).toBe(strategy === "fail" ? "failed" : "completed");
+    createAgentFlowLifecycleRun(store, { id: "ticket", workflow });
+    store.writeArtifact({ id: "patch", runId: "ticket", path: "patch.md", content: "test", contentType: "text/plain", kind: "fixture" });
+    const calls: string[] = [];
+    const providers = createAgentFlowSessionProviderRegistry().register("fixture", request => {
+      calls.push(request.sessionId);
+      const reviewer = names.includes(request.sessionId);
+      if (!reviewer) expect(request.inputs).toHaveLength(3);
+      const resolution = fallback
+        ? { status: "unresolved", rationale: "Needs human judgment." }
+        : { status: "resolved", decision: "approved", rationale: "Reviewed both results." };
+      return { outputs: { [request.outputs[0]!]: JSON.stringify(reviewer ? changes : resolution) } };
+    });
+    const result = await executeAgentFlowCommandPipeline(store, "ticket", workflow, undefined, providers);
+    expect(calls.slice(0, 2).sort()).toEqual(["database", "logic"]);
+    expect(calls.slice(2)).toEqual(usesArbiter ? ["lead"] : strategy === "owner_decides" ? ["author"] : []);
+    if (strategy === "fail") {
+      expect(result.status).toBe("failed");
+      expect(store.listFailures("ticket")[0]?.classification).toBe("collaboration_disagreement");
+      return;
+    }
+    if (strategy === "ask_user" || fallback) {
+      expect(result.status).toBe("paused");
+      expect(snapshot().waiting).toMatchObject({ stepId: "reviews", kind: "disagreement" });
+      store.close();
+      store = await openAgentFlowRunState({ cwd });
+      const action = await executeAgentFlowRunAction(store, "ticket", { action: "approve", guard: snapshot().guard },
+        { sessionProviders: providers });
+      expect(action.status).toBe("completed");
+    } else expect(result.status).toBe("completed");
+    for (const name of names) {
+      expect(JSON.parse(store.readArtifact("ticket", name + ".json").content.toString()).status).toBe("approved");
+    }
+  });
+}
+
 test("handoff delivers declared evidence once and keeps recipient read only",async()=>{
   const {createAgentFlowSessionProviderRegistry}=await import("../../src/runtime");
   fs.writeFileSync(path.join(cwd,"task.md"),"read");
@@ -316,7 +414,7 @@ test("handoff delivers declared evidence once and keeps recipient read only",asy
   expect(seen).toEqual([["patch.md"],[]]);
 });
 
-for (const lost of [true,false]) test("live integration binds approval and executes once, lost receipt=" + lost, async()=>{
+for (const lost of [true, false, "lookup"] as const) test("live integration binds approval and executes once, lost receipt=" + lost, async()=>{
   const workflow=definition([{id:"request",type:"input_request",question:"Message?",save_as:"message.md"},
     {id:"consent",type:"approval",reviewer:"human",artifacts:["message.md"],on_approve:"send",on_reject:"cancel"},
     {id:"send",type:"external_action",integration:"post",approval:"consent",artifacts:["message.md"],output:"receipt.json"}]);
@@ -324,11 +422,21 @@ for (const lost of [true,false]) test("live integration binds approval and execu
   const program=path.join(cwd,"fake");
   fs.writeFileSync(program,'#!/bin/sh\ncat >> trace\necho \'{"id":"1","verified":true}\'\n',{mode:0o700});
   if(lost) fs.writeFileSync(program, `#!/bin/sh
-read line
-echo "$line" >> trace
+read -r line
+printf '%s\\n' "$line" >> trace
 case "$line" in *reconcile*) echo '{"id":"1","verified":true}' ;; *) exit 1 ;; esac
 `);
-  fs.writeFileSync(configPath,JSON.stringify({version:1,integration_targets:{fake:{driver:"program",program,settings:{channel:"team"}}}}));
+  const lookup = path.join(cwd, "lookup.cjs");
+  if (lost === "lookup") fs.writeFileSync(lookup, `#!/usr/bin/env node
+const fs = require("node:fs");
+const request = JSON.parse(fs.readFileSync(0, "utf8"));
+fs.appendFileSync("trace", JSON.stringify(request) + "\\n");
+console.log(JSON.stringify({ id: "1", verified: true, idempotencyKey: request.idempotencyKey }));
+`, { mode: 0o700 });
+  const settings = { channel: "team", fields: JSON.stringify({ priority: { id: "3" } }), literal: "{{ inputs.unknown }}" };
+  fs.writeFileSync(configPath,JSON.stringify({version:1,integration_targets:{fake:{
+    driver:"program", program, settings, ...(lost === "lookup" ? { reconcile_program: lookup } : {})
+  }}}));
   fs.writeFileSync(path.join(cwd,".agent-flow.yml"),JSON.stringify({version:1,integrations:{post:"fake"}}));
   fs.writeFileSync(path.join(cwd,"workflow.yml"),JSON.stringify(workflow));
   const stream={write:()=>true};
@@ -337,7 +445,8 @@ case "$line" in *reconcile*) echo '{"id":"1","verified":true}' ;; *) exit 1 ;; e
   expect(await runCli([...args,"--live"],{stdout:stream,stderr:stream},{cwd})).toBe(3);
   const runtime={config:{configPath}};
   await executeAgentFlowRunAction(store,"ticket",{action:"provide_input",answer:"hello",guard:snapshot().guard},runtime);
-  expect(snapshot().waiting?.prompt).toContain("team");
+  const prompt = snapshot().waiting!.prompt!;
+  expect(JSON.parse(prompt.slice(prompt.indexOf("{"))).destination).toEqual(settings);
   expect(fs.existsSync(path.join(cwd,"trace"))).toBe(false);
   const decision={action:"approve" as const,guard:snapshot().guard};
   let result=await executeAgentFlowRunAction(store,"ticket",decision,runtime);
@@ -350,6 +459,7 @@ case "$line" in *reconcile*) echo '{"id":"1","verified":true}' ;; *) exit 1 ;; e
     expect(trace().map(line=>JSON.parse(line).mode)).toEqual(["execute","reconcile"]);
   }
   expect(result).toMatchObject({status:"completed"});
+  expect(JSON.parse(store.readArtifact("ticket", "receipt.json").content.toString())).toEqual({ id: "1", verified: true });
   await expect(executeAgentFlowRunAction(store,"ticket",decision,runtime)).rejects.toMatchObject({status:409});
   expect(JSON.parse(trace()[0]!).inputs[0].text.trim()).toBe("hello");
   expect(store.recentReceipts("ticket")[0]?.status).toBe("completed");
@@ -368,7 +478,7 @@ test("runs the live template through isolated models, real Git worktree and appr
     fs.mkdirSync(path.dirname(path.join(cwd,file)),{recursive:true});
     fs.copyFileSync(file,path.join(cwd,file));
   }
-  const program=path.join(cwd,"adapter");
+  const program=path.join(cwd,"adapter.cjs");
   fs.writeFileSync(program,`#!/usr/bin/env node
 const req=JSON.parse(require("node:fs").readFileSync(0,"utf8"));
 if(req.mode==="check") console.log(JSON.stringify({passed:true,sha:req.sha}));

@@ -218,6 +218,13 @@ arbiter, fall back from an arbiter to the user, let the reviewed owner decide,
 or fail. Resolution rounds are persisted under unique per-episode paths below
 `disagreements/`, and the run event log records the selected resolution path.
 
+When a parallel review group reaches its limit, the policy runs once for the
+whole group. The resolver sees the shared inputs and every review output.
+An approval or change request updates all review results together before the
+workflow evaluates the next condition. With `owner_decides`, all members must
+name the same `subject`. In a simulation, put the resolution fixture on the
+group ID.
+
 ## Notifications
 
 Workflow completion, failure, pause, human approval waiting, and collaborative

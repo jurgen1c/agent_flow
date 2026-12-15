@@ -109,7 +109,9 @@ credentials, agents, sockets, registries and unintended network destinations.
   adapter must push the checked commit to the configured branch without force,
   read back the remote ref and return its exact `sha`. A signoff or reviewer
   request needs its own approval and program.
-- **Environment verification** uses a program with `settings.environment`.
+- **Environment verification** uses a program with `settings.repository` and
+  `settings.environment`. The repository must match both the source receipt
+  and the verifier's report, including during reconciliation.
   Follow the matching merge or dispatch through any infrastructure change.
   Verify the deployed revision, migrations, health and browser smoke tests
   with dedicated accounts. Return the exact `repository`, `environment`,
@@ -124,6 +126,8 @@ before upgrading. An uncertain effect is never automatically resent.
 **Reconcile delivery** resumes the lookup using the original evidence.
 Programs receive `reconcile`, and Calendar looks up the deterministic event ID.
 For other services configure a read-only `reconcile_program` before starting.
-Return a verified receipt including the original `idempotencyKey`. Without
+Return a verified receipt including the original `idempotencyKey`. Agent Flow
+checks that key against the approved operation and removes it before storing
+the receipt. The other fields still go through sensitive-data checks. Without
 proof the run remains paused. Cancel and investigate at the destination if
 no safe lookup exists. Cancelling cannot undo an already dispatched effect.

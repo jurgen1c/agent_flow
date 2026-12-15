@@ -83,30 +83,24 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
       redirect: "error",
       signal: d.signal,
       method,
-      headers: { authorization: "Bearer " + required(d.token), "content-type": "application/json" },
+      headers: {
+        authorization: "Bearer " + required(d.token),
+        "content-type": "application/json",
+        ...(driver === "github.deploy" ? { "X-GitHub-Api-Version": "2022-11-28" } : {})
+      },
       body: body === undefined ? undefined : JSON.stringify(body)
     });
     if (!response.ok) throw new Error("Service rejected request.");
     return response.status === 204 ? {} : await response.json();
   };
-  if (d.reconcile && d.target.reconcile_program) {
-    const proof = JSON.parse(
-      await program(
-        d.target.reconcile_program,
-        { mode: "reconcile", idempotencyKey: d.digest, inputs: d.inputs, settings: s },
-        d.root,
-        d.signal,
-        d.token
-      )
-    );
-    required(proof.id);
-    if (proof.verified !== true || proof.idempotencyKey !== d.digest) throw new Error("Unverified receipt.");
-    return proof;
-  }
-  if (driver === "program") {
+  const lookup = d.reconcile && d.target.reconcile_program;
+  if (lookup || driver === "program") {
+    const environment = driver === "program" && s.environment !== undefined;
+    const source = environment ? data() : undefined;
+    if (environment && source.repository !== key("repository")) throw new Error("Wrong source repository.");
     if (!d.reconcile) d.beforeDispatch?.();
     const raw = await program(
-      d.target.program!,
+      lookup || d.target.program!,
       { mode: d.reconcile ? "reconcile" : "execute", idempotencyKey: d.digest, inputs: d.inputs, settings: s },
       d.root,
       d.signal,
@@ -115,14 +109,18 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
     const receipt = JSON.parse(raw);
     required(receipt.id);
     if (receipt.verified !== true) throw new Error("Unverified operation.");
-    if (s.environment) {
-      if (
-        receipt.environment !== s.environment ||
-        receipt.sha !== revision(data().sha) ||
-        !["health", "migrations", "browser"].every((k) => receipt[k] === true)
-      )
-        throw new Error("Environment checks incomplete.");
+    if (lookup || Object.hasOwn(receipt, "idempotencyKey")) {
+      if (receipt.idempotencyKey !== d.digest || !/^[a-f0-9]{64}$/.test(d.digest))
+        throw new Error("Unverified receipt.");
+      // The correlation key is proof for this lookup, not part of the persisted payload.
+      delete receipt.idempotencyKey;
     }
+    if (environment && (
+      receipt.repository !== source.repository ||
+      receipt.environment !== key("environment") ||
+      receipt.sha !== revision(source.sha) ||
+      !["health", "migrations", "browser"].every((k) => receipt[k] === true)
+    )) throw new Error("Environment checks incomplete.");
     return receipt;
   }
   if (driver === "calendar") {
@@ -278,6 +276,7 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
     throw new Error("Release ref moved.");
   const run = await github(prefix + "/actions/workflows/" + encodeURIComponent(key("workflow")) + "/dispatches", {
     ref,
+    return_run_details: true,
     inputs: { environment: key("environment"), [key("revision_input")]: sha }
   });
   if (!run.workflow_run_id) throw new Error("Dispatch unconfirmed.");

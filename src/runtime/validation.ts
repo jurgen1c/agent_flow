@@ -35,6 +35,8 @@ import { defaultAgentFlowApprovalOutputPath } from "./approval";
 import { defaultAgentFlowDecisionRecordPath } from "./decision_record";
 import {
   AgentFlowDisagreementError,
+  isReviewBoundary,
+  reviewMembers,
   collectAgentFlowReviewCycleStepIds,
   defaultAgentFlowDisagreementOutputPath,
   parseAgentFlowDisagreementPolicy
@@ -1675,7 +1677,7 @@ function validateControlFlowCycles(
   const graph = buildControlFlowGraph(contexts);
   const cyclicContexts = contexts.filter((context) => context.id !== undefined && nodeParticipatesInCycle(context.id, graph));
   const components = cyclicComponents(cyclicContexts, graph).filter((component) =>
-    !(workflow.style === "collaborative" && component.some((context) => context.type === "review"))
+    !(workflow.style === "collaborative" && component.some((context) => isReviewBoundary(context.step)))
   );
 
   const limits = isRecord(workflow.limits) ? workflow.limits : undefined;
@@ -2966,6 +2968,14 @@ function validateCollaborativeReviewBounds(
     return;
   }
   if (policy.strategy !== "owner_decides") return;
+  for (const context of contexts) {
+    if (context.type !== "parallel" || !context.id || !cyclicReviewIds.has(context.id)) continue;
+    const owners = new Set(reviewMembers(context.step).map(member => nonEmptyString(member.subject)));
+    if (owners.size !== 1) {
+      addStepIssue(errors, context, "workflow.collaboration.on_disagreement.owner.ambiguous", "subject",
+        "Parallel reviews with owner_decides must name the same subject.");
+    }
+  }
   for (const context of cyclicReviews) {
     const ownerId = nonEmptyString(context.step.subject);
     const owner = ownerId === undefined ? undefined : workflow.sessions?.[ownerId];
