@@ -2485,7 +2485,7 @@ export async function prepareReviewGroup(
   const members = (group.steps ?? group.branches) as AgentFlowWorkflowStep[];
   const parentStepId = requiredName(group.id, "Review group ID");
   const evidence = (members[0]!.artifacts as string[]).map(path => ({
-    path, checksum: store.readArtifact(runId, path).artifact.checksum
+    path, checksum: readAgentFlowSessionInput(store, runId, parentStepId, path).checksum
   }));
   // Validate every transfer against the shared snapshot before any paid call.
   const checksums = new Map(evidence.map(item => [item.path, item.checksum]));
@@ -2500,7 +2500,7 @@ export async function prepareReviewGroup(
     const lost = store.runLockInterruption();
     if (lost) throw lost;
     if (stopStatus() || evidence.some(item =>
-      !item.checksum || store.readArtifact(runId, item.path).artifact.checksum !== item.checksum
+      !item.checksum || readAgentFlowSessionInput(store, runId, parentStepId, item.path).checksum !== item.checksum
     )) throw new Error("Review interrupted or evidence changed.");
   };
   const publishers: Array<() => AgentFlowSessionRequestExecutionResult> = [];

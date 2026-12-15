@@ -352,7 +352,8 @@ for (const strategy of ["ask_user", "fail", "arbiter", "arbiter_then_user", "own
       authority: { can_approve: true, can_request_changes: true, can_modify_files: false } };
     const workflow = definition([
       { id: "reviews", type: "parallel", strategy: "fail_fast", steps: names.map(id => ({
-        id, type: "review", reviewer: id, subject: "author", artifacts: ["patch.md"], outputs: [id + ".json"]
+        id, type: "review", reviewer: id, subject: strategy === "owner_decides" && id === "logic" ? " author " : "author",
+        artifacts: ["patch.md"], outputs: [id + ".json"]
       })) },
       { id: "route", type: "condition",
         if: 'artifacts.logic.status == "approved" && artifacts.database.status == "approved"', then: "complete", else: "reviews" }

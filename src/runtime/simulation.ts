@@ -149,6 +149,8 @@ export type AgentFlowSimulationFixtureParseResult =
   | { ok: false; error: string };
 
 interface SimulationState {
+  elapsedMs: number;
+  loopDeadlineMs: number;
   workflow: AgentFlowWorkflow;
   workflowStyle: AgentFlowWorkflow["style"];
   fixture: AgentFlowSimulationFixture;
@@ -282,6 +284,8 @@ export function simulateAgentFlowWorkflow(
 ): AgentFlowSimulationResult {
   const fixtureArtifacts = canonicalFixtureArtifacts(fixture.artifacts ?? {});
   const state: SimulationState = {
+    elapsedMs: 0,
+    loopDeadlineMs: Infinity,
     workflow,
     workflowStyle: workflow.style,
     fixture,
@@ -1864,9 +1868,13 @@ function loopControl(
   const interval = Number(step.every_seconds ?? 0) * 1000;
   const duration = Math.min(Number(step.max_duration_seconds ?? Infinity) * 1000,
     Number(step.max_duration_minutes ?? Infinity) * 60_000);
+  const enclosingDeadline = state.loopDeadlineMs;
+  const deadline = Math.min(enclosingDeadline, state.elapsedMs + duration);
   for (let iteration = 0; iteration < iterations; iteration += 1) {
-    // Body execution time is unknown, but each preceding interval is mandatory.
-    if (iteration * interval >= duration) {
+    // Every enclosing loop shares the same minimum elapsed time. Only
+    // mandatory waits advance this clock, never guessed execution times.
+    if (iteration > 0) state.elapsedMs += interval;
+    if (state.elapsedMs >= deadline) {
       state.terminalStates.push({ stepId: id, status: "max_duration" });
       return { kind: "terminal", status: "timed_out" };
     }
@@ -1876,7 +1884,9 @@ function loopControl(
       const guardControl = simulationRecoveryGuard(step, id, state);
       if (guardControl !== undefined) return guardControl;
     }
+    state.loopDeadlineMs = deadline;
     const control = runSequence(body, state, true);
+    state.loopDeadlineMs = enclosingDeadline;
     if (control.kind === "break_loop") continue;
     if (control.kind !== "done") return control;
   }

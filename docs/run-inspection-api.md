@@ -123,7 +123,11 @@ the transaction that accepted this request. GET on the actions endpoint
 includes the 20 most recent receipts. Their status is `running`, `completed`,
 `failed`, or `uncertain`. An inspector request can finish while a separate
 external effect still needs reconciliation. External receipt IDs start
-with `external:`. Inspect the step output for the service response.
+with `external:`. Open the Steps tab to find the declared receipt artifact.
+When the action omits `output`, its step details include `service` with the
+available `id`, `url`, `meetUrl`, `channel`, `sha`, `repository`, and
+`environment` strings up to 2,048 bytes each. Declare an output artifact
+when you need the full response.
 Follow the overview and events for the eventual outcome. The server owns
 the executor until it settles. Fast and synchronous actions return 200
 with the result.

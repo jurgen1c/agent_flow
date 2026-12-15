@@ -187,8 +187,8 @@ export function disagreementReview(step: AgentFlowWorkflowStep): AgentFlowWorkfl
   const members = reviewMembers(step);
   return {
     ...step,
-    reviewer: members.map(member => member.reviewer).join(", "),
-    subject: [...new Set(members.map(member => member.subject))].join(", "),
+    reviewer: members.map(member => nonEmptyString(member.reviewer)).join(", "),
+    subject: [...new Set(members.map(member => nonEmptyString(member.subject)))].join(", "),
     artifacts: [...new Set(members.flatMap(member => member.artifacts as string[]))],
     outputs: members.flatMap(member => member.outputs as string[])
   };

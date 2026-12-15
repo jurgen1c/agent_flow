@@ -70,14 +70,14 @@ test("an isolated provider cannot change or become native at a non-live approval
   expect((await approve()).status).toBe("completed");
 });
 
-function delivery(evidence: string, mode = "deny", program = "cat >> trace; echo '{\"verified\":true,\"id\":\"one\"}'", repeat = false, overwrite = false) {
+function delivery(evidence: string, mode = "deny", program = "cat >> trace; echo '{\"verified\":true,\"id\":\"one\"}'", repeat = false, overwrite = false, output: string | null = "sent.json") {
   fs.writeFileSync(file("post"), "#!/bin/sh\n" + program + "\n", { mode: 0o700 });
   write(".agent-flow.yml", { version: 1, integrations: { send: "adapter" } });
   write("installer.yml", { version: 1, integration_targets: { adapter: { driver: "program", program: file("post") } } });
   write("flow.yml", definition([
     { id: "ask", type: "input_request", question: "Message?", save_as: evidence },
     { id: "consent", type: "approval", reviewer: "human", artifacts: [evidence], on_approve: "send" },
-    { id: "send", type: "external_action", integration: "send", artifacts: [evidence], approval: "consent", output: "sent.json", overwrite,
+    { id: "send", type: "external_action", integration: "send", artifacts: [evidence], approval: "consent", ...(output ? { output } : {}), overwrite,
       ...(repeat ? { then: "consent" } : {}) }
   ], { policies: { sensitive_inputs: mode }, ...(repeat ? { style: "recovery_pipeline", limits: { max_recovery_cycles: 2, max_step_attempts: { send: 2 } } }
     : { limits: { max_step_attempts: { send: 1 } } }) }));
@@ -2103,3 +2103,51 @@ for (const bound of [{ max_duration_seconds: 1 }, { max_duration_minutes: 0.5 }]
     expect(result.terminalStates).toContainEqual({ stepId: "repeat", status: "max_duration" });
   });
 }
+
+for (const handoff of [true, false]) test("all shared evidence reads are bounded, handoff=" + handoff, async () => {
+  const workflow = reviewCycle("cancel");
+  workflow.steps = [handoff
+    ? { id: "pass", type: "handoff", from: "author", to: "left", artifacts: ["patch.md"] }
+    : workflow.steps[0]!];
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  store.writeArtifact({ id: "patch", runId: id, path: "patch.md", kind: "fixture", contentType: "text/plain", content: "small" });
+  const read = store.readArtifact.bind(store);
+  const bounds: (number | undefined)[] = [];
+  store.readArtifact = (run, name, options) => {
+    if (name === "patch.md") bounds.push(options?.maxBytes);
+    return read(run, name, options);
+  };
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", request => ({
+    outputs: { [request.outputs[0]!]: JSON.stringify({ status: "approved", findings: [] }) }
+  }));
+  expect((await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers)).status).toBe("completed");
+  expect(bounds.length).toBeGreaterThan(0);
+  expect(new Set(bounds)).toEqual(new Set([10 * 1024 * 1024]));
+});
+
+for (const passes of [1, 2]) test("nested simulated waits consume enclosing deadlines, passes=" + passes, () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "outer", type: "loop", max_iterations: passes, max_duration_seconds: passes === 1 ? 1 : 4, body: [
+      { id: "inner", type: "loop", every_seconds: 2, max_iterations: 2, body: [{ id: "run", type: "command", command: "true" }] }
+    ] }, done
+  ])));
+  const result = simulateAgentFlowWorkflow(workflow, {});
+  expect(result.status).toBe("timed_out");
+  expect(result.visitedSteps.filter(s => s.id === "run")).toHaveLength(2 * passes - 1);
+  expect(result.visitedSteps.some(s => s.id === "done")).toBe(false);
+});
+
+test("inspector shows confirmed service identifiers without a receipt artifact", async () => {
+  const { buildAgentFlowRunInspectionPage } = await import("../../src/runtime");
+  const service = { id: "ABC-42", url: "https://example.org/item", meetUrl: "https://example.org/meet" };
+  write("proof.json", { ...service, verified: true, report: "x".repeat(65536), channel: "x".repeat(65536) });
+  expect((await delivery("message.md", "deny", "cat >> trace; cat proof.json", false, false, null)).code).toBe(3);
+  const runtime = { config: { configPath: file("installer.yml") } };
+  await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "provide_input", answer: "hello" }, runtime);
+  expect((await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "approve" }, runtime)).status).toBe("completed");
+  const page = buildAgentFlowRunInspectionPage(store, id, "steps", 0, 10);
+  expect(page.items).toContainEqual(expect.objectContaining({ stepId: "send", output: expect.objectContaining({ service }) }));
+  expect(JSON.stringify(page.items).length).toBeLessThan(10000);
+  const event = store.listEvents(id).find(event => event.type === "step.completed" && event.stepId === "send");
+  expect(event?.payload).not.toHaveProperty("service");
+});

@@ -1225,7 +1225,7 @@ async function runAgentFlowCommandPipeline(
             if (!from || !to || from === to) throw new Error("Handoffs require distinct sessions.");
             if (Object.hasOwn(handoffs, to)) throw new Error("Recipient has an unconsumed handoff.");
             result = { from, to, evidence: (step.artifacts as string[]).map(path =>
-              ({ path, checksum: store.readArtifact(runId, path).artifact.checksum })) };
+              ({ path, checksum: readAgentFlowSessionInput(store, runId, stepId, path).checksum })) };
             store.updateRun(runId, { context: { ...context, handoffs: { ...handoffs, [to]: result } as AgentFlowRunStateValue } });
           }
           // The ledger and optional artifact retain the full response. Timeline
@@ -1233,7 +1233,9 @@ async function runAgentFlowCommandPipeline(
           const output: AgentFlowRunStateValue = delivery && operation
             ? { attempt, receiptId: operation.key, status: "completed", ...(typeof step.output === "string" ? { artifact: step.output } : {}) }
             : { attempt, result };
-          store.upsertStep({ ...record, status: "completed", output });
+          const details = delivery && typeof step.output !== "string"
+            ? { ...output, service: serviceIdentifiers(result) } : output;
+          store.upsertStep({ ...record, status: "completed", output: details });
           store.appendRunEvent(runId, { type: "step.completed", stepId, payload: output });
         });
       } catch (error) {
@@ -7548,6 +7550,18 @@ function createSuccessfulRoutingBudget(
     disagreementRounds: new Map(),
     attempts: new Map(Object.entries(initialAttempts))
   };
+}
+
+// Project the screened receipt into step details without exposing arbitrary
+// installer output in the inspector or duplicating it in the timeline.
+function serviceIdentifiers(result: AgentFlowRunStateValue): Record<string, string> {
+  const receipt = mapping(result);
+  const service: Record<string, string> = {};
+  for (const field of ["id", "url", "meetUrl", "channel", "sha", "repository", "environment"]) {
+    const value = receipt?.[field];
+    if (typeof value === "string" && Buffer.byteLength(value) <= 2048) service[field] = value;
+  }
+  return service;
 }
 
 function interruptedWorkflowChild(store: AgentFlowRunStateStore, runId: string, stepId: string) {
