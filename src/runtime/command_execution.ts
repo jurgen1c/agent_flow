@@ -3590,13 +3590,17 @@ function persistWaitingStepResume(
         : undefined;
       // Verify the replacement before retiring a stale request, including
       // direct CLI resumes and evidence changes since the inspector snapshot.
-      const currentEvidence = waiting.evidence!.map(({ path }) => {
+      const verifyDependency = (path: string) => {
         const artifact = store.readArtifactForInspection(runId, path).artifact;
         if (artifact.checksum === null) throw new AgentFlowRunStateError(
           `Artifact ${path} does not have a persisted checksum.`, "AGENT_FLOW_ARTIFACT_UNAVAILABLE"
         );
         return { path: artifact.declaredPath, checksum: artifact.checksum };
-      });
+      };
+      const currentEvidence = waiting.evidence!.map(({ path }) => verifyDependency(path));
+      for (const path of store.approvalInvalidationPaths(runId, waiting.stepId)) {
+        if (!currentEvidence.some(entry => entry.path === path)) verifyDependency(path);
+      }
       if (evidenceChange !== undefined || !isDeepStrictEqual(currentEvidence, waiting.evidence)) {
         const message = evidenceChange ?? "evidence changed while the run was paused";
         store.withRunFinalizationTransaction(runId, () => {

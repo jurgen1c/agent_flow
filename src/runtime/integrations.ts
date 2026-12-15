@@ -307,7 +307,7 @@ export function checkBoundaries(
           gate.type !== "approval" ||
           gate.reviewer !== "human" ||
           stepRef(gate.on_approve) !== stepRef(step.id) ||
-          steps.filter((s) => s.type === "external_action" && s.approval === gate.id).length !== 1 ||
+          steps.filter((s) => s.type === "external_action" && stepRef(s.approval) === stepRef(gate.id)).length !== 1 ||
           !Array.isArray(gate.artifacts) ||
           JSON.stringify(gate.artifacts) !== JSON.stringify(step.artifacts)
         )

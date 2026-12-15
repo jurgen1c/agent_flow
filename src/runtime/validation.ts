@@ -3458,6 +3458,8 @@ function outputField(step: AgentFlowWorkflowStep): string {
 }
 
 function directTargets(step: AgentFlowWorkflowStep): string[] {
+  // A result returns metadata to its caller, never a local jump.
+  if (nonEmptyString(step.type) === "result") return [];
   if (nonEmptyString(step.type) === "manual_gate") return manualGateRoutes(step).filter(Boolean);
   // Direct failure policies are never named routes, even when a step
   // shares the policy's name. Recovery handlers resolve named routes first.

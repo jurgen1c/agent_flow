@@ -62,7 +62,14 @@ test("merge requires current head, base, review, resolved conversations and succ
     expect(api.requests).toHaveLength(0);
     expect(api.count()).toBe(0);
   }
+  const unconfirmed = mock("github.merge", { repository, base: "release", method: "squash" },
+    [{ data: { repository: { pullRequest: pr } } }, { merged: "false", sha: base }],
+    JSON.stringify({ repository, id: "1", sha, base }));
+  await expect(unconfirmed.send()).rejects.toThrow("Merge unconfirmed");
   for (const change of [
+    { isDraft: undefined },
+    { reviewThreads: { nodes: [], pageInfo: {} } },
+    { reviewThreads: { nodes: [{ isResolved: "false" }], pageInfo: { hasNextPage: false } } },
     { headRefOid: base },
     { baseRefOid: sha },
     { reviewDecision: "REVIEW_REQUIRED" },

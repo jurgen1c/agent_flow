@@ -304,6 +304,7 @@ function collectReviewCycleGraph(steps: AgentFlowWorkflowStep[]): {
   for (const [id, location] of locations) {
     const step = location.steps[location.index]!;
     const type = nonEmptyString(step.type);
+    if (type === "result") continue;
     const targets = type === "manual_gate" ? manualGateRoutes(step)
       : type === "approval" ? approvalRoutes(step)
       : [step.then, step.goto, step.else, step.on_approve, step.on_reject, step.on_cancel];
@@ -337,7 +338,7 @@ function collectReviewCycleGraph(steps: AgentFlowWorkflowStep[]): {
         ? !approvalCanFallThrough(step, locations)
         : hasStaticSuccessTarget(step.then, locations) || hasStaticSuccessTarget(step.goto, locations);
     const resumesAtSibling = !locations.has("pause") && targets.some(target => nonEmptyString(target) === "pause");
-    const canAdvance = type !== "result" && (!hasExplicitSuccess || resumesAtSibling || failureContinues);
+    const canAdvance = !hasExplicitSuccess || resumesAtSibling || failureContinues;
     const next = canAdvance ? nonEmptyString(location.steps[location.index + 1]?.id) : undefined;
     if (next !== undefined && locations.has(next)) graph.get(id)!.add(next);
     if (canAdvance) fallsThrough.add(id);

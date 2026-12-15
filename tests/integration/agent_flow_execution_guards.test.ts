@@ -8,7 +8,7 @@ import { externalOperation } from "../../src/runtime/integrations";
 import { runCli } from "../../src/cli/router";
 import {
   buildAgentFlowRunActionSnapshot, buildAgentFlowWorkflowGraph, createAgentFlowLifecycleRun, createAgentFlowSessionProviderRegistry,
-  executeAgentFlowCommandPipeline, executeAgentFlowRunAction, openAgentFlowRunState,
+  executeAgentFlowCommandPipeline, resumeAgentFlowCommandPipeline, executeAgentFlowRunAction, openAgentFlowRunState,
   parseAgentFlowWorkflowOrThrow, simulateAgentFlowWorkflow, validateAgentFlowWorkflow,
   createAgentFlowWorkflowRegistry, startAgentFlowRunInspectionApi, type AgentFlowRunStateStore
 } from "../../src/runtime";
@@ -987,13 +987,20 @@ test("async child approvals acknowledge the parent receipt while the child runs"
   }
 });
 
-test("queued reviewers recheck budget guards before consuming their attempt", async () => {
+for (const remaining of [1, 2]) test("queued reviewers recheck budget guards, remaining=" + remaining, async () => {
   const workflow = reviewCycle("cancel");
   workflow.style = "recovery_pipeline";
   workflow.limits = { max_model_calls: 2 };
   workflow.steps = [workflow.steps[0]!];
   workflow.steps[0]!.max_concurrency = 1;
-  Object.assign((workflow.steps[0]!.steps as object[])[1]!, { short_circuit_if: ["budget.model_calls_remaining == 1"] });
+  Object.assign((workflow.steps[0]!.steps as object[])[1]!, { short_circuit_if: ["budget.model_calls_remaining == " + remaining] });
+  const approved = { status: "approved", findings: [] };
+  const sim = simulateAgentFlowWorkflow(workflow, { artifacts: { "patch.md": "diff" }, steps: {
+    left: { outputs: { "left.json": approved } }, right: { outputs: { "right.json": approved } }
+  } });
+  expect(sim.status).toBe("paused");
+  expect(sim.visitedSteps.some(step => step.id === "left")).toBe(remaining === 1);
+  expect(sim.availableArtifacts).not.toContain("left.json");
   expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
   createAgentFlowLifecycleRun(store, { id, workflow });
   store.writeArtifact({ id: "patch", runId: id, path: "patch.md", kind: "fixture", contentType: "text/plain", content: "diff" });
@@ -1003,7 +1010,7 @@ test("queued reviewers recheck budget guards before consuming their attempt", as
     return { outputs: { [request.outputs[0]!]: JSON.stringify({ status: "approved", findings: [] }) } };
   });
   const result = await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers);
-  expect(calls).toEqual(["left"]);
+  expect(calls).toEqual(remaining === 1 ? ["left"] : []);
   expect(result.status).toBe("paused");
   expect(store.getRun(id)?.currentStepId).toBe("reviews");
   expect(store.consumedAttempts(id).right).toBeUndefined();
@@ -1127,12 +1134,15 @@ for (const overwrite of [true, false]) test("simulation refuses unrelated receip
   expect(result.visitedSteps.map(step => step.id)).not.toContain("done");
 });
 
-for (const issue of ["missing", "modified"]) test("stale approval survives " + issue + " replacement evidence", async () => {
+for (const watched of [false, true])
+for (const issue of ["missing", "modified"]) test("stale approval survives " + issue + " replacement evidence, watched=" + watched, async () => {
   const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
     { id: "approve", type: "approval", reviewer: "human", artifacts: ["plan.md"] }
-  ])));
+  ], watched ? { approvals: { approve: { invalidated_by: ["watched.md"] } } } : {})));
   createAgentFlowLifecycleRun(store, { id, workflow });
-  const write = (content: string) => store.writeArtifact({ id: "plan", runId: id, path: "plan.md", kind: "fixture",
+  if (watched) store.writeArtifact({ id: "plan", runId: id, path: "plan.md", kind: "fixture", contentType: "text/plain", content: "plan" });
+  const name = watched ? "watched" : "plan";
+  const write = (content: string) => store.writeArtifact({ id: name, runId: id, path: name + ".md", kind: "fixture",
     contentType: "text/plain", content, overwrite: true });
   write("original");
   await executeAgentFlowCommandPipeline(store, id, workflow);
@@ -1143,6 +1153,7 @@ for (const issue of ["missing", "modified"]) test("stale approval survives " + i
   const refresh = () => executeAgentFlowRunAction(store, id, { action: "refresh_approval", guard: snapshot().guard });
   expect(snapshot().actions.some(item => item.action === "refresh_approval" && item.enabled)).toBe(false);
   await expect(refresh()).rejects.toMatchObject({ status: 409 });
+  await expect(resumeAgentFlowCommandPipeline(store, id, workflow, { outcome: "reject", refreshEvidence: true })).rejects.toThrow();
   expect(store.getRun(id)?.status).toBe("paused");
   expect(snapshot().waiting?.approvalId).toBe(original);
   expect(store.listApprovals(id)).toHaveLength(1);
@@ -1624,7 +1635,7 @@ for (const staged of [false, true]) test("program-backed merges enforce staging 
   if (staged) {
     workflow.steps[0]!.then = "stage";
     workflow.steps[1]!.id = " stage ";
-    workflow.steps[1]!.on_approve = workflow.steps[2]!.id = " merge_gate ";
+    workflow.steps[1]!.on_approve = workflow.steps[2]!.id = "merge_gate";
     workflow.steps[3]!.approval = " merge_gate ";
     workflow.steps[3]!.staging_consent = " stage ";
   }
@@ -2399,4 +2410,33 @@ for (const fallback of ["then", "goto"]) test("preflight skips overridden approv
   delete workflow.steps[0]!.on_approve;
   expect(simulate().executionBlockers?.[0]).toContain("split");
   expect(simulate().visitedSteps.map(s => s.id)).toContain("split");
+});
+
+test("result return_to is caller metadata even when a local step has the same ID", async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { ...done, return_to: "split" },
+    { id: "split", type: "parallel", strategy: "fail_fast", steps: [{ id: "worker", type: "command", command: "true" }] }
+  ])));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  expect(simulateAgentFlowWorkflow(workflow, {}).executionBlockers ?? []).toEqual([]);
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  expect((await executeAgentFlowCommandPipeline(store, id, workflow)).status).toBe("completed");
+  expect(store.listSteps(id).map(item => item.stepId)).toEqual(["done"]);
+});
+
+
+test("reviewer attempt preflight stops the whole simulated group before a second round", () => {
+  const workflow = reviewCycle("cancel");
+  workflow.style = "recovery_pipeline";
+  workflow.limits = { max_step_attempts: { right: 1 } };
+  workflow.steps = [{ id: "rounds", type: "loop", max_iterations: 2, body: [workflow.steps[0]!] }, done];
+  Object.assign(workflow.collaboration!, { max_review_cycles: 3 });
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const approved = { status: "approved", findings: [] };
+  const simulation = simulateAgentFlowWorkflow(workflow, { artifacts: { "patch.md": "diff" }, steps: {
+    rounds: { iterations: 2 }, left: { outputs: { "left.json": approved } }, right: { outputs: { "right.json": approved } }
+  } });
+  expect(simulation.status).toBe("paused");
+  expect(simulation.visitedSteps.map(step => step.id)).toEqual(["rounds", "reviews", "left", "right"]);
+  expect(simulation.terminalStates.at(-1)?.stepId).toBe("right");
 });

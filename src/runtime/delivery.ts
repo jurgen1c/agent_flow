@@ -330,7 +330,7 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
     if (
       state.errors ||
       pr.state !== "OPEN" ||
-      pr.isDraft ||
+      pr.isDraft !== false ||
       pr.baseRefName !== key("base") ||
       pr.baseRefOid !== receipt.base ||
       pr.headRefOid !== sha ||
@@ -338,12 +338,13 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
       commit.statusCheckRollup?.state !== "SUCCESS" ||
       pr.reviewDecision !== "APPROVED" ||
       pr.mergeStateStatus !== "CLEAN" ||
-      pr.reviewThreads.pageInfo.hasNextPage ||
-      pr.reviewThreads.nodes.some((t: { isResolved: boolean }) => !t.isResolved)
+      pr.reviewThreads.pageInfo?.hasNextPage !== false ||
+      !Array.isArray(pr.reviewThreads.nodes) ||
+      pr.reviewThreads.nodes.some((t: { isResolved: boolean }) => t?.isResolved !== true)
     )
       throw new Error("PR not ready.");
     const result = await github(prefix + "/pulls/" + number + "/merge", { sha, merge_method: key("method") }, "PUT");
-    if (!result.merged) throw new Error("Merge unconfirmed.");
+    if (result.merged !== true) throw new Error("Merge unconfirmed.");
     return { id: String(number), sha: revision(result.sha), repository: repo };
   }
   if (driver !== "github.deploy") throw new Error("Unsupported GitHub action.");

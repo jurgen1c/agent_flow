@@ -511,13 +511,22 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
     const guardControl = simulationRecoveryGuard(step, id, state);
     if (guardControl !== undefined) return guardControl;
   }
-  const visit = priorVisits;
-  const attemptLimit = state.stepAttemptLimits.get(id);
-  if (attemptLimit !== undefined && visit + 1 > attemptLimit) {
-    const status = simulationRecoveryLimitStatus(state);
-    state.terminalStates.push({ stepId: id, status });
-    return { kind: "terminal", status };
+  // The executor checks every reviewer before allocating the group attempt.
+  // Each queued reviewer also rechecks when it actually starts.
+  if (type === "parallel" && isReviewBoundary(step)) {
+    for (const member of reviewMembers(step)) {
+      const memberId = nonEmptyString(member.id)!;
+      if (member.short_circuit_if !== undefined) {
+        const guard = simulationRecoveryGuard(member, memberId, state);
+        if (guard) return guard;
+      }
+      const blocked = simulationAttemptLimit(memberId, state);
+      if (blocked) return blocked;
+    }
   }
+  const blocked = simulationAttemptLimit(id, state);
+  if (blocked) return blocked;
+  const visit = priorVisits;
   state.visits.set(id, visit + 1);
   state.routingVisits.set(id, (state.routingVisits.get(id) ?? 0) + 1);
   const outcome = pickAt(stepFixture.outcome, visit) ?? "succeeded";
@@ -1033,6 +1042,14 @@ function publishSimulationReviewDecision(
     }, true);
   }
   return true;
+}
+
+function simulationAttemptLimit(id: string, state: SimulationState): SequenceControl | undefined {
+  const limit = state.stepAttemptLimits.get(id);
+  if (limit === undefined || (state.visits.get(id) ?? 0) + 1 <= limit) return undefined;
+  const status = simulationRecoveryLimitStatus(state);
+  state.terminalStates.push({ stepId: id, status });
+  return { kind: "terminal", status };
 }
 
 function simulationRecoveryGuard(

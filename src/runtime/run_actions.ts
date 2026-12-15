@@ -357,7 +357,10 @@ export function buildAgentFlowRunActionSnapshot(
     && ["requested", "stale"].includes(activeApproval.status)
     && staleApprovals.some((item) => item.id === activeApproval.id)
     && detectStaleApprovals(store, activeApproval.runId, [activeApproval], activeApproval.id).length > 0;
-  const refreshable = staleRequest && approvalEvidenceValid && !!waiting?.evidence?.every(({ path }) => {
+  const refreshPaths = staleRequest && approvalEvidenceValid && waiting?.evidence
+    ? new Set([...waiting.evidence.map(entry => entry.path), ...store.approvalInvalidationPaths(waitingRun.id, waiting.stepId)])
+    : undefined;
+  const refreshable = refreshPaths !== undefined && [...refreshPaths].every(path => {
     const metadata = store.getArtifactMetadataForInspection(waitingRun.id, path);
     return metadata && ["available", "overwritten"].includes(store.inspectArtifactRecordForActionGuard(metadata).status);
   });
