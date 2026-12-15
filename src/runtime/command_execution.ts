@@ -1016,9 +1016,11 @@ async function runAgentFlowCommandPipeline(
       stepIndex = routed.nextIndex;
       continue;
     }
-    if (pendingExecutionCursor && stepId === recoveredExecution?.cursorStepId) {
-      pendingExecutionCursor = false;
-    } else {
+    // An iteration entry checkpoints the first step before charging its
+    // visit. A later execution checkpoint has already counted the visit.
+    const resumedVisit = pendingExecutionCursor && stepId === recoveredExecution?.cursorStepId;
+    pendingExecutionCursor = false;
+    if (!resumedVisit || !routingBudget.visits.get(stepId)) {
       routingBudget.visits.set(stepId, (routingBudget.visits.get(stepId) ?? 0) + 1);
       checkpointExecutionRouting(store, runId, routingBudget, stepId);
     }

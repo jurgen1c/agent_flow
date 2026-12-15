@@ -475,11 +475,8 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
         Object.keys(state.sectionViews).forEach(function (id) {
           var view = state.sectionViews[id];
           if (id === "timeline") return;
-          view.version = (view.version || 0) + 1;
-          view.loaded = false;
-          view.loading = false;
-          view.count = 0;
-          if (!view.panel.hidden) void loadSection(id);
+          view.stale = true;
+          if (!view.panel.hidden && !view.loading) void loadSection(id);
         });
       } else if (current.run.startedAt && !current.run.finishedAt) {
         elements.workspace.querySelector(".summary-grid").replaceWith(summaryGrid(current.run));
@@ -918,26 +915,44 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
       button.setAttribute("aria-selected", active ? "true" : "false");
     });
     panels.forEach(function (panel, panelId) { panel.hidden = panelId !== id; });
-    void loadSection(id);
+    var view = state.sectionViews[id];
+    if (!view.loaded || view.stale) void loadSection(id);
   }
 
   async function loadSection(id) {
     var view = state.sectionViews[id];
-    if (!view || view.loading || (view.loaded && view.nextOffset === null)) return;
+    if (!view || view.loading || (view.loaded && !view.stale && view.nextOffset === null)) return;
     var requestId = state.detailRequestId;
     var runId = state.selectedRunId;
-    var version = view.version;
-    var offset = view.loaded ? view.nextOffset : 0;
+    var refresh = view.stale && view.loaded;
+    var offset = refresh || !view.loaded ? 0 : view.nextOffset;
+    var end = refresh ? Math.max(view.range || view.count, EVENT_PAGE_SIZE) : offset + EVENT_PAGE_SIZE;
+    view.stale = false;
     view.loading = true;
+    if (view.more) view.more.disabled = true;
     if (view.error) view.error.remove();
     if (!view.loaded) view.panel.replaceChildren(loadingPanel("Loading " + sectionConfiguration(id).label.toLowerCase() + "…"));
     try {
       var section = id === "timeline" ? "events" : id;
-      var page = await api(
-        "/api/run?section=" + encodeURIComponent(section) + (id === "timeline" ? "&after=" + (view.sequence || 0) : "&offset=" + offset) + "&limit=" + EVENT_PAGE_SIZE,
-        Object.fromEntries([[RUN_ID_HEADER, encodeURIComponent(runId)]])
-      );
-      if (version !== view.version || requestId !== state.detailRequestId || runId !== state.selectedRunId) return;
+      // Keep the visible records until every previously loaded page is
+      // ready. A poll during a request queues one refresh instead of
+      // discarding a user's in-flight "Show next" request.
+      var items = [];
+      var page;
+      do {
+        var limit = Math.min(200, end - offset);
+        page = await api(
+          "/api/run?section=" + encodeURIComponent(section) + (id === "timeline" ? "&after=" + (view.sequence || 0) : "&offset=" + offset) + "&limit=" + limit,
+          Object.fromEntries([[RUN_ID_HEADER, encodeURIComponent(runId)]])
+        );
+        if (requestId !== state.detailRequestId || runId !== state.selectedRunId) return;
+        if (!Array.isArray(page.items)) break;
+        items.push.apply(items, page.items);
+        // Warnings paginate source records, including pages with no warnings.
+        if (page.nextOffset == null || page.nextOffset <= offset) break;
+        offset = page.nextOffset;
+      } while (refresh && offset < end);
+      view.range = end;
       if (id === "timeline") {
         view.sequence = page.lastSequence;
         page.nextOffset = page.more ? view.count + page.items.length : null;
@@ -955,14 +970,25 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
         view.nextOffset = null;
         return;
       }
-      appendSectionPage(id, view, Array.isArray(page.items) ? page.items : [], page.nextOffset);
+      if (refresh) {
+        view.loaded = false;
+        view.count = 0;
+      }
+      appendSectionPage(id, view, items, page.nextOffset);
     } catch (error) {
-      if (version !== view.version || requestId !== state.detailRequestId || runId !== state.selectedRunId) return;
-      view.error = sectionError(error, function () { void loadSection(id); });
+      if (requestId !== state.detailRequestId || runId !== state.selectedRunId) return;
+      view.error = sectionError(error, function () {
+        if (refresh) view.stale = true;
+        void loadSection(id);
+      });
       if (view.loaded) view.panel.append(view.error);
       else view.panel.replaceChildren(view.error);
     } finally {
-      if (version === view.version && requestId === state.detailRequestId && runId === state.selectedRunId) view.loading = false;
+      view.loading = false;
+      if (view.more) view.more.disabled = false;
+      if (view.stale && !view.panel.hidden && requestId === state.detailRequestId && runId === state.selectedRunId) {
+        void loadSection(id);
+      }
     }
   }
 

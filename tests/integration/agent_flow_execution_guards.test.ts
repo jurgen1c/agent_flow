@@ -2056,3 +2056,50 @@ test("delivery monitor aborts safely on a transient state read error", async () 
   expect(store.getArtifact(id, "sent.json")).toBeNull();
   expect(store.recentReceipts(id)[0]?.status).toBe("uncertain");
 });
+
+test("stale recovery charges the pending first visit to a loop body", async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "repeat", type: "loop", max_iterations: 1, body: [
+      { id: "again", type: "command", command: "echo ran >> trace", then: "again" }
+    ] }
+  ], { style: "recovery_pipeline", limits: { max_recovery_cycles: 1 } })));
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  store.acquireRunLock(id, "run", { ttlMs: 60_000 });
+  store.transitionRunWithEvent(id, { status: "running", allowedFrom: ["pending"], event: { type: "run.started" } });
+  store.upsertStep({ runId: id, stepId: "repeat", status: "running", attempt: 1,
+    input: { type: "loop" }, output: { iteration: 1, startedAt: Date.now(), attempt: 1 } });
+  store.updateRun(id, { currentStepId: "again", context: { ...store.getRun(id)!.context,
+    executionCheckpoint: { stepId: "again", visit: 0, completedAttempts: 0 },
+    executionRouting: { stepAttemptLimits: {}, visits: { repeat: 1 }, recoveryCycles: {}, recoveryInvocations: {},
+      disagreementEpisodes: {}, disagreementRounds: {}, attempts: { repeat: 1 } } } });
+  store.close();
+  store = await openAgentFlowRunState({ cwd });
+  const result = await executeAgentFlowCommandPipeline(store, id, workflow);
+  expect(result.message).toContain("max_recovery_cycles");
+  expect(fs.readFileSync(file("trace"), "utf8")).toBe("ran\nran\n");
+});
+
+for (const policy of ["pause", "continue", "ignore", "fail"]) test("preflight excludes direct failure policy " + policy, async () => {
+  const command = { id: "work", type: "command", command: "true", then: "complete", on_failure: { then: policy, allowed: true } };
+  const split = { id: policy === "pause" ? "split" : policy, type: "parallel", strategy: "fail_fast",
+    steps: [{ id: "worker", type: "command", command: "true" }] };
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition(policy === "pause" ? [command, split] : [command, done, split])));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  expect(simulateAgentFlowWorkflow(workflow, {}).executionBlockers ?? []).toEqual([]);
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  expect((await executeAgentFlowCommandPipeline(store, id, workflow)).status).toBe("completed");
+});
+
+for (const bound of [{ max_duration_seconds: 1 }, { max_duration_minutes: 0.5 }]) {
+  test("simulation times out before an unavoidable interval " + JSON.stringify(bound), () => {
+    const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+      { id: "repeat", type: "loop", ...bound, max_iterations: 2, every_seconds: 30, body: [
+        { id: "work", type: "command", command: "true" }
+      ] }, done
+    ])));
+    const result = simulateAgentFlowWorkflow(workflow, {});
+    expect(result.status).toBe("timed_out");
+    expect(result.visitedSteps.map(entry => entry.id)).toEqual(["repeat", "work"]);
+    expect(result.terminalStates).toContainEqual({ stepId: "repeat", status: "max_duration" });
+  });
+}

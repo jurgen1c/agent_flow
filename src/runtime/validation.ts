@@ -3459,7 +3459,11 @@ function outputField(step: AgentFlowWorkflowStep): string {
 
 function directTargets(step: AgentFlowWorkflowStep): string[] {
   if (nonEmptyString(step.type) === "manual_gate") return manualGateRoutes(step).filter(Boolean);
-  const targets = stepTargetReferences(step, "").map((target) => target.value);
+  // Direct failure policies are never named routes, even when a step
+  // shares the policy's name. Recovery handlers resolve named routes first.
+  const targets = stepTargetReferences(step, "")
+    .filter(target => target.path !== ".on_failure.then" || !["continue", "ignore", "pause", "fail"].includes(target.value))
+    .map(target => target.value);
   return targets.concat(implicitInteractionTargets(step));
 }
 

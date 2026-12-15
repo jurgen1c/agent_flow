@@ -2183,3 +2183,38 @@ function decodeChunkedBody(body: string): string {
   }
   return decoded;
 }
+
+test("inspector keeps loaded step pages when live polling refreshes the visible tab", async () => {
+  const { AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT: js } = await import("../../src/runtime/run_inspection_ui");
+  const run = { id: "live", status: "running" };
+  const view = { panel: { hidden: false, replaceChildren() {}, append() {}, querySelector() { return {}; } },
+    loaded: true, count: 300, nextOffset: 300, loading: false };
+  const snapshot = { receipts: [], actions: [] };
+  const state = { selectedRunId: run.id, model: { run, lastSequence: 1, actionSnapshot: snapshot },
+    cursorUsed: true, token: "token", runs: [run], sectionViews: { steps: view } };
+  const rendered: number[] = [];
+  const poll = vm.runInNewContext(`(function () {
+    ${js.slice(js.indexOf("async function poll()"), js.indexOf("  if (state.token) {"))}
+    ${js.slice(js.indexOf("async function loadSection(id)"), js.indexOf("function appendSectionItems("))}
+    return poll;
+  })()`, {
+    state, document: {}, elements: { tokenPanel: { hidden: true }, workspace: { querySelector: () => ({ replaceWith() {} }) } },
+    runHeader() {}, renderRunList() {}, setConnection() {}, RUN_ID_HEADER: "run", EVENT_PAGE_SIZE: 100,
+    loadingPanel() {}, sectionHeading() {}, node() {}, textNode: () => ({ addEventListener() {} }),
+    appendSectionItems: (_id: string, _container: unknown, items: number[]) => rendered.push(...items),
+    api: async (url: string) => {
+      if (url.endsWith("overview")) return { run, lastSequence: 2 };
+      if (url.endsWith("actions")) return snapshot;
+      const params = new URL(url, "http://localhost").searchParams;
+      const offset = Number(params.get("offset"));
+      const limit = Number(params.get("limit"));
+      if (limit > 200) throw new Error("API page too large");
+      return { items: Array.from({ length: limit }, (_, i) => offset + i), nextOffset: offset + limit };
+    }
+  }) as () => Promise<void>;
+  await poll();
+  await Bun.sleep(0);
+  expect(rendered).toEqual(Array.from({ length: 300 }, (_, i) => i));
+  expect(view.count).toBe(300);
+  expect(view.nextOffset).toBe(300);
+});

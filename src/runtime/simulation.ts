@@ -1861,7 +1861,15 @@ function loopControl(
 
   const body = Array.isArray(step.body) ? step.body.filter(isRecord) as AgentFlowWorkflowStep[] : [];
   const bodyIds = [...collectSimulationStepLocations(body).keys()];
+  const interval = Number(step.every_seconds ?? 0) * 1000;
+  const duration = Math.min(Number(step.max_duration_seconds ?? Infinity) * 1000,
+    Number(step.max_duration_minutes ?? Infinity) * 60_000);
   for (let iteration = 0; iteration < iterations; iteration += 1) {
+    // Body execution time is unknown, but each preceding interval is mandatory.
+    if (iteration * interval >= duration) {
+      state.terminalStates.push({ stepId: id, status: "max_duration" });
+      return { kind: "terminal", status: "timed_out" };
+    }
     // Iterations start fresh routing paths, but still consume attempts and fixtures.
     for (const bodyId of bodyIds) state.routingVisits.delete(bodyId);
     if (iteration > 0) {
