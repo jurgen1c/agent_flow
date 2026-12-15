@@ -2191,7 +2191,7 @@ test("inspector keeps loaded step pages when live polling refreshes the visible 
     loaded: true, count: 300, nextOffset: 300, loading: false };
   const snapshot = { receipts: [], actions: [] };
   const state = { selectedRunId: run.id, model: { run, lastSequence: 1, actionSnapshot: snapshot },
-    cursorUsed: true, token: "token", runs: [run], sectionViews: { steps: view } };
+    lastList: Date.now(), token: "token", runs: [run], sectionViews: { steps: view } };
   const rendered: number[] = [];
   const poll = vm.runInNewContext(`(function () {
     ${js.slice(js.indexOf("async function poll()"), js.indexOf("  if (state.token) {"))}
@@ -2217,4 +2217,35 @@ test("inspector keeps loaded step pages when live polling refreshes the visible 
   expect(rendered).toEqual(Array.from({ length: 300 }, (_, i) => i));
   expect(view.count).toBe(300);
   expect(view.nextOffset).toBe(300);
+});
+
+test("inspector refreshes loaded review pages without keeping resolved runs", async () => {
+  const { AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT: js } = await import("../../src/runtime/run_inspection_ui");
+  const state = { token: "token", review: true, listRequestId: 0, lastList: 0, runs: [] as number[], nextCursor: null };
+  const rows = Array.from({ length: 301 }, (_, index) => index);
+  const requests: URLSearchParams[] = [];
+  const { loadRuns, poll } = vm.runInNewContext(`(function () {
+    ${js.slice(js.indexOf("async function poll()"), js.indexOf("  if (state.token) {"))}
+    ${js.slice(js.indexOf("async function loadRuns("), js.indexOf("function requireToken("))}
+    return { loadRuns, poll };
+  })()`, {
+    state, document: {}, elements: { tokenPanel: { hidden: true }, filter: { value: "docs" } },
+    URLSearchParams, renderRunList() {}, setConnection() {},
+    api: async (url: string) => {
+      const params = new URL(url, "http://localhost").searchParams;
+      requests.push(params);
+      const start = Number(params.get("before"));
+      const end = start + Number(params.get("limit"));
+      return { runs: rows.slice(start, end), nextCursor: end < rows.length ? String(end) : null };
+    }
+  });
+  for (let i = 0; i < 5; i++) await loadRuns(null, true, state.nextCursor);
+  expect(state.runs.length).toBe(250);
+  rows.splice(224, 1);
+  rows.unshift(-1);
+  state.lastList = 0;
+  await poll();
+  expect(state.runs).toEqual(rows.slice(0, 250));
+  expect(state.nextCursor).toBe("250");
+  expect(requests.every(q => q.get("review") === "1" && q.get("q") === "docs" && Number(q.get("limit")) <= 200)).toBe(true);
 });

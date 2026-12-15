@@ -2047,6 +2047,10 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
       const branchId = nonEmptyString(entry.id) ?? "(unnamed)";
       if (!takeTransition(state, branchId)) {
         finalControl = { kind: "terminal", status: "unresolved" };
+        if (reviews) {
+          rollbackBranches();
+          return finalControl;
+        }
         break;
       }
       const type = nonEmptyString(entry.type) ?? "parallel_branch";

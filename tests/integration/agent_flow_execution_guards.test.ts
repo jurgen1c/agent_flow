@@ -1324,7 +1324,7 @@ test("a parallel provider error honors a group pause and publishes only the succ
   expect(store.getArtifact(id, "right.json")).not.toBeNull();
 });
 
-for (const stage of ["apply", "verify"]) test("a known workspace failure settles the receipt at " + stage, async () => {
+for (const stage of ["apply", "verify", "untracked"]) test("a known workspace failure settles the receipt at " + stage, async () => {
   const { execFileSync } = await import("node:child_process");
   const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
   git("init", "-q");
@@ -1333,6 +1333,10 @@ for (const stage of ["apply", "verify"]) test("a known workspace failure settles
   git("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base");
   const base = git("rev-parse", "HEAD");
   fs.writeFileSync(file("check"), "#!/bin/sh\ncat >/dev/null\necho '{\"passed\":false,\"diagnostic\":\"lint failed\"}'\n", { mode: 0o700 });
+  if (stage === "untracked") {
+    git("config", "status.showUntrackedFiles", "no");
+    fs.writeFileSync(file("check"), '#!/bin/sh\ncat >/dev/null\ntouch untracked\nprintf \'{"passed":true,"sha":"%s"}\\n\' "$(git rev-parse HEAD)"\n');
+  }
   write("installer.yml", { version: 1, integration_targets: { verify: { driver: "workspace", program: file("check"),
     settings: { base_sha: base, message: "Test" } } } });
   write(".agent-flow.yml", { version: 1, integrations: { checks: "verify" } });
@@ -1352,7 +1356,7 @@ for (const stage of ["apply", "verify"]) test("a known workspace failure settles
     const receipt = store.recentReceipts(id)[0]!;
     expect(receipt.status).toBe("failed");
     const details = JSON.parse(store.receipt(id, receipt.id)!.result!);
-    expect(details.stage).toBe(stage);
+    expect(details.stage).toBe(stage === "untracked" ? "verify" : stage);
     expect(fs.existsSync(path.join(path.dirname(details.tree), "change.patch"))).toBe(false);
     const failure = store.listFailures(id).find(entry => entry.stepId === "check");
     expect(failure).toMatchObject({ classification: "external_action_failure", outcome: "fail", payload: { receiptId: receipt.id } });
@@ -2916,4 +2920,48 @@ test("recovery pauses retry instead of reaching an unsupported sibling", async (
   createAgentFlowLifecycleRun(store, { id, workflow });
   const providers = createAgentFlowSessionProviderRegistry().register("fixture", () => ({ outputs: {} }));
   expect((await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers)).status).toBe("completed");
+});
+
+test("lease recovery restores a child's deliberate pause before the parent recorded its wait", async () => {
+  const child = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "stop", type: "command", command: "echo before >> trace", then: "pause" },
+    { id: "next", type: "command", command: "echo after >> trace; echo result > x.md", outputs: ["x.md"] }
+  ], { name: "child" })));
+  const parent = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "call", type: "workflow", workflow: "child", inputs: {}, outputs: ["x.md"] }
+  ], { name: "parent" })));
+  const workflows = createAgentFlowWorkflowRegistry().register(parent.name, parent).register(child.name, child);
+  createAgentFlowLifecycleRun(store, { id, workflow: parent });
+  const update = store.updateRun.bind(store);
+  store.updateRun = (runId, input) => {
+    if (runId === id && input.context?.waiting) {
+      throw Object.assign(new Error("interrupted"), { code: "AGENT_FLOW_RUN_LOCK_LOST" });
+    }
+    return update(runId, input);
+  };
+  const run = () => executeAgentFlowCommandPipeline(store, id, parent, undefined, undefined, undefined, undefined, workflows);
+  await expect(run()).rejects.toThrow("interrupted");
+  store.acquireRunLock(id, "run", { ttlMs: 60_000 });
+  store.close();
+  store = await openAgentFlowRunState({ cwd });
+  expect((await run()).status).toBe("paused");
+  expect(snapshot().waiting?.stepId).toBe("call");
+  expect(fs.readFileSync(file("trace"), "utf8")).toBe("before\n");
+  expect((await executeAgentFlowRunAction(store, id, { action: "resume", guard: snapshot().guard }, { workflows })).status).toBe("completed");
+  expect(fs.readFileSync(file("trace"), "utf8")).toBe("before\nafter\n");
+});
+
+test("review publication rolls back when transitions run out between members", () => {
+  const workflow = reviewCycle("cancel");
+  workflow.steps = [{ id: "loop", type: "loop", max_iterations: 9997,
+    body: [{ id: "work", type: "command", command: "true" }] }, workflow.steps[0]!, done];
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const approved = { status: "approved", findings: [] };
+  const result = simulateAgentFlowWorkflow(workflow, { artifacts: { "patch.md": "diff" }, steps: {
+    left: { outputs: { "left.json": approved } }, right: { outputs: { "right.json": approved } }
+  } });
+  expect(result.status).toBe("unresolved");
+  expect(result.visitedSteps.at(-1)?.id).toBe("left");
+  expect(result.availableArtifacts).toEqual(["patch.md"]);
+  expect(result.visitedSteps.at(-2)).toMatchObject({ id: "reviews", outcome: "failed" });
 });

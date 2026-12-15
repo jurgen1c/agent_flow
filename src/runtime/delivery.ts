@@ -78,7 +78,7 @@ async function workspace(d: Delivery) {
   if (
     report.sha !== sha ||
     report.passed !== true ||
-    (await git(tree, "status", "--porcelain")).trim() ||
+    (await git(tree, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")).trim() ||
     (await git(tree, "rev-parse", "HEAD")).trim() !== sha
   )
     throw new WorkspaceVerificationFailure("Workspace verification failed.", { stage: "verify", tree, base, sha, report });

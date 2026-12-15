@@ -442,7 +442,7 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
     var current = state.model;
     var request = state.detailRequestId;
     try {
-      if (!state.cursorUsed && (!state.lastList || Date.now() - state.lastList > 5000)) await loadRuns(null, true);
+      if (!state.lastList || Date.now() - state.lastList > 5000) await loadRuns(null, true);
       if (!current || request !== state.detailRequestId || current !== state.model) return;
       var runId = current.run.id;
       var headers = Object.fromEntries([[RUN_ID_HEADER, encodeURIComponent(runId)]]);
@@ -543,13 +543,26 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
     }
     state.lastList = Date.now();
     try {
-      var params = new URLSearchParams({ limit: "50", q: elements.filter.value.trim(), review: state.review ? "1" : "0" });
-      if (cursor) params.set("before", cursor);
-      var body = await api("/api/runs?" + params);
-      if (requestId !== state.listRequestId) return;
-      state.runs = cursor ? state.runs.concat(body.runs) : body.runs;
-      state.nextCursor = body.nextCursor;
-      state.cursorUsed = Boolean(cursor);
+      var params = new URLSearchParams({ q: elements.filter.value.trim(), review: state.review ? "1" : "0" });
+      var query = params.toString();
+      if (query !== state.listQuery) cursor = null;
+      // Rebuild the loaded range on poll. Runs can enter or leave a filter
+      // anywhere in the list, so publish only after all pages have arrived.
+      var limit = query === state.listQuery ? state.listLimit : 50;
+      var runs = cursor ? state.runs.slice() : [];
+      if (cursor) limit += 50;
+      do {
+        params.set("limit", String(Math.min(200, limit - runs.length)));
+        if (cursor) params.set("before", cursor);
+        var body = await api("/api/runs?" + params);
+        if (requestId !== state.listRequestId) return;
+        runs.push.apply(runs, body.runs);
+        cursor = body.nextCursor;
+      } while (cursor && runs.length < limit && body.runs.length);
+      state.runs = runs;
+      state.listQuery = query;
+      state.listLimit = limit;
+      state.nextCursor = cursor;
       setConnection("Connected", "connected");
       elements.tokenPanel.hidden = true;
       renderRunList();

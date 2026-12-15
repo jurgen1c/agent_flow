@@ -243,8 +243,11 @@ export async function executeAgentFlowCommandPipeline(
   return store.withRunLock(runId, "run", (lock) => {
     // Check enclosing timers before a plain resume callback can mark the run
     // pending. The callback checks the inspector guard before identity checks.
+    const current = (beforeRecovery || prepareExecution) ? store.getRun(runId) : null;
+    // Only an explicit resume of a paused parent may continue a plain-paused
+    // child. Recovering a running lease must first restore the missing wait.
+    const resumedStep = current?.status === "paused" ? current.currentStepId : null;
     if (beforeRecovery) {
-      const current = store.getRun(runId);
       if (current) assertAncestorLoopDeadlines(store, current);
       beforeRecovery();
     }
@@ -258,7 +261,7 @@ export async function executeAgentFlowCommandPipeline(
       ?? linkedParentWorkflowPromotion(store, run, workflow);
     return runAgentFlowCommandPipeline(
       store, runId, workflow, undefined, transforms, sessionProviders, mcpCalls, notifications, workflows,
-      finalization, recoveredExecution
+      finalization, recoveredExecution, undefined, resumedStep
     );
   });
 }
@@ -702,7 +705,8 @@ async function runAgentFlowCommandPipeline(
   workflows: AgentFlowWorkflowRegistry,
   beforeSuccessfulFinalization?: (resultStatus?: string) => void,
   recoveredExecution?: RecoveredAgentFlowExecution,
-  prepareResume?: () => void
+  prepareResume?: () => void,
+  resumedStep: string | null = null
 ): Promise<AgentFlowCommandPipelineResult> {
   const existing = store.getRun(runId);
   if (existing === null) throw new Error(`Agent Flow run ${runId} was not found.`);
@@ -1099,7 +1103,7 @@ async function runAgentFlowCommandPipeline(
         try {
           const child = await executeNestedWorkflowStep(
             store, runId, workflow, step, attempt, transforms, sessionProviders, mcpCalls, notifications, workflows,
-            interrupted?.attempt === attempt
+            resumedStep === stepId && interrupted?.attempt === attempt
           );
           const stopped = activeStopStatus(store, runId);
           if (stopped !== undefined) {
@@ -9335,7 +9339,7 @@ async function executeNestedWorkflowStep(
   mcpCalls: AgentFlowMcpCallRegistry,
   notifications: AgentFlowNotificationRegistry,
   workflows: AgentFlowWorkflowRegistry,
-  interrupted: boolean
+  resumeInterruptedChild: boolean
 ): Promise<{ status: AgentFlowCommandPipelineResult["status"]; runId: string; message?: string; outputs: string[] }> {
   const stepId = requiredStepId(step);
   const workflowName = normalizedTarget(step.workflow)!;
@@ -9388,7 +9392,7 @@ async function executeNestedWorkflowStep(
       : [];
     return { status: current.status as "completed" | "failed" | "cancelled", runId: childRunId, outputs };
   }
-  const restart = interrupted && current.status === "paused" && current.context.waiting === undefined &&
+  const restart = resumeInterruptedChild && current.status === "paused" && current.context.waiting === undefined &&
     hasPlainResumeCursor(current);
   const propagateParentStop = (): void => {
     const stopped = activeStopStatus(store, parentRunId);
