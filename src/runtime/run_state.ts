@@ -932,11 +932,11 @@ export class AgentFlowRunStateStore {
     )!.count;
   }
 
-  receiptRecoveryCount(runId: string, stepId: string): number {
+  externalDispatchCount(runId: string, stepId: string): number {
     this.assertOpen();
     return this.database.get<{ count: number }>(
-      `SELECT COUNT(*) AS count FROM run_steps WHERE run_id = ? AND step_id = ?
-       AND json_extract(input_json, '$.receiptRecovery') = 1`, [runId, stepId]
+      `SELECT COUNT(*) AS count FROM action_receipts
+       WHERE run_id = ? AND action = ? AND id GLOB 'external:*'`, [runId, stepId]
     )!.count;
   }
 

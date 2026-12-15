@@ -1,4 +1,4 @@
-import { hash, ready, checkBoundaries } from "../runtime/integrations";
+import { integrationPin, ready, checkBoundaries } from "../runtime/integrations";
 import { executionBlockers } from "../runtime/validation";
 import {
   resolveResumeRuntime,
@@ -639,7 +639,7 @@ async function runLifecycleCommand(
           providerBindingsForWorkflow(registeredWorkflow, catalog).map((binding) => [binding.alias, binding] as const)
         )).values()]
       );
-      const livePin = existingRun ? existingRun.context.livePin : runArgs.live ? hash(catalog.integrations ?? {}) : undefined;
+      const livePin = existingRun ? existingRun.context.livePin : runArgs.live ? integrationPin(catalog.integrations ?? {}) : undefined;
       if (livePin !== undefined && fixture !== null) throw new Error("Fixtures cannot authorize live actions.");
       const initialContext = existingRun === null
         ? {

@@ -117,7 +117,7 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
   if (lookup || driver === "program") {
     const environment = driver === "program" && s.environment !== undefined;
     const source = environment || d.publication ? data() : undefined;
-    const checkedSha = d.publication ? revision(source.sha) : undefined;
+    const checkedSha = environment || d.publication ? revision(source?.sha) : undefined;
     if (environment && source.repository !== key("repository")) throw new Error("Wrong source repository.");
     if (!d.reconcile) d.beforeDispatch?.();
     const raw = await program(
@@ -141,11 +141,11 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
           !/^[1-9][0-9]*$/.test(receipt.id)) throw new Error("Deployment lookup does not match the approved revision.");
       return { id: receipt.id, sha: receipt.sha, repository: receipt.repository, url: required(receipt.url) };
     }
-    if (checkedSha && receipt.sha !== checkedSha) throw new Error("Published revision does not match the checked workspace.");
+    if (d.publication && receipt.sha !== checkedSha) throw new Error("Published revision does not match the checked workspace.");
     if (environment && (
       receipt.repository !== source.repository ||
       receipt.environment !== key("environment") ||
-      receipt.sha !== revision(source.sha) ||
+      receipt.sha !== checkedSha ||
       !["health", "migrations", "browser"].every((k) => receipt[k] === true)
     )) throw new Error("Environment checks incomplete.");
     return receipt;

@@ -36,7 +36,21 @@ export interface Target {
 export type Targets = Record<string, Target>;
 type Environment = Readonly<Record<string, string | undefined>>;
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
-export const hash = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
+const legacyHash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
+function canonicalMapping(value: Record<string, unknown>) {
+  return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
+}
+
+export function hash(value: unknown): string {
+  const json = JSON.stringify(value, (_, item) => record(item) ? canonicalMapping(item) : item);
+  return createHash("sha256").update(json).digest("hex");
+}
+
+// Pre-versioned runs used the original insertion order for pins, gate
+// summaries and operation keys. Keep that entire protocol for their lifetime.
+export const integrationPin = (targets: Targets) => "v2:" + hash(targets);
+const versionedPin = (pin: unknown) => typeof pin === "string" && pin.startsWith("v2:");
 
 export function validateReconciliation(target: Target): void {
   const { driver, settings, reconcile_program } = target;
@@ -276,7 +290,8 @@ export function checkBoundaries(
     }
   }
   scan(workflow.steps);
-  if (live && (!runtime || pin !== hash(runtime.targets) || workflow.notify?.length))
+  const pinFor = versionedPin(pin) ? integrationPin : legacyHash;
+  if (live && (!runtime || pin !== pinFor(runtime.targets) || workflow.notify?.length))
     throw new Error("Integration bindings changed or workflow enables unguarded notifications.");
   for (const [name, session] of Object.entries(workflow.sessions ?? {})) {
     if (!record(session)) continue;
@@ -310,7 +325,9 @@ function proposal(
 ) {
   const runtime = runtimes.get(registry)!;
   const target = runtime.targets[String(step.integration)]!;
-  const workflow = store.getRun(runId)!.context.workflow as unknown as AgentFlowWorkflow;
+  const context = store.getRun(runId)!.context;
+  const workflow = context.workflow as unknown as AgentFlowWorkflow;
+  const canonical = versionedPin(context.livePin);
   let total = 0;
   let publication = false;
   const inputs = (step.artifacts as string[]).map((path, index) => {
@@ -329,12 +346,12 @@ function proposal(
     }
     return { path, checksum: artifact.checksum, text };
   });
-  const digest = hash([store.repoRoot, runId, step.id, target, inputs]);
+  const digest = (canonical ? hash : legacyHash)([store.repoRoot, runId, step.id, target, inputs]);
   const summary = JSON.stringify(
     {
       action: step.id,
       driver: target.driver,
-      destination: target.settings,
+      destination: canonical ? canonicalMapping(target.settings) : target.settings,
       endpoint: target.endpoint,
       program: target.program,
       digest

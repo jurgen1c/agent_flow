@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { runCli } from "../../src/cli/router";
 import {
-  buildAgentFlowRunActionSnapshot, createAgentFlowLifecycleRun, createAgentFlowSessionProviderRegistry,
+  buildAgentFlowRunActionSnapshot, buildAgentFlowWorkflowGraph, createAgentFlowLifecycleRun, createAgentFlowSessionProviderRegistry,
   executeAgentFlowCommandPipeline, executeAgentFlowRunAction, openAgentFlowRunState,
   parseAgentFlowWorkflowOrThrow, simulateAgentFlowWorkflow, validateAgentFlowWorkflow,
   createAgentFlowWorkflowRegistry, startAgentFlowRunInspectionApi, type AgentFlowRunStateStore
@@ -1343,4 +1343,90 @@ for (const stage of ["apply", "verify"]) test("a known workspace failure settles
       }
     }
   }
+});
+
+test("an undispatched preflight retains the single send attempt", async () => {
+  const start = await delivery("message.md");
+  expect(start.code, start.output).toBe(3);
+  const runtime = { config: { configPath: file("installer.yml") } };
+  await executeAgentFlowRunAction(store, id, { action: "provide_input", answer: "hello", guard: snapshot().guard }, runtime);
+  fs.writeFileSync(receiptPath(), "unrelated");
+  const approve = await executeAgentFlowRunAction(store, id, { action: "approve", guard: snapshot().guard }, runtime);
+  expect(approve.status).toBe("paused");
+  expect(store.recentReceipts(id)).toHaveLength(0);
+  fs.renameSync(receiptPath(), file("saved"));
+  const result = await executeAgentFlowRunAction(store, id, { action: "resume", guard: snapshot().guard }, runtime);
+  expect(result.status).toBe("completed");
+  expect(store.listSteps(id).filter(item => item.stepId === "send")).toHaveLength(2);
+  expect(store.recentReceipts(id)).toHaveLength(1);
+});
+
+test("reordered integration keys preserve both the live pin and an approved proposal", async () => {
+  fs.writeFileSync(file("post"), "#!/bin/sh\ncat >> trace; echo '{\"verified\":true,\"id\":\"one\"}'", { mode: 0o700 });
+  write(".agent-flow.yml", { version: 1, integrations: { send: "adapter" } });
+  const configure = (reversed: boolean) => write("installer.yml", { version: 1, integration_targets: { adapter: reversed
+    ? { settings: { y: "2", x: "1" }, program: file("post"), driver: "program" }
+    : { driver: "program", program: file("post"), settings: { x: "1", y: "2" } } } });
+  configure(false);
+  write("flow.yml", definition([{ id: "ask", type: "input_request", question: "Message?", save_as: "msg.md" },
+    { id: "gate", type: "approval", reviewer: "human", artifacts: ["msg.md"], on_approve: "send" },
+    { id: "send", type: "external_action", integration: "send", artifacts: ["msg.md"], approval: "gate", output: "sent.json" }]));
+  const configPath = file("installer.yml");
+  const start = await cli("run", "flow.yml", "--live", "--id", id, "--config", configPath);
+  expect(start.code, start.output).toBe(3);
+  await executeAgentFlowRunAction(store, id, { action: "provide_input", answer: "hello", guard: snapshot().guard }, { config: { configPath } });
+  configure(true);
+  const result = await executeAgentFlowRunAction(store, id, { action: "approve", guard: snapshot().guard }, { config: { configPath } });
+  expect(result.status).toBe("completed");
+  expect(store.recentReceipts(id)).toHaveLength(1);
+});
+
+test("merge simulation enforces the declared staging approval", () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "ask", type: "input_request", question: "PR?", save_as: "pr.json", then: "merge_gate" },
+    { id: "stage", type: "approval", reviewer: "human", artifacts: ["pr.json"], on_approve: "merge_gate" },
+    { id: "merge_gate", type: "approval", reviewer: "human", artifacts: ["pr.json"], on_approve: "merge" },
+    { id: "merge", type: "external_action", integration: "merge", approval: "merge_gate", staging_consent: "stage",
+      artifacts: ["pr.json"], output: "merged.json" }, done
+  ])));
+  const simulate = () => simulateAgentFlowWorkflow(workflow, { steps: { ask: { input: "{}" }, stage: { input: "approve" },
+    merge_gate: { input: "approve" }, merge: { outputs: { "merged.json": "ok" } } } });
+  expect(simulate().status).toBe("unresolved");
+  expect(simulate().artifactValues["merged.json"]).toBeUndefined();
+  workflow.steps[0]!.then = "stage";
+  expect(simulate().status).toBe("completed");
+});
+
+test("the next recovery session receives and consumes pending handoff evidence", async () => {
+  fs.writeFileSync(file("prompt.md"), "Fix.");
+  const handoff = { id: "pass", type: "handoff", from: "author", to: "fixer", artifacts: ["audit.md"] };
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    handoff, { id: "check", type: "command", command: "exit 1", on_failure: {
+      route_to: { session: "fixer", prompt: "prompt.md" }, on_remediated: { then: "again" }, on_unresolved: { then: "pause" } } },
+    { ...handoff, id: "again" }, done
+  ], { style: "recovery_pipeline", sessions: { author, fixer: { provider: "fixture" } } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  const evidence = store.writeArtifact({ runId: id, id: "audit", path: "audit.md", content: "note", contentType: "text/plain", kind: "fixture" });
+  const received: string[] = [];
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", request => {
+    received.push(...request.inputs.map(input => input.checksum));
+    return { outputs: {}, metadata: { recovery_status: "remediated" } };
+  });
+  const result = await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers);
+  expect(received).toEqual([evidence.checksum!]);
+  expect(result.status).toBe("completed");
+  const sim = simulateAgentFlowWorkflow(workflow, { artifacts: { "audit.md": "note" },
+    steps: { check: { outcome: "failed", recovery: "remediated" } } });
+  expect(sim.status).toBe("completed");
+});
+
+for (const route of ["complete", "continue", "ignore", "gate"]) test("graph joins parallel reviewers at " + route, () => {
+  const workflow = reviewCycle("cancel");
+  const group = workflow.steps[0]!;
+  group.then = route;
+  const graph = buildAgentFlowWorkflowGraph(workflow);
+  const joins = graph.edges.filter(edge => edge.kind === "join");
+  expect(joins.map(edge => edge.to)).toEqual(Array(2).fill(route === "complete" ? "terminal:complete" : "gate"));
+  expect(joins.every(edge => graph.nodes.some(node => node.id === edge.to))).toBe(true);
 });

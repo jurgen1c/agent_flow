@@ -50,6 +50,7 @@ import {
   executeAgentFlowConsult,
   executeAgentFlowDisagreementResolution,
   executeAgentFlowReview,
+  pendingHandoff,
   prepareReviewGroup,
   executeAgentFlowSessionRequest,
   invokeAgentFlowSessionProvider,
@@ -5556,7 +5557,8 @@ async function executeRecoverySession(
   }
   const run = store.getRun(runId)!;
   const resolvedInputs = resolveRecoveryInputs(route.inputs, run.inputs, stepId, failurePath);
-  const inputPaths = new Set<string>();
+  const handoff = pendingHandoff(store, runId, sessionId);
+  const inputPaths = new Set(handoff.paths.keys());
   const sensitiveInputPaths = new Set<string>();
   collectRecoveryArtifactPaths(store, runId, resolvedInputs, inputPaths, sensitiveInputPaths);
   collectRecoveryReferencedSensitiveArtifactPaths(
@@ -5634,6 +5636,7 @@ async function executeRecoverySession(
       throw error;
     }
     const sourceInput = readAgentFlowSessionInput(store, runId, recoveryStepId, artifactPath);
+    handoff.verify(artifactPath, sourceInput.checksum);
     sourceInputChecksums.set(artifactPath, sourceInput.checksum);
     totalSourceInputBytes += artifactPath === inputManifestPath
       ? sourceInputManifestBytes
@@ -6060,6 +6063,7 @@ async function executeRecoverySession(
           recoveryFailureId: failureId,
           recoveryContextRevision: appliedContextRevision
         });
+        handoff.consume();
         return { requestArtifact: requestArtifact.declaredPath };
       });
       if (!settled.settled) continue;
@@ -7431,8 +7435,9 @@ function allocateExternalAttempt(
 ): number | undefined {
   const previous = budget.attempts.get(stepId) ?? 0;
   const limit = budget.stepAttemptLimits.get(stepId);
-  if (!recovering && limit !== undefined && previous + 1 > limit
-      && previous + 1 - store.receiptRecoveryCount(runId, stepId) > limit) return undefined;
+  // Only a durable claim can precede a dispatch. A rejected preflight or
+  // reconciliation still gets a history row but consumes no dispatch budget.
+  if (!recovering && limit !== undefined && store.externalDispatchCount(runId, stepId) + 1 > limit) return undefined;
   budget.attempts.set(stepId, previous + 1);
   return previous + 1;
 }

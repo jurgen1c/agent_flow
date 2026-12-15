@@ -155,18 +155,33 @@ export function buildAgentFlowWorkflowGraph(workflow: AgentFlowWorkflow): AgentF
     }
 
     const targets = explicitTargets(step);
+    let success = hasPrimaryControlTarget(step) ? undefined : nextId;
     for (const target of targets) {
+      const primary = target.kind === "then" || target.kind === "goto";
       if (stepIds.has(target.to)) {
+        if (primary) success = target.to;
         edges.push({ from: source, to: target.to, kind: target.kind, ...(target.label === undefined ? {} : { label: target.label }) });
       } else if (["continue", "ignore"].includes(target.to)) {
+        if (primary) success = nextId;
         if (nextId !== undefined) edges.push({ from: source, to: nextId, kind: "next" });
       } else if (isTerminalTarget(target.to)) {
         const terminalId = `terminal:${target.to}`;
+        if (primary) success = terminalId;
         nodes.push({ id: terminalId, type: "terminal", path: terminalId, label: target.to });
         edges.push({ from: source, to: terminalId, kind: target.kind, ...(target.label === undefined ? {} : { label: target.label }) });
       }
     }
 
+    if (step.type === "parallel") {
+      const members = step.steps ?? step.branches;
+      if (Array.isArray(members) && members.every(member => isRecord(member) && member.type === "review")) {
+        // Reuse the resolved success edge, including terminal nodes and named steps.
+        if (success) for (const member of members) {
+          const id = isRecord(member) ? nonEmptyString(member.id) : undefined;
+          if (id) edges.push({ from: id, to: success, kind: "join" });
+        }
+      }
+    }
     if (step.type === "manual_gate") {
       for (const option of stringValues(step.options)) {
         if (option === "reject" && !targets.some((target) => target.kind === "on_reject")) {
@@ -298,8 +313,6 @@ function collectStepList(
           const child = member as AgentFlowWorkflowStep;
           collectStepList([child], stepPath + ".steps", nodes, edges, locatedSteps,
             { id, label: String(child.reviewer), kind: "branch" }, offset);
-          const join = nonEmptyString(step.then) ?? nonEmptyString(step.goto) ?? nextId;
-          if (join && child.id) edges.push({ from: child.id, to: join, kind: "join" });
         });
       } else if (Array.isArray(nested)) {
         collectStepList(

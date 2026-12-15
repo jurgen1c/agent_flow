@@ -549,6 +549,11 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
       return { kind: "terminal", status: "unresolved" };
     }
   }
+  if (type === "external_action" && step.staging_consent !== undefined &&
+      (step.staging_consent === step.approval || state.approvalStatuses.get(String(step.staging_consent)) !== "approved")) {
+    addUnresolved(state, id, "External action requires current, separate staging consent.");
+    return { kind: "terminal", status: "unresolved" };
+  }
   if (type === "external_action" && state.approvalStatuses.get(String(step.approval)) !== "approved") {
     addUnresolved(state, id, "External action requires a successful human decision in this fixture.");
     return { kind: "terminal", status: "unresolved" };
@@ -2048,6 +2053,7 @@ function failureControl(
       return { kind: "terminal", status: "unresolved" };
     }
 
+    if (routeSession !== undefined) state.handoffs.delete(routeSession);
     const handlerName = stepFixture.recovery === "remediated" ? "on_remediated" : "on_unresolved";
     const handler = isRecord(onFailure?.[handlerName]) ? onFailure[handlerName] : undefined;
     const recoveryTarget = nonEmptyString(handler?.then) ?? nonEmptyString(handler?.return_to);
@@ -2074,8 +2080,9 @@ function preflightSimulationRecoveryInputs(
   route: AgentFlowYamlMapping | undefined,
   sessionRoute: boolean
 ): void {
-  const declared = isRecord(route?.inputs) ? route.inputs : undefined;
-  if (declared === undefined) return;
+  const recipient = nonEmptyString(route?.session);
+  const declared = isRecord(route?.inputs) ? route.inputs : {};
+  if (!Object.keys(declared).length && (!recipient || !state.handoffs.has(recipient))) return;
   const resolved = Object.fromEntries(Object.entries(declared).map(([key, value]) => [
     key,
     resolveSimulationRecoveryInputValue(value, state, stepId)
@@ -2101,6 +2108,11 @@ function preflightSimulationRecoveryInputs(
     state,
     sensitiveArtifactPaths
   );
+  if (recipient) {
+    const evidence = [...artifactPaths];
+    addHandoffInputs(state, recipient, evidence);
+    for (const path of evidence) artifactPaths.add(path);
+  }
   const hasInputManifest = Object.keys(resolved).length > 0;
   if (sessionRoute && artifactPaths.size + (hasInputManifest ? 1 : 0) > MAX_AGENT_FLOW_SESSION_INPUTS) {
     throw new Error(

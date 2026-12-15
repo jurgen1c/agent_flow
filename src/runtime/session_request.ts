@@ -694,6 +694,35 @@ async function executeAgentFlowSessionStep(
   return (await prepareSessionStep(...args))();
 }
 
+export function pendingHandoff(store: AgentFlowRunStateStore, runId: string, sessionId: string) {
+  const transfers = mapping(store.getRun(runId)!.context.handoffs);
+  const transfer = transfers && Object.hasOwn(transfers, sessionId) ? mapping(transfers[sessionId]) : undefined;
+  const paths = new Map<string, string>();
+  if (transfer) {
+    if (!Array.isArray(transfer.evidence)) throw new AgentFlowSessionRequestError("Invalid handoff evidence.");
+    for (const entry of transfer.evidence) {
+      const item = mapping(entry);
+      if (typeof item?.path !== "string" || typeof item.checksum !== "string")
+        throw new AgentFlowSessionRequestError("Invalid handoff evidence.");
+      paths.set(item.path, item.checksum);
+    }
+  }
+  return {
+    paths,
+    verify(path: string, checksum: string) {
+      if (paths.has(path) && paths.get(path) !== checksum) throw new AgentFlowSessionRequestError("Handoff evidence changed.");
+    },
+    consume() {
+      if (!transfer) return;
+      const current = store.getRun(runId)!.context;
+      const remaining = { ...mapping(current.handoffs) };
+      if (!isDeepStrictEqual(remaining[sessionId], transfer)) throw new AgentFlowSessionRequestError("Stale handoff.");
+      delete remaining[sessionId];
+      store.updateRun(runId, { context: { ...current, handoffs: remaining as AgentFlowRunStateValue } });
+    }
+  };
+}
+
 async function prepareSessionStep(
   store: AgentFlowRunStateStore,
   runId: string,
@@ -1023,17 +1052,9 @@ async function prepareSessionStep(
       "AGENT_FLOW_SESSION_INPUT_LIMIT"
     );
   }
-  const transfers = mapping(run.context.handoffs as AgentFlowYamlValue);
-  const transfer = transfers && Object.hasOwn(transfers, sessionId) ? mapping(transfers[sessionId]) : undefined;
-  if (transfer && Array.isArray(transfer.evidence)) {
-    for (const entry of transfer.evidence) {
-      const item = mapping(entry);
-      if (typeof item?.path !== "string" || store.readArtifact(runId, item.path).artifact.checksum !== item.checksum)
-        throw new AgentFlowSessionRequestError("Handoff evidence changed.");
-      if (!inputPaths.includes(item.path)) inputPaths.push(item.path);
-    }
-    if (inputPaths.length > MAX_AGENT_FLOW_SESSION_INPUTS) throw new AgentFlowSessionRequestError("Too many handoff inputs.");
-  }
+  const handoff = pendingHandoff(store, runId, sessionId);
+  for (const path of handoff.paths.keys()) if (!inputPaths.includes(path)) inputPaths.push(path);
+  if (inputPaths.length > MAX_AGENT_FLOW_SESSION_INPUTS) throw new AgentFlowSessionRequestError("Too many handoff inputs.");
   if (kind === "approval") {
     const evidenceCollision = outputPaths.find((outputPath) => inputPaths.includes(outputPath));
     if (evidenceCollision !== undefined) {
@@ -1104,6 +1125,7 @@ async function prepareSessionStep(
       );
     }
     if (securedInput.redacted) redactedInputPaths.add(inputPath);
+    handoff.verify(inputPath, sourceInput.checksum);
     sourceInputEvidence.push({ path: inputPath, checksum: sourceInput.checksum });
     inputs.push(input);
   }
@@ -1471,13 +1493,7 @@ async function prepareSessionStep(
           ...(approvalResult === undefined ? {} : { approvalResult }),
           ...(externalSessionId === undefined ? {} : { externalSessionId })
         };
-        if (transfer) {
-          const current = store.getRun(runId)!.context;
-          const remaining = { ...mapping(current.handoffs as AgentFlowYamlValue) };
-          if (!isDeepStrictEqual(remaining[sessionId], transfer)) throw new AgentFlowSessionRequestError("Stale handoff.");
-          delete remaining[sessionId];
-          store.updateRun(runId, { context: { ...current, handoffs: remaining as AgentFlowRunStateValue } });
-        }
+        handoff.consume();
         options.finalize?.(result);
         return result;
       } catch (error) {

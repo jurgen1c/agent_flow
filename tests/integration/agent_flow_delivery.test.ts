@@ -158,7 +158,7 @@ test("environment checks bind the source and report to the configured repository
   try {
     for (const reconcile of [false, true]) {
       const verify = (source: object, proof: object) => {
-        fs.writeFileSync(program, "#!/bin/sh\ncat >/dev/null\necho '" + JSON.stringify(proof) + "'\n", { mode: 0o700 });
+        fs.writeFileSync(program, "#!/bin/sh\necho called >> trace\ncat >/dev/null\necho '" + JSON.stringify(proof) + "'\n", { mode: 0o700 });
         return deliver({
           target: { driver: "program", settings, program, reconcile_program: program },
           root, digest, signal: new AbortController().signal, reconcile,
@@ -167,6 +167,12 @@ test("environment checks bind the source and report to the configured repository
       };
       const source = { sha, repository };
       const proof = { ...report, ...(reconcile ? { idempotencyKey: digest } : {}) };
+      for (const bad of [undefined, "short"]) {
+        const trace = path.join(root, "trace");
+        const calls = fs.existsSync(trace) ? fs.statSync(trace).size : 0;
+        await expect(verify({ ...source, sha: bad }, proof)).rejects.toThrow();
+        expect(fs.existsSync(trace) ? fs.statSync(trace).size : 0).toBe(calls);
+      }
       expect(await verify(source, proof)).toEqual(report);
       for (const wrong of [undefined, "other/repo"]) {
         await expect(verify({ ...source, repository: wrong }, proof)).rejects.toThrow();
