@@ -568,11 +568,11 @@ export async function executeExternal(
         const json = JSON.stringify(failure.evidence);
         const safe = redactAgentFlowSensitiveText(json) === json
           ? json : JSON.stringify({ stage: "workspace", withheld: true });
-        store.finishReceipt(runId, key, "failed", safe);
+        await store.settleExternalReceipt(runId, key, "failed", safe);
       }
       throw failure;
     }
-    if (!store.runLockInterruption()) store.finishReceipt(runId, key, "uncertain");
+    if (!store.runLockInterruption()) await store.settleExternalReceipt(runId, key, "uncertain");
     throw new UncertainDelivery(
       "Delivery unconfirmed. Reconcile with the destination before continuing. Resume only checks existing delivery."
     );
@@ -581,6 +581,6 @@ export async function executeExternal(
   }
   // The adapter confirmed delivery. Local persistence failures must never
   // enter transport error handling or downgrade the result to uncertain.
-  await store.confirmExternalReceipt(runId, key, json);
+  await store.settleExternalReceipt(runId, key, "completed", json);
   return { result, destination };
 }

@@ -3146,3 +3146,40 @@ test("preview retains the BOM of approved UTF-8 evidence", async () => {
   const artifact = store.writeArtifact({ runId: id, id: "doc", path: "doc.md", kind: "fixture", contentType: "text/plain", content: text });
   expect(inspectionPreview(store, id, "doc.md", artifact.checksum!)).toMatchObject({ text, redacted: false });
 });
+
+for (const busyWrites of [1, 3]) test("uncertain receipt survives SQLite contention, retries=" + busyWrites, async () => {
+  const program = `exec node -e '
+    const fs = require("node:fs");
+    const req = JSON.parse(fs.readFileSync(0, "utf8"));
+    fs.appendFileSync("trace", req.mode + "\\n");
+    if (req.mode === "execute") process.exit(1);
+    console.log(JSON.stringify({ id: "ok", verified: true, idempotencyKey: req.idempotencyKey }));
+  '`;
+  expect((await delivery("message.md", "deny", program)).code).toBe(3);
+  const runtime = { config: { configPath: file("installer.yml") } };
+  await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "provide_input", answer: "hello" }, runtime);
+  const finish = store.finishReceipt.bind(store);
+  let writes = 0;
+  store.finishReceipt = (run, key, status, result) => {
+    if (key.startsWith("external:") && status === "uncertain" && ++writes <= busyWrites) {
+      throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+    }
+    finish(run, key, status, result);
+  };
+  expect((await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "approve" }, runtime)).status).toBe("paused");
+  expect(writes).toBe(Math.min(busyWrites + 1, 3));
+  expect(store.recentReceipts(id)[0]?.status).toBe(busyWrites === 1 ? "uncertain" : "running");
+  expect((await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "resume" }, runtime)).status).toBe("completed");
+  expect(fs.readFileSync(file("trace"), "utf8")).toBe("execute\nreconcile\n");
+});
+
+test("run summary search folds Unicode before applying page limits", () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([done], { name: "École" })));
+  const other = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([done], { name: "Other" })));
+  for (const runId of ["Étude-1", "Étude-2"]) createAgentFlowLifecycleRun(store, { id: runId, workflow });
+  for (let index = 0; index < 260; index++) store.createRun({ id: "遠-" + index, workflow: other });
+  const first = store.runSummaries({ query: "école", limit: 1 });
+  expect(first.map(run => run.id)).toEqual(["Étude-2"]);
+  const second = store.runSummaries({ query: "éTuDe", limit: 1, before: [first[0]!.createdAt, first[0]!.id] });
+  expect(second.map(run => run.id)).toEqual(["Étude-1"]);
+});

@@ -997,15 +997,31 @@ export class AgentFlowRunStateStore {
     limit: number; before?: [string, string]; query?: string; review?: boolean;
   }): Omit<AgentFlowRunRecord, "inputs" | "context" | "output" | "error">[] {
     this.assertOpen();
+    if (options?.query) {
+      // SQLite lower() folds ASCII only. Scan indexed batches using the
+      // inspector's Unicode matching and count matches toward the page limit.
+      const query = options.query.toLowerCase();
+      const matches: ReturnType<AgentFlowRunStateStore["runSummaries"]> = [];
+      let before = options.before;
+      const batchSize = 256;
+      while (matches.length < options.limit) {
+        const batch = this.runSummaries({ limit: batchSize, before, review: options.review });
+        for (const row of batch) {
+          const text = [row.id, row.workflowName, row.status, row.currentStepId].filter(Boolean).join(" ");
+          if (text.toLowerCase().includes(query)) matches.push(row);
+          if (matches.length === options.limit) return matches;
+        }
+        if (batch.length < batchSize) break;
+        const last = batch.at(-1)!;
+        before = [last.createdAt, last.id];
+      }
+      return matches;
+    }
     const conditions: string[] = [];
     const params: (number | string)[] = [];
     if (options?.before) {
       conditions.push("(created_at, id) < (?, ?)");
       params.push(...options.before);
-    }
-    if (options?.query) {
-      conditions.push("instr(lower(id || ' ' || workflow_name || ' ' || status || ' ' || coalesce(current_step_id, '')), lower(?)) > 0");
-      params.push(options.query);
     }
     if (options?.review) {
       conditions.push("status = 'paused' AND json_extract(context_json, '$.waiting.kind') IN ('approval','manual_gate','input_request','disagreement','workflow')");
@@ -1222,18 +1238,20 @@ export class AgentFlowRunStateStore {
     return active;
   }
 
-  async confirmExternalReceipt(runId: string, id: string, result: string): Promise<void> {
-    // Only retry the local transaction, never the already confirmed effect.
+  async settleExternalReceipt(
+    runId: string, id: string, status: "completed" | "uncertain" | "failed", result?: string
+  ): Promise<void> {
+    // Only retry the local transaction, never the dispatched effect.
     for (let attempt = 1; ; attempt++) {
       const interruption = this.runLockInterruption();
       if (interruption) throw interruption;
       try {
         this.withRunStateTransaction(runId, () => {
           this.requireExternalReceiptOwner(runId);
-          this.finishReceipt(runId, id, "completed", result);
+          this.finishReceipt(runId, id, status, result);
           const saved = this.receipt(runId, id);
-          if (saved?.status !== "completed" || saved.result !== result)
-            throw new AgentFlowRunStateError("External receipt could not be confirmed.");
+          if (saved?.status !== status || saved.result !== (result ?? null))
+            throw new AgentFlowRunStateError("External receipt could not be settled.");
         });
         return;
       } catch (error) {
