@@ -345,3 +345,34 @@ test("Calendar validates offset-aware start and end before pinning or dispatch",
     expect(event.requests).toHaveLength(0);
   }
 });
+
+test("Jira update verifies issue identity and the approved description after a 204", async () => {
+  const description = { type: "doc", version: 1, content: [{ type: "paragraph", content: [{ type: "text", text: "message" }] }] };
+  const issue = { key: "EX-1", id: "42", fields: { description } };
+  const update = (readback: unknown, target = "EX-1") =>
+    mock("jira.update", { issue: target }, [new Response(null, { status: 204 }), readback]);
+  for (const target of ["EX-1", "42"]) {
+    const adapter = update(issue, target);
+    expect(await adapter.send()).toEqual({ id: "EX-1" });
+    expect(adapter.requests[0]).toMatchObject({ method: "PUT", body: { fields: { description } } });
+    expect(adapter.requests[1]?.url).toEndWith("/issue/" + target);
+  }
+  for (const readback of [{ ...issue, key: "EX-2" }, { ...issue, fields: { description: "old" } }, { key: "EX-1" }]) {
+    await expect(update(readback).send()).rejects.toThrow("Issue unconfirmed");
+  }
+  await expect(update(issue, "43").send()).rejects.toThrow("Issue unconfirmed");
+});
+
+test("Gmail rejects a malformed UTF-8 identifier after dispatch", async () => {
+  const bytes = Buffer.concat([Buffer.from('{"id":"'), Buffer.from([0xff]), Buffer.from('"}')]);
+  const mail = mock("gmail", { to: "a@example.invalid", subject: "Hello" }, [new Response(bytes)]);
+  await expect(mail.send()).rejects.toThrow();
+  expect(mail.count()).toBe(1);
+});
+
+test("Slack requires explicit boolean confirmation", async () => {
+  for (const ok of ["false", "true", 1]) {
+    const adapter = mock("slack", { channel: "C1" }, [{ ok, channel: "C1", ts: "111.222" }]);
+    await expect(adapter.send()).rejects.toThrow("Message unconfirmed");
+  }
+});

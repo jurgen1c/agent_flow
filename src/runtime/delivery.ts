@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import path from "node:path";
 import fs from "node:fs";
 import os from "node:os";
@@ -136,7 +137,9 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
     if (body !== undefined && suffix !== "/graphql") d.beforeDispatch?.();
     const response = await (d.transport ?? fetch)(url.href, options);
     if (!response.ok) throw new Error("Service rejected request.");
-    return response.status === 204 ? {} : await response.json();
+    if (response.status === 204) return {};
+    const json = new TextDecoder("utf-8", { fatal: true }).decode(await response.arrayBuffer());
+    return JSON.parse(json);
   };
   validateDeliverySettings(d.target);
   if (d.target.token_env) required(d.token);
@@ -237,7 +240,7 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
       unfurl_links: false,
       unfurl_media: false
     });
-    if (!response.ok || response.channel !== s.channel || response.warning === "message_truncated" ||
+    if (response.ok !== true || response.channel !== s.channel || response.warning === "message_truncated" ||
         response.response_metadata?.warnings?.includes("message_truncated")) throw new Error("Message unconfirmed.");
     return { id: required(response.ts), channel: s.channel! };
   }
@@ -297,7 +300,13 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
     const issue = "/" + encodeURIComponent(key("issue"));
     if (driver === "jira.comment") return { id: required((await jira(issue + "/comment", { body: doc })).id) };
     await jira(issue, { fields: { description: doc } }, "PUT");
-    return { id: required((await jira(issue)).key) };
+    const updated = await jira(issue);
+    const expected = key("issue");
+    const identity = /^\d+$/.test(expected) ? updated.id : updated.key;
+    if (identity !== expected || !isDeepStrictEqual(updated.fields?.description, doc)) {
+      throw new Error("Issue unconfirmed.");
+    }
+    return { id: required(updated.key) };
   }
   const repo = key("repository");
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new Error("Invalid repository.");

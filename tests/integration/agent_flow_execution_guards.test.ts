@@ -2302,12 +2302,12 @@ for (const policy of [undefined, "pause", " pause ", "fail"]) test("review group
   }
 });
 
-test("preview applies full sensitive path policy to renamed attachments", async () => {
+for (const sourcePath of [".ssh/config", "report.csv"]) test("preview enforces source policy for renamed " + sourcePath, async () => {
   const { inspectionPreview } = await import("../../src/runtime/run_inspection");
   const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([done], { policies: { sensitive_inputs: "allow" } })));
   createAgentFlowLifecycleRun(store, { id, workflow });
-  const content = "local fixture";
-  const original = store.writeArtifact({ runId: id, id: "source", kind: "fixture", path: ".ssh/config", contentType: "text/plain", content });
+  const content = "column,value\nfirst,local";
+  const original = store.writeArtifact({ runId: id, id: "source", kind: "fixture", path: sourcePath, contentType: "text/plain", content });
   const copy = store.writeArtifact({ runId: id, id: "copy", kind: "failure_attachment", path: "attachments/config",
     metadata: { sourcePath: original.declaredPath }, contentType: "text/plain", content });
   expect(inspectionPreview(store, id, original.declaredPath, original.checksum!)).toBeNull();

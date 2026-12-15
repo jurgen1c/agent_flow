@@ -725,9 +725,20 @@ export function inspectionGraph(store: AgentFlowRunStateStore, runId: string) {
   return { ...graph, attempts: store.latestStepStatuses(runId) };
 }
 
+function previewText(store: AgentFlowRunStateStore, artifact: AgentFlowArtifactRecord, raw: string): string | null {
+  const workflow = requireInspectionRun(store, artifact.runId).context.workflow;
+  if (!isMapping(workflow)) return null;
+  const policies = isMapping(workflow.policies) ? workflow.policies : {};
+  // Model input permissions never relax inspector redaction.
+  const sanitized = secureAgentFlowTextInput({
+    ...workflow, policies: { sensitive_inputs: policies.sensitive_inputs === "deny" ? "deny" : "redact" }
+  } as unknown as AgentFlowWorkflow, "Evidence", raw, artifact.declaredPath, artifact.contentType ?? undefined);
+  return redactAgentFlowSensitiveText(sanitized.value);
+}
+
 // Copies have their own kind and may be renamed. Follow the recorded
 // source, including older copies, without changing inspection state.
-function previewAllowed(store: AgentFlowRunStateStore, artifact: AgentFlowArtifactRecord): boolean {
+function previewAllowed(store: AgentFlowRunStateStore, artifact: AgentFlowArtifactRecord, raw: string, text: string): boolean {
   const seen = new Set<string>();
   for (;;) {
     const path = artifact.declaredPath;
@@ -735,7 +746,13 @@ function previewAllowed(store: AgentFlowRunStateStore, artifact: AgentFlowArtifa
     if (seen.has(key) || artifact.kind === "input_request" || agentFlowPathLooksSensitive(path) ||
         path.split(/[/.]/).some(agentFlowInputKeyLooksSensitive) ||
         /(?:^|\/)\.env(?:$|\.)|\.(?:pem|key|p12)$/i.test(path)) return false;
-    if (seen.size > 0) store.readArtifactRecordForInspection(artifact, { maxBytes: 128 * 1024 });
+    if (seen.size > 0) {
+      store.readArtifactRecordForInspection(artifact, { maxBytes: 128 * 1024 });
+      // Equal checksums bind the bytes. A rename or a different workflow
+      // may still change the required redaction or prohibit this format.
+      const sourceText = previewText(store, artifact, raw);
+      if (sourceText !== raw && sourceText !== text) return false;
+    }
     seen.add(key);
     const meta = artifact.metadata;
     const attachment = artifact.kind === "failure_attachment" && typeof meta.sourcePath === "string";
@@ -755,18 +772,11 @@ export function inspectionPreview(store: AgentFlowRunStateStore, runId: string, 
   const artifact = store.getArtifactMetadataForInspection(runId, path);
   if (!artifact || artifact.checksum !== checksum || !["available", "overwritten"].includes(artifact.status)) return null;
   try {
-    if (!previewAllowed(store, artifact)) return null;
     const snapshot = store.readArtifactRecordForInspection(artifact, { maxBytes: 128 * 1024 });
     const raw = new TextDecoder("utf-8", { fatal: true }).decode(snapshot.content);
     if (raw.includes("\0") || raw.includes("PRIVATE KEY-----")) return null;
-    const workflow = requireInspectionRun(store, runId).context.workflow;
-    if (!isMapping(workflow)) return null;
-    const policies = isMapping(workflow.policies) ? workflow.policies : {};
-    // Model input permissions never relax inspector redaction.
-    const sanitized = secureAgentFlowTextInput({
-      ...workflow, policies: { sensitive_inputs: policies.sensitive_inputs === "deny" ? "deny" : "redact" }
-    } as unknown as AgentFlowWorkflow, "Evidence", raw, path, artifact.contentType ?? undefined);
-    const text = redactAgentFlowSensitiveText(sanitized.value);
+    const text = previewText(store, artifact, raw);
+    if (text === null || !previewAllowed(store, artifact, raw, text)) return null;
     return { path, checksum, text, redacted: text !== raw };
   } catch {
     return null;
