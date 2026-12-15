@@ -39,6 +39,7 @@ import {
   manualGateRoutes,
   conditionHasExplicitRoutes,
   successRoutes,
+  reachableExecutionSteps,
   isReviewBoundary,
   reviewMembers,
   workflowReviewCycleStepIds,
@@ -3534,26 +3535,9 @@ export function executionPreflight(workflow: AgentFlowWorkflow) {
   const reviewChildren = new Set(contexts.flatMap(({ type, step }) =>
     type === "parallel" && executableReviewGroup(workflow, step)
       ? reviewMembers(step).map(child => String(child.id).trim()) : []));
-  const byId = new Map(contexts.map((entry) => [entry.id, entry]));
-  const byPath = new Map(contexts.map(entry => [entry.path, entry]));
-  const ids = new Set(contexts.flatMap(entry => entry.id ?? []));
-  // Direct jumps retain entered ancestors only. The same body step can
-  // therefore have different continuations depending on its entry route.
-  type Cursor = { context: StepContext; frames: StepContext[]; exiting?: boolean };
-  const pending: Cursor[] = contexts.length ? [{ context: contexts[0]!, frames: [] }] : [];
-  const visited = new Set<string>();
-  while (pending.length) {
-    const { context, frames, exiting } = pending.pop()!;
-    const { step, type, id } = context;
-    if (!id) continue;
-    const key = JSON.stringify([id, exiting, ...frames.map(frame => frame.id)]);
-    if (visited.has(key)) continue;
-    visited.add(key);
-    if (type === "loop" && !exiting) {
-      const first = byPath.get(context.path + ".body[0]");
-      if (first) pending.push({ context: first, frames: [...frames, context] });
-      continue;
-    }
+  const reachable = reachableExecutionSteps(workflow.steps);
+  for (const { step, type, id } of contexts) {
+    if (!id || !reachable.has(id)) continue;
     if (type === "parallel") reachableGroups.add(id);
     if ((type === "parallel" && !executableReviewGroup(workflow, step)) ||
         (type === "handoff" && (step.output !== undefined || step.outputs !== undefined ||
@@ -3564,29 +3548,6 @@ export function executionPreflight(workflow: AgentFlowWorkflow) {
     const routes = directTargets(step);
     for (const target of routes) {
       if (reviewChildren.has(target)) blockers.push(`Route to the review group instead of its member ${target}.`);
-      const destination = byId.get(target);
-      if (destination) pending.push({
-        context: destination,
-        frames: frames.filter(frame => destination.path.startsWith(frame.path + ".body["))
-      });
-    }
-    // Execution can resume at the next sibling even when a terminal pause
-    // or an interaction route suppresses the ordinary success edge.
-    const failure = step.on_failure;
-    const handlers = isRecord(failure) ? [failure, failure.on_remediated, failure.on_unresolved] : [failure];
-    const canAdvance = type !== "result" && (!hasPrimaryControlTarget(step, ids)
-        || (!byId.has("pause") && routes.includes("pause"))
-        || handlers.some(handler => {
-          const target = nonEmptyString(isRecord(handler) ? handler.then : handler);
-          return target !== undefined && ["continue", "ignore"].includes(target)
-            && (handler === failure || !byId.has(target));
-        }));
-    const loopContinue = type === "result" && nonEmptyString(step.status) === "continue";
-    if (canAdvance || loopContinue) {
-      const next = context.path.replace(/\[(\d+)\]$/, (_, index) => "[" + (Number(index) + 1) + "]");
-      const sibling = byPath.get(next);
-      if (sibling && !loopContinue) pending.push({ context: sibling, frames });
-      else if (frames.length) pending.push({ context: frames.at(-1)!, frames: frames.slice(0, -1), exiting: true });
     }
   }
   return { blockers: [...new Set(blockers)], reachableGroups };

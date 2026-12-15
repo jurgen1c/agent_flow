@@ -220,7 +220,10 @@ export function workflowReviewCycleStepIds(workflow: AgentFlowWorkflow): Set<str
 }
 
 export function collectAgentFlowReviewCycleStepIds(steps: AgentFlowWorkflowStep[]): Set<string> {
-  const { graph, reviewIds } = collectReviewCycleGraph(steps);
+  return cyclicReviewIds(collectReviewCycleGraph(steps));
+}
+
+function cyclicReviewIds({ graph, reviewIds }: ReturnType<typeof collectReviewCycleGraph>): Set<string> {
   const cycleIds = new Set<string>();
   for (const reviewId of reviewIds) {
     const returnsToReview = [...(graph.get(reviewId) ?? [])]
@@ -237,8 +240,9 @@ export function collectAgentFlowReviewCyclePathStepIds(steps: AgentFlowWorkflowS
 export function collectAgentFlowReviewCyclePathReviewIds(
   steps: AgentFlowWorkflowStep[]
 ): Map<string, Set<string>> {
-  const { graph } = collectReviewCycleGraph(steps);
-  const cycleReviewIds = collectAgentFlowReviewCycleStepIds(steps);
+  const routes = collectReviewCycleGraph(steps);
+  const { graph } = routes;
+  const cycleReviewIds = cyclicReviewIds(routes);
   const reviewIdsByPathStep = new Map<string, Set<string>>();
   for (const reviewId of cycleReviewIds) {
     for (const candidate of reachableFrom(reviewId, graph)) {
@@ -316,7 +320,33 @@ function collectReviewCycleGraph(steps: AgentFlowWorkflowStep[]): {
   reviewIds: string[];
 } {
   const locations = collectStepLocations(steps);
-  const graph = new Map<string, Set<string>>([...locations.keys()].map((id) => [id, new Set()]));
+  const { graph } = executionGraph(steps, locations);
+  for (const [id, location] of locations) {
+    const group = location.steps[location.index]!;
+    const members = group.steps ?? group.branches;
+    if (nonEmptyString(group.type) !== "parallel" || !Array.isArray(members) || !isReviewBoundary(group)) continue;
+    const after = graph.get(id)!;
+    const children = (members as AgentFlowWorkflowStep[]).flatMap(member => nonEmptyString(member.id) ?? []);
+    graph.set(id, new Set(children));
+    // Simulation-only branches may have their own routes. Keep these
+    // explicit edges without inserting fallthrough between peer reviewers.
+    for (const member of members as AgentFlowWorkflowStep[]) {
+      const child = nonEmptyString(member.id);
+      if (child) graph.set(child, new Set([...after, ...successRoutes(member).filter(target => locations.has(target))]));
+    }
+  }
+  const reviewIds = [...locations]
+    .filter(([, location]) => isReviewBoundary(location.steps[location.index]!))
+    .map(([id]) => id);
+  return { graph, reviewIds };
+}
+
+export function reachableExecutionSteps(steps: AgentFlowWorkflowStep[]): Set<string> {
+  return executionGraph(steps, collectStepLocations(steps)).reachable;
+}
+
+function executionGraph(steps: AgentFlowWorkflowStep[], locations: Map<string, StepLocation>) {
+  const routes = new Map<string, Set<string>>([...locations.keys()].map((id) => [id, new Set()]));
   const fallsThrough = new Set<string>();
   for (const [id, location] of locations) {
     const step = location.steps[location.index]!;
@@ -339,7 +369,7 @@ function collectReviewCycleGraph(steps: AgentFlowWorkflowStep[]): {
     }
     for (const target of targets) {
       const normalized = nonEmptyString(target);
-      if (normalized !== undefined && locations.has(normalized)) graph.get(id)!.add(normalized);
+      if (normalized !== undefined && locations.has(normalized)) routes.get(id)!.add(normalized);
     }
     const hasExplicitSuccess = type === "manual_gate" ? manualGateRoutes(step).every(target => hasStaticSuccessTarget(target, locations))
       : type === "condition"
@@ -350,47 +380,58 @@ function collectReviewCycleGraph(steps: AgentFlowWorkflowStep[]): {
     const resumesAtSibling = !locations.has("pause") && targets.some(target => nonEmptyString(target) === "pause");
     const canAdvance = !hasExplicitSuccess || resumesAtSibling || failureContinues;
     const next = canAdvance ? nonEmptyString(location.steps[location.index + 1]?.id) : undefined;
-    if (next !== undefined && locations.has(next)) graph.get(id)!.add(next);
-    if (canAdvance) fallsThrough.add(id);
+    if (next !== undefined && locations.has(next)) routes.get(id)!.add(next);
+    else if (canAdvance) fallsThrough.add(id);
   }
 
-  // Locations are in parent-first order. Pass each container's successors to
-  // its last member before expanding nested containers, without adding an
-  // unconditional back edge for a bounded loop's internal iterations.
-  for (const [id, location] of locations) {
-    const loop = location.steps[location.index]!;
-    if (nonEmptyString(loop.type) !== "loop" || !Array.isArray(loop.body)) continue;
-    const members = loop.body.filter(isRecord) as AgentFlowWorkflowStep[];
-    const first = nonEmptyString(members[0]?.id);
-    const last = nonEmptyString(members.at(-1)?.id);
-    if (!first || !last || !graph.has(first) || !graph.has(last)) continue;
-    for (const member of members) {
-      const memberId = nonEmptyString(member.id);
-      const endsPass = nonEmptyString(member.type) === "result" && nonEmptyString(member.status) === "continue";
-      if (memberId && graph.has(memberId) && (endsPass || (memberId === last && fallsThrough.has(last)))) {
-        for (const target of graph.get(id)!) graph.get(memberId)!.add(target);
+  // Follow actual frame entry for both preflight and review limits. A jump
+  // into a nested body retains entered ancestors but skips its own header.
+  const graph = new Map<string, Set<string>>([...locations.keys()].map(id => [id, new Set()]));
+  const reachable = new Set<string>();
+  const visited = new Set<string>();
+  const first = nonEmptyString(steps[0]?.id);
+  const pending = first ? [{ id: first, frames: [] as string[] }] : [];
+  while (pending.length) {
+    const { id, frames } = pending.pop()!;
+    const key = JSON.stringify([id, ...frames]);
+    if (visited.has(key)) continue;
+    visited.add(key);
+    const location = locations.get(id);
+    if (!location) continue;
+    reachable.add(id);
+    const step = location.steps[location.index]!;
+    const edges = graph.get(id)!;
+    if (nonEmptyString(step.type) === "loop" && Array.isArray(step.body)) {
+      const child = step.body[0];
+      const entry = isRecord(child) ? nonEmptyString(child.id) : undefined;
+      // Validation also visits malformed definitions with duplicate IDs.
+      if (entry && locations.get(entry)?.ancestors.at(-1) === id && !frames.includes(id)) {
+        edges.add(entry);
+        pending.push({ id: entry, frames: [...frames, id] });
       }
+      continue;
     }
-    graph.set(id, new Set([first]));
-  }
-  for (const [id, location] of locations) {
-    const group = location.steps[location.index]!;
-    const members = group.steps ?? group.branches;
-    if (nonEmptyString(group.type) !== "parallel" || !Array.isArray(members) || !isReviewBoundary(group)) continue;
-    const after = graph.get(id)!;
-    const children = (members as AgentFlowWorkflowStep[]).flatMap(member => nonEmptyString(member.id) ?? []);
-    graph.set(id, new Set(children));
-    // Simulation-only branches may have their own routes. Keep these
-    // explicit edges without inserting fallthrough between peer reviewers.
-    for (const member of members as AgentFlowWorkflowStep[]) {
-      const child = nonEmptyString(member.id);
-      if (child) graph.set(child, new Set([...after, ...successRoutes(member).filter(target => locations.has(target))]));
+
+    // Leaving a body follows the active loop's success routes, without
+    // introducing a review-cycle edge for a bounded iteration itself.
+    let source = id;
+    let active = frames;
+    let advance = nonEmptyString(step.type) === "result" && nonEmptyString(step.status) === "continue";
+    for (;;) {
+      for (const target of routes.get(source) ?? []) {
+        const ancestors = locations.get(target)!.ancestors;
+        edges.add(target);
+        pending.push({ id: target, frames: active.filter(frame => ancestors.includes(frame)) });
+      }
+      if (!active.length || (!advance && !fallsThrough.has(source))) break;
+      source = active.at(-1)!;
+      active = active.slice(0, -1);
+      advance = false;
     }
   }
-  const reviewIds = [...locations]
-    .filter(([, location]) => isReviewBoundary(location.steps[location.index]!))
-    .map(([id]) => id);
-  return { graph, reviewIds };
+  // Keep disconnected routes available to definition-time cycle checks.
+  for (const [id, targets] of routes) if (!reachable.has(id)) graph.set(id, targets);
+  return { graph, reachable };
 }
 
 function hasStaticSuccessTarget(
@@ -404,21 +445,31 @@ function hasStaticSuccessTarget(
     && !target.includes("}}");
 }
 
+interface StepLocation {
+  steps: AgentFlowWorkflowStep[];
+  index: number;
+  ancestors: string[];
+}
+
 function collectStepLocations(
   steps: AgentFlowWorkflowStep[],
-  locations = new Map<string, { steps: AgentFlowWorkflowStep[]; index: number }>()
-): Map<string, { steps: AgentFlowWorkflowStep[]; index: number }> {
+  locations = new Map<string, StepLocation>(),
+  ancestors: string[] = []
+): Map<string, StepLocation> {
   steps.forEach((step, index) => {
     const id = nonEmptyString(step.id);
     if (id !== undefined && nonEmptyString(step.type) !== undefined && !locations.has(id)) {
-      locations.set(id, { steps, index });
+      locations.set(id, { steps, index, ancestors });
     }
     for (const field of ["body", "steps"] as const) {
       const nested = step[field];
-      if (Array.isArray(nested)) collectStepLocations(nested.filter(isRecord) as AgentFlowWorkflowStep[], locations);
+      if (Array.isArray(nested)) {
+        const enters = id && field === "body" && nonEmptyString(step.type) === "loop";
+        collectStepLocations(nested.filter(isRecord) as AgentFlowWorkflowStep[], locations, enters ? [...ancestors, id] : ancestors);
+      }
     }
     if (nonEmptyString(step.type) === "parallel" && Array.isArray(step.branches)) {
-      collectStepLocations(step.branches.filter(isRecord) as AgentFlowWorkflowStep[], locations);
+      collectStepLocations(step.branches.filter(isRecord) as AgentFlowWorkflowStep[], locations, ancestors);
     }
   });
   return locations;

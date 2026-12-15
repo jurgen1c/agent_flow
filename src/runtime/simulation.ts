@@ -573,7 +573,7 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
         const path = canonicalArtifactName(String(entry));
         const value = state.artifactValues.get(path);
         if (value === undefined) preflightAgentFlowTextInputPath(state.workflow, "External action evidence", path);
-        else total = checkExternalEvidence(state.workflow, path, typeof value === "string" ? value : JSON.stringify(value), total);
+        else total = checkExternalEvidence(state.workflow, path, simulatedInputText(value), total);
       }
     } catch {
       state.visitedSteps.at(-1)!.outcome = "failed";
@@ -2054,7 +2054,7 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
         control = runSequence(nested.filter(isRecord) as AgentFlowWorkflowStep[], state, insideLoop);
         if (control.kind !== "done") break;
       }
-      if (reviews && control.kind !== "done") {
+      if (reviews && control.kind === "terminal" && control.status !== "completed") {
         // Review outputs and consumed transfers are committed as one unit.
         state.artifacts = initialArtifacts;
         state.artifactValues = initialArtifactValues;
@@ -2065,7 +2065,7 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
         state.approvalInvalidations = initialApprovalInvalidations;
         state.handoffs = initialHandoffs;
         groupVisit.outcome = "failed";
-        if (control.kind === "terminal" && control.status === "paused" &&
+        if (control.status === "paused" &&
             state.failureAttempts.get(branchId) === state.visits.get(branchId) && state.visits.has(branchId)) {
           // Replace the member's provisional pause with the group decision.
           state.terminalStates.length = priorTerminals;

@@ -2654,3 +2654,78 @@ for (const policy of ["pause", "fail"]) test("oversized simulated transfer stops
   expect(failed.status).toBe(policy === "pause" ? "paused" : "failed");
   expect(failed.visitedSteps.map(step => step.id)).toEqual(["transfer"]);
 });
+
+test("review cycle detection follows the active loop when a jump skips a header", async () => {
+  const workflow = reviewCycle("cancel");
+  const member = (workflow.steps[0]!.steps as typeof workflow.steps)[0]!;
+  workflow.steps = [
+    { id: "outer", type: "loop", max_iterations: 1, body: [
+      { id: "jump", type: "command", command: "true", then: "left" },
+      { id: "inner", type: "loop", max_iterations: 1, then: "complete", body: [member] }
+    ] },
+    { id: "revise", type: "command", command: "true", then: "outer" }
+  ];
+  workflow.limits = { max_recovery_cycles: 4 };
+  Object.assign(workflow.collaboration!, { on_disagreement: { strategy: "fail" } });
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const approved = { status: "approved", findings: [] };
+  const sim = simulateAgentFlowWorkflow(workflow, { artifacts: { "patch.md": "diff" }, steps: {
+    left: { outputs: { "left.json": approved } }
+  } });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  store.writeArtifact({ id: "patch", runId: id, path: "patch.md", kind: "fixture", contentType: "text/plain", content: "diff" });
+  let calls = 0;
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", () => {
+    calls++;
+    return { outputs: { "left.json": JSON.stringify(approved) } };
+  });
+  const result = await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers);
+  expect(calls).toBe(1);
+  expect(result.status).toBe("failed");
+  expect(sim.status).toBe("failed");
+  expect(sim.visitedSteps.filter(step => step.id === "left")).toHaveLength(1);
+});
+
+for (const route of ["then", "goto"]) test("successful reviewer preserves outputs and " + route + " in simulation", () => {
+  const workflow = reviewCycle("cancel");
+  const group = workflow.steps[0]!;
+  Object.assign((group.steps as object[])[0]!, { [route]: "done" });
+  workflow.steps = [group, { ...done, id: "skipped", status: "failed" }, done];
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const approved = { status: "approved", findings: [] };
+  const sim = simulateAgentFlowWorkflow(workflow, { artifacts: { "patch.md": "diff" }, steps: {
+    left: { outputs: { "left.json": approved } }, right: { outputs: { "right.json": approved } }
+  } });
+  expect(sim.status).toBe("completed");
+  expect(sim.visitedSteps.map(step => step.id)).toEqual(["reviews", "left", "right", "done"]);
+  expect(sim.visitedSteps[0]?.outcome).toBe("succeeded");
+  expect(sim.availableArtifacts).toContain("left.json");
+  expect(sim.availableArtifacts).toContain("right.json");
+});
+
+for (const [choice, target] of [["failed", "fail"], ["completed", "complete"]] as const)
+test("inspector shows the real named destination of " + choice, async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { ...gate("decide"), options: [choice, "cancel"] },
+    { id: target, type: "command", command: "touch routed" }
+  ])));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  await executeAgentFlowCommandPipeline(store, id, workflow);
+  expect(snapshot().waiting?.routes?.[choice]).toBe(target);
+  await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "choose", outcome: choice });
+  expect(fs.existsSync(file("routed"))).toBe(true);
+});
+
+test("delivery rehearsal includes the newline in persisted structured answers", () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "ask", type: "input_request", question: "Details?", save_as: "message.json" },
+    { id: "consent", type: "approval", reviewer: "human", artifacts: ["message.json"], on_approve: "send" },
+    { id: "send", type: "external_action", integration: "post", artifacts: ["message.json"], approval: "consent" }, done
+  ])));
+  const simulate = (size: number) => simulateAgentFlowWorkflow(workflow, {
+    steps: { ask: { input: ["x".repeat(size - 4)] }, consent: { input: "approve" } }
+  });
+  expect(simulate(2_097_151).status).toBe("completed");
+  expect(simulate(2_097_152).status).toBe("unresolved");
+});

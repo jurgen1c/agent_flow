@@ -1,3 +1,4 @@
+import { manualGateOutcomeTarget } from "./disagreement";
 import { approvalAttempt, compareApprovalRecency } from "./approval_state";
 import { collectWorkflowSteps, collectRequiredWorkflowProviders, resolveResumeRuntime, type ResumeOptions } from "./resume_runtime";
 import crypto from "node:crypto";
@@ -305,13 +306,10 @@ export function buildAgentFlowRunActionSnapshot(
       String(candidate.id).trim() === waiting.stepId);
     if (step && workflowValid) {
       if (step.require_change_reason === true) waiting.requireChangeReason = true;
-      const next = step.then ?? step.goto ?? "next step";
+      const next = String(step.then ?? step.goto ?? "next step").trim();
       waiting.routes = Object.fromEntries(waiting.validOutcomes.map((choice) => {
-        const target = choice === "approve" ? step.on_approve ?? next
-          : choice === "reject" ? step.on_reject ?? "cancel"
-          : ["cancel", "cancelled"].includes(choice) ? step.on_cancel ?? "cancel"
-          : ["fail", "failed", "complete", "completed", "pause", "paused"].includes(choice) ? choice : next;
-        return [choice, String(target)];
+        const target = choice === "pause" || choice === "paused" ? choice : manualGateOutcomeTarget(step, choice) ?? next;
+        return [choice, target];
       }));
     }
   }
