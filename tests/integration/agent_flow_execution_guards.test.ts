@@ -2873,3 +2873,47 @@ for (const concurrency of [1, 2]) test("parallel waits share elapsed time within
   expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
   expect(simulateAgentFlowWorkflow(workflow, {}).status).toBe(concurrency === 1 ? "timed_out" : "completed");
 });
+
+for (const field of ["steps", "branches"]) test("direct jump to parallel " + field + " retains loop progress", async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "repeat", type: "loop", max_iterations: 2, body: [
+      { id: "select", type: "condition", if: "inputs.ok == true", then: "work", else: "fail" },
+      { id: "split", type: "parallel", strategy: "fail_fast", [field]: [
+        { id: "work", type: "command", command: "echo work >> trace", session: "worker" }
+      ] }
+    ] }, gate("finish")
+  ], { inputs: { ok: { type: "boolean" } }, sessions: { worker: { provider: "fixture" } } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const inputs = { ok: true };
+  createAgentFlowLifecycleRun(store, { id, workflow, inputs });
+  expect((await executeAgentFlowCommandPipeline(store, id, workflow)).status).toBe("paused");
+  expect(snapshot().waiting?.stepId).toBe("finish");
+  expect(fs.readFileSync(file("trace"), "utf8")).toBe("work\nwork\n");
+});
+
+test("timeout settles a running child before clearing the waiting link", async () => {
+  const { workflows, childId } = await pausedChild([gate("first")], true);
+  store.upsertStep({ runId: id, stepId: "timer", attempt: 1, status: "running",
+    input: { type: "loop" }, output: { iteration: 1, startedAt: Date.now() - 90_000 } });
+  store.transitionRunWithEvent(childId, { status: "running", allowedFrom: ["paused"], event: { type: "run.resume" } });
+  const result = await resumeAgentFlowCommandPipeline(store, id, workflows.get("parent")!, { outcome: "approve" },
+    undefined, undefined, undefined, undefined, workflows);
+  expect(result.status).toBe("failed");
+  expect(store.getRun(childId)?.status).toBe("cancelled");
+  expect(store.latestStepRecoveryState(id, "call")?.status).toBe("cancelled");
+});
+
+test("recovery pauses retry instead of reaching an unsupported sibling", async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "check", type: "command", command: "true", then: "complete", on_failure: {
+      route_to: { session: "fixer", prompt: "prompt.md" },
+      on_remediated: { then: "complete" }, on_unresolved: { then: "pause" }
+    } },
+    { id: "split", type: "parallel", strategy: "fail_fast", steps: [{ id: "worker", type: "command", command: "true" }] }
+  ], { style: "recovery_pipeline", limits: { max_recovery_cycles: 1 }, sessions: { fixer: { provider: "fixture" } } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  expect(simulateAgentFlowWorkflow(workflow, {}).executionBlockers ?? []).toEqual([]);
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", () => ({ outputs: {} }));
+  expect((await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers)).status).toBe("completed");
+});

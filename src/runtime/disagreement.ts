@@ -354,6 +354,8 @@ function executionGraph(steps: AgentFlowWorkflowStep[], locations: Map<string, S
     const type = nonEmptyString(step.type);
     if (type === "result") continue;
     const targets = successRoutes(step);
+    // Successful pauses advance on resume. Recovery pauses retry this step.
+    const resumesAtSibling = !locations.has("pause") && targets.some(target => nonEmptyString(target) === "pause");
     const failure = isRecord(step.on_failure) ? step.on_failure : undefined;
     let failureContinues = false;
     if (failure) {
@@ -378,7 +380,6 @@ function executionGraph(steps: AgentFlowWorkflowStep[], locations: Map<string, S
       : type === "approval"
         ? !approvalCanFallThrough(step, locations)
         : hasStaticSuccessTarget(step.then, locations) || hasStaticSuccessTarget(step.goto, locations);
-    const resumesAtSibling = !locations.has("pause") && targets.some(target => nonEmptyString(target) === "pause");
     const canAdvance = !hasExplicitSuccess || resumesAtSibling || failureContinues;
     const next = canAdvance ? nonEmptyString(location.steps[location.index + 1]?.id) : undefined;
     if (next !== undefined && locations.has(next)) routes.get(id)!.add(next);

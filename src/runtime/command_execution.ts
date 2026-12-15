@@ -742,6 +742,8 @@ async function runAgentFlowCommandPipeline(
   const loops = new Map<AgentFlowWorkflowStep[], RuntimeStepLocation>();
   const bodies = new Map<string, AgentFlowWorkflowStep[]>();
   for (const location of stepLocations.values()) {
+    // A jump may enter any nested list without executing its container.
+    if (location.parentLoop) loops.set(location.steps, location.parentLoop);
     const step = location.steps[location.index]!;
     if (normalizedTarget(step.type) !== "loop") continue;
     if (step.on_failure !== undefined) {
@@ -753,7 +755,6 @@ async function runAgentFlowCommandPipeline(
         .some((value) => typeof value === "number" && Number.isFinite(value) && value > 0)) {
       throw new AgentFlowRunStateError("Loop requires a body and a positive bound.", "AGENT_FLOW_WORKFLOW_INVALID");
     }
-    loops.set(body, location);
     bodies.set(requiredStepId(step), body);
   }
   validateRuntimeRecoveryTargets(
@@ -991,9 +992,7 @@ async function runAgentFlowCommandPipeline(
           const callId = requiredStepId(pending);
           const child = interruptedWorkflowChild(store, runId, callId);
           if (child) store.withRunStateTransaction(runId, () => {
-            const linked = store.getRun(child.childRunId)!;
-            if (!["completed", "failed", "cancelled"].includes(linked.status))
-              transitionAgentFlowLifecycleRun(store, child.childRunId, "cancel", notifications);
+            cancelExpiredChild(store, child.childRunId, notifications);
             persistWorkflowStepInterruption(store, runId, callId, child.attempt, child.childRunId, "cancelled");
             checkpointExecutionRouting(store, runId, routingBudget, loopId);
           });
@@ -1114,7 +1113,7 @@ async function runAgentFlowCommandPipeline(
             return stoppedPipelineResult(store, runId, completedSteps)!;
           }
           if (Date.now() >= Math.min(ancestorDeadline, activeLoopDeadline(store, runId, active?.parent))) {
-            if (child.status === "paused") transitionAgentFlowLifecycleRun(store, child.runId, "cancel", notifications);
+            cancelExpiredChild(store, child.runId, notifications);
             persistWorkflowStepInterruption(store, runId, stepId, attempt, child.runId, "cancelled");
             continue execution;
           }
@@ -3309,6 +3308,15 @@ function resumeWaitingStep(
   return { ...routed, completedSteps, routingBudget: decision.routingBudget };
 }
 
+function cancelExpiredChild(
+  store: AgentFlowRunStateStore, childRunId: string, notifications: AgentFlowNotificationRegistry
+): void {
+  const child = store.getRun(childRunId);
+  if (child && !["completed", "failed", "cancelled"].includes(child.status)) {
+    transitionAgentFlowLifecycleRun(store, childRunId, "cancel", notifications);
+  }
+}
+
 // Called inside the decision transaction. Retire the interaction without
 // accepting its response, then let the normal loop boundary record the timeout.
 function expireWaitingStep(
@@ -3320,8 +3328,8 @@ function expireWaitingStep(
     status: "running", allowedFrom: ["paused"],
     event: { type: "run.resume", stepId: waiting.stepId, payload: { reason: "loop_timeout" } }
   });
-  if (waiting.kind === "workflow" && waiting.childRunId && store.getRun(waiting.childRunId)?.status === "paused") {
-    transitionAgentFlowLifecycleRun(store, waiting.childRunId, "cancel", notifications);
+  if (waiting.kind === "workflow" && waiting.childRunId) {
+    cancelExpiredChild(store, waiting.childRunId, notifications);
   }
   if (waiting.approvalId) {
     store.upsertApproval({ id: waiting.approvalId, runId, stepId: waiting.stepId, status: "cancelled", decision: "cancel" });
