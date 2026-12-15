@@ -272,18 +272,14 @@ export function manualGateRoutes(step: AgentFlowWorkflowStep): string[] {
   return routes;
 }
 
-// Rejection and cancellation default to cancellation. An explicit continue or
-// ignore still advances to the next sibling unless it names a real step.
-export function approvalCanFallThrough(step: AgentFlowWorkflowStep, ids: { has(id: string): boolean }): boolean {
-  const approve = nonEmptyString(step.on_approve) ?? step.then ?? step.goto;
-  return !hasStaticSuccessTarget(approve, ids)
-    || [step.on_reject, step.on_cancel].some(value => nonEmptyString(value) && !hasStaticSuccessTarget(value, ids));
+export function approvalRoutes(step: AgentFlowWorkflowStep): string[] {
+  return ["approve", "reject", "cancel"].map(outcome =>
+    manualGateOutcomeTarget(step, outcome) ?? nonEmptyString(step.then) ?? nonEmptyString(step.goto) ?? ""
+  );
 }
 
-export function implicitInteractionTargets(step: AgentFlowWorkflowStep): string[] {
-  // Named steps take precedence over default cancellation.
-  return nonEmptyString(step.type) === "approval" && (!nonEmptyString(step.on_reject) || !nonEmptyString(step.on_cancel))
-    ? ["cancel"] : [];
+export function approvalCanFallThrough(step: AgentFlowWorkflowStep, ids: { has(id: string): boolean }): boolean {
+  return approvalRoutes(step).some(target => !hasStaticSuccessTarget(target, ids));
 }
 
 export function conditionHasExplicitRoutes(step: AgentFlowWorkflowStep, ids: { has(id: string): boolean }): boolean {
@@ -309,7 +305,8 @@ function collectReviewCycleGraph(steps: AgentFlowWorkflowStep[]): {
     const step = location.steps[location.index]!;
     const type = nonEmptyString(step.type);
     const targets = type === "manual_gate" ? manualGateRoutes(step)
-      : [step.then, step.goto, step.else, step.on_approve, step.on_reject, step.on_cancel, ...implicitInteractionTargets(step)];
+      : type === "approval" ? approvalRoutes(step)
+      : [step.then, step.goto, step.else, step.on_approve, step.on_reject, step.on_cancel];
     if (Array.isArray(step.branches)) {
       for (const branch of step.branches) {
         if (isRecord(branch)) targets.push(branch.then);

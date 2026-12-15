@@ -1342,6 +1342,7 @@ for (const stage of ["apply", "verify"]) test("a known workspace failure settles
     expect(receipt.status).toBe("failed");
     const details = JSON.parse(store.receipt(id, receipt.id)!.result!);
     expect(details.stage).toBe(stage);
+    expect(fs.existsSync(path.join(path.dirname(details.tree), "change.patch"))).toBe(false);
     const failure = store.listFailures(id).find(entry => entry.stepId === "check");
     expect(failure).toMatchObject({ classification: "external_action_failure", outcome: "fail", payload: { receiptId: receipt.id } });
     if (stage === "verify") expect(failure?.message).toContain("lint failed");
@@ -1620,7 +1621,13 @@ test("until conditions reject ambiguous artifact aliases before running a loop",
 
 for (const staged of [false, true]) test("program-backed merges enforce staging consent, approved=" + staged, async () => {
   const workflow = stagingWorkflow();
-  if (staged) workflow.steps[0]!.then = "stage";
+  if (staged) {
+    workflow.steps[0]!.then = "stage";
+    workflow.steps[1]!.id = " stage ";
+    workflow.steps[1]!.on_approve = workflow.steps[2]!.id = " merge_gate ";
+    workflow.steps[3]!.approval = " merge_gate ";
+    workflow.steps[3]!.staging_consent = " stage ";
+  }
   write("flow.yml", workflow);
   fs.writeFileSync(file("post"), "#!/bin/sh\ncat >> trace; echo '{\"verified\":true,\"id\":\"merged\"}'\n", { mode: 0o700 });
   write(".agent-flow.yml", { version: 1, integrations: { merge: "adapter" } });
@@ -2375,4 +2382,21 @@ test("rehearsal invalidates approvals when transferred evidence changes", () => 
     expect(sim.status).toBe(changed ? "failed" : "completed");
     expect(sim.availableArtifacts.includes("decision.json")).toBe(!changed);
   }
+});
+
+for (const fallback of ["then", "goto"]) test("preflight skips overridden approval " + fallback, () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "choose", type: "approval", reviewer: "human", artifacts: ["plan.md"], on_approve: "done",
+      on_reject: "cancel", [fallback]: "split" },
+    { id: "split", type: "parallel", strategy: "fail_fast", steps: [{ id: "worker", type: "command", command: "true" }] }, done
+  ])));
+  const simulate = () => simulateAgentFlowWorkflow(workflow, {
+    artifacts: { "plan.md": "plan" }, steps: { choose: { input: "approve" } }
+  });
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  expect(simulate().executionBlockers ?? []).toEqual([]);
+  expect(simulate().visitedSteps.map(s => s.id)).toEqual(["choose", "done"]);
+  delete workflow.steps[0]!.on_approve;
+  expect(simulate().executionBlockers?.[0]).toContain("split");
+  expect(simulate().visitedSteps.map(s => s.id)).toContain("split");
 });

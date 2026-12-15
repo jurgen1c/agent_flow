@@ -11,6 +11,10 @@ import { compareApprovalRecency, latestStaleApprovalStepIds } from "./approval_s
 import type { AgentFlowConfiguredTarget } from "./provider_config";
 import { deliver, WorkspaceVerificationFailure } from "./delivery";
 
+function stepRef(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
 export const drivers = [
   "program",
   "isolated",
@@ -287,22 +291,22 @@ export function checkBoundaries(
           })) throw new Error("Deployment requires a configured environment verifier receipt.");
         }
         if (t.driver === "github.merge" || step.staging_consent !== undefined) {
-          const consent = steps.find((s) => s.id === step.staging_consent);
+          const consent = steps.find((s) => stepRef(s.id) === stepRef(step.staging_consent));
           if (
             consent?.type !== "approval" ||
             consent.reviewer !== "human" ||
-            consent.id === step.approval ||
-            consent.on_approve !== step.approval ||
+            stepRef(consent.id) === stepRef(step.approval) ||
+            stepRef(consent.on_approve) !== stepRef(step.approval) ||
             JSON.stringify(consent.artifacts) !== JSON.stringify(step.artifacts)
           )
             throw new Error("Merge requires separate pre-merge staging consent on the PR evidence.");
         }
-        const gate = steps.find((s) => s.id === step.approval);
+        const gate = steps.find((s) => stepRef(s.id) === stepRef(step.approval));
         if (
           !gate ||
           gate.type !== "approval" ||
           gate.reviewer !== "human" ||
-          gate.on_approve !== step.id ||
+          stepRef(gate.on_approve) !== stepRef(step.id) ||
           steps.filter((s) => s.type === "external_action" && s.approval === gate.id).length !== 1 ||
           !Array.isArray(gate.artifacts) ||
           JSON.stringify(gate.artifacts) !== JSON.stringify(step.artifacts)
@@ -369,10 +373,10 @@ function proposal(
     total = checkExternalEvidence(workflow, artifact.declaredPath, text, total, artifact.contentType);
     if (index === 0 && (target.driver === "program" || target.driver === "github.deploy")) {
       const producers = workflow.steps.filter(s => s.type === "external_action" && s.output === path);
-      const producer = producers.find(s => s.id === artifact.producerStepId);
+      const producer = producers.find(s => stepRef(s.id) === artifact.producerStepId);
       const workspace = (s: AgentFlowWorkflowStep) => runtime.targets[String(s.integration)]?.driver === "workspace";
       if ((target.driver === "github.deploy" || producers.some(workspace)) &&
-          (!producer || artifact.kind !== "action_receipt" || artifact.id !== "receipt:" + producer.id))
+          (!producer || artifact.kind !== "action_receipt" || artifact.id !== "receipt:" + stepRef(producer.id)))
         throw new Error("Expected the original verification receipt.");
       publication = target.driver === "program" && !!producer && workspace(producer);
     }
@@ -402,7 +406,7 @@ export function describeAction(
   registry: AgentFlowSessionProviderRegistry
 ) {
   const step = workflow.steps.find(
-    (s) => s.type === "external_action" && (s.approval === gate.id || s.staging_consent === gate.id)
+    (s) => s.type === "external_action" && (stepRef(s.approval) === stepRef(gate.id) || stepRef(s.staging_consent) === stepRef(gate.id))
   );
   return step ? proposal(store, runId, step, registry).summary : undefined;
 }
@@ -413,11 +417,11 @@ function receiptDestination(
   store: AgentFlowRunStateStore, runId: string, step: AgentFlowWorkflowStep, replayingCompleted = false
 ) {
   if (typeof step.output !== "string") return undefined;
-  const receiptId = "receipt:" + step.id;
+  const receiptId = "receipt:" + stepRef(step.id);
   const owner = store.getArtifact(runId, step.output);
   const backing = store.getArtifactBackingSnapshot(runId, step.output);
   const occupied = owner
-    ? owner.id !== receiptId || owner.producerStepId !== step.id || owner.kind !== "action_receipt" ||
+    ? owner.id !== receiptId || owner.producerStepId !== stepRef(step.id) || owner.kind !== "action_receipt" ||
       (!replayingCompleted && step.overwrite !== true) || (backing.exists && owner.checksum !== backing.checksum)
     : backing.exists || store.getArtifactById(runId, receiptId) !== null;
   if (occupied) {
@@ -430,7 +434,7 @@ function receiptDestination(
 // Lookup and publication use the same approval key as the original dispatch.
 export function externalOperation(store: AgentFlowRunStateStore, runId: string, step: AgentFlowWorkflowStep) {
   const approvals = store.listApprovals(runId).sort(compareApprovalRecency);
-  const gate = approvals.filter(a => a.stepId === step.approval).at(-1);
+  const gate = approvals.filter(a => a.stepId === stepRef(step.approval)).at(-1);
   if (!gate) return undefined;
   const approvalKey = hash([step.id, gate.id]);
   const legacyKey = "external:" + approvalKey;
@@ -450,7 +454,7 @@ export async function executeExternal(
   if (!operation) throw new Error("No matching human approval for this operation.");
   const { approvals, gate, key, existing, legacy } = operation;
   if (target.driver === "github.merge" || step.staging_consent !== undefined) {
-    const staging = approvals.filter((a) => a.stepId === step.staging_consent).at(-1);
+    const staging = approvals.filter((a) => a.stepId === stepRef(step.staging_consent)).at(-1);
     if (
       staging?.status !== "approved" || staging.id === gate.id ||
       staging.requestedBy !== "human" ||
@@ -483,7 +487,7 @@ export async function executeExternal(
     )
       throw new Error("Delivery interrupted or evidence changed.");
     destination = receiptDestination(store, runId, step);
-    store.claimExternalReceipt(runId, key, String(step.id));
+    store.claimExternalReceipt(runId, key, stepRef(step.id));
     dispatched = true;
   };
   const timer = setInterval(() => {

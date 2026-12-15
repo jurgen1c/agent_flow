@@ -38,7 +38,7 @@ import {
   approvalCanFallThrough,
   manualGateRoutes,
   conditionHasExplicitRoutes,
-  implicitInteractionTargets,
+  approvalRoutes,
   isReviewBoundary,
   reviewMembers,
   workflowReviewCycleStepIds,
@@ -204,15 +204,15 @@ export function validateAgentFlowWorkflow(
       if (step.outputs !== undefined)
         addStepIssue(errors, context, "workflow.external.outputs", "outputs", "Use output for the single action receipt.");
       if (step.staging_consent !== undefined) {
-        const consent = workflow.steps.find(candidate => candidate.id === step.staging_consent);
-        if (consent?.type !== "approval" || consent.reviewer !== "human" || consent.id === step.approval ||
-            consent.on_approve !== step.approval || JSON.stringify(consent.artifacts) !== JSON.stringify(step.artifacts)) {
+        const consent = workflow.steps.find(candidate => nonEmptyString(candidate.id) === nonEmptyString(step.staging_consent));
+        if (consent?.type !== "approval" || consent.reviewer !== "human" || nonEmptyString(consent.id) === nonEmptyString(step.approval) ||
+            nonEmptyString(consent.on_approve) !== nonEmptyString(step.approval) || JSON.stringify(consent.artifacts) !== JSON.stringify(step.artifacts)) {
           addStepIssue(errors, context, "workflow.external.staging_consent", "staging_consent",
             "Staging consent must be a separate human approval for the same evidence leading to the action approval.");
         }
       }
-      const gate = workflow.steps.find(candidate => candidate.id === step.approval);
-      if (context.depth !== 0 || gate?.type !== "approval" || gate.reviewer !== "human" || gate.on_approve !== step.id ||
+      const gate = workflow.steps.find(candidate => nonEmptyString(candidate.id) === nonEmptyString(step.approval));
+      if (context.depth !== 0 || gate?.type !== "approval" || gate.reviewer !== "human" || nonEmptyString(gate.on_approve) !== nonEmptyString(step.id) ||
           JSON.stringify(gate.artifacts) !== JSON.stringify(step.artifacts) ||
           (step.output !== undefined && (!isNormalizedStaticAgentFlowArtifactPath(step.output) ||
             (Array.isArray(step.artifacts) && step.artifacts.includes(step.output)))))
@@ -3461,10 +3461,12 @@ function directTargets(step: AgentFlowWorkflowStep): string[] {
   if (nonEmptyString(step.type) === "manual_gate") return manualGateRoutes(step).filter(Boolean);
   // Direct failure policies are never named routes, even when a step
   // shares the policy's name. Recovery handlers resolve named routes first.
+  const approval = nonEmptyString(step.type) === "approval";
   const targets = stepTargetReferences(step, "")
+    .filter(target => !approval || target.path.startsWith(".on_failure."))
     .filter(target => target.path !== ".on_failure.then" || !["continue", "ignore", "pause", "fail"].includes(target.value))
     .map(target => target.value);
-  return targets.concat(implicitInteractionTargets(step));
+  return approval ? targets.concat(approvalRoutes(step).filter(Boolean)) : targets;
 }
 
 function buildControlFlowGraph(contexts: StepContext[]): Map<string, string[]> {

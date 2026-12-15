@@ -560,6 +560,7 @@ else {
     expect(fs.readFileSync(path.join(cwd,"file"),"utf8")).toBe("old\n");
     const evidence=JSON.parse(store.readArtifact("ticket","checked.json").content.toString());
     expect(evidence.diff).toContain("+new");
+    expect(fs.existsSync(path.join(path.dirname(evidence.tree), "change.patch"))).toBe(false);
     expect(evidence.sha).not.toEqual(base);
   } finally {
     if(store.getArtifact("ticket","checked.json")){

@@ -58,6 +58,8 @@ async function workspace(d: Delivery) {
     await git(tree, "apply", "--index", patch);
   } catch {
     throw new WorkspaceVerificationFailure("Workspace patch could not be applied.", { stage: "apply", tree, base });
+  } finally {
+    fs.rmSync(patch, { force: true });
   }
   const diff = await git(tree, "diff", "--cached", "--no-ext-diff", "--binary");
   if (!diff) throw new Error("Empty change.");
@@ -294,7 +296,14 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
   const github = (url: string, body?: unknown, method?: string) =>
     request("https://api.github.com", url, body, method);
   const prefix = "/repos/" + repo;
-  const sha = revision(data().sha);
+  const receipt = data();
+  const sha = revision(receipt.sha);
+  function pullRequestNumber(value: unknown): number {
+    const number = typeof value === "string" && /^[1-9][0-9]*$/.test(value) ? Number(value) : value;
+    if (typeof number !== "number" || !Number.isInteger(number) || number < 1 || number > 2_147_483_647)
+      throw new Error("Invalid PR.");
+    return number;
+  }
   if (driver === "github.pr") {
     const head = key("head");
     if ((await github(prefix + "/commits/" + encodeURIComponent(head))).sha !== sha) throw new Error("Branch moved.");
@@ -305,11 +314,11 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
       body: d.inputs[1]?.text
     });
     if (pr.head.sha !== sha) throw new Error("PR head changed.");
-    return { id: String(pr.number), url: required(pr.html_url), sha, base: revision(pr.base.sha), repository: repo };
+    return { id: String(pullRequestNumber(pr.number)), url: required(pr.html_url), sha, base: revision(pr.base.sha), repository: repo };
   }
   if (driver === "github.merge") {
-    const number = Number(data().id);
-    if (data().repository !== repo || !Number.isSafeInteger(number)) throw new Error("Invalid PR.");
+    const number = pullRequestNumber(receipt.id);
+    if (receipt.repository !== repo) throw new Error("Invalid PR.");
     const [owner, name] = repo.split("/");
     const state = await github("/graphql", {
       variables: { owner, name, number },
@@ -323,7 +332,7 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
       pr.state !== "OPEN" ||
       pr.isDraft ||
       pr.baseRefName !== key("base") ||
-      pr.baseRefOid !== data().base ||
+      pr.baseRefOid !== receipt.base ||
       pr.headRefOid !== sha ||
       commit.oid !== sha ||
       commit.statusCheckRollup?.state !== "SUCCESS" ||

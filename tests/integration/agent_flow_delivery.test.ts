@@ -54,6 +54,14 @@ test("merge requires current head, base, review, resolved conversations and succ
     reviewThreads: { nodes: [], pageInfo: { hasNextPage: false } },
     commits: { nodes: [{ commit: { oid: sha, statusCheckRollup: { state: "SUCCESS" } } }] }
   };
+  for (const id of [true, [1], "1e0", "01", 0, -1, " 1 ", "2147483648", "9007199254740993"]) {
+    const api = mock("github.merge", { repository, base: "release", method: "squash" },
+      [{ data: { repository: { pullRequest: pr } } }, { merged: true, sha: base }],
+      JSON.stringify({ repository, id, sha, base }));
+    await expect(api.send()).rejects.toThrow("Invalid PR");
+    expect(api.requests).toHaveLength(0);
+    expect(api.count()).toBe(0);
+  }
   for (const change of [
     { headRefOid: base },
     { baseRefOid: sha },

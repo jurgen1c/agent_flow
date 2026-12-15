@@ -547,7 +547,7 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
   }
   const external = type === "approval" && step.reviewer === "human"
     ? state.workflow.steps.find(candidate => candidate.type === "external_action" &&
-        (candidate.approval === id || candidate.staging_consent === id))
+        (nonEmptyString(candidate.approval) === id || nonEmptyString(candidate.staging_consent) === id))
     : type === "external_action" ? step : undefined;
   if (external && Array.isArray(external.artifacts)) {
     let total = 0;
@@ -565,11 +565,12 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
     }
   }
   if (type === "external_action" && step.staging_consent !== undefined &&
-      (step.staging_consent === step.approval || state.approvalStatuses.get(String(step.staging_consent)) !== "approved")) {
+      (nonEmptyString(step.staging_consent) === nonEmptyString(step.approval) ||
+       state.approvalStatuses.get(String(step.staging_consent).trim()) !== "approved")) {
     addUnresolved(state, id, "External action requires current, separate staging consent.");
     return { kind: "terminal", status: "unresolved" };
   }
-  if (type === "external_action" && state.approvalStatuses.get(String(step.approval)) !== "approved") {
+  if (type === "external_action" && state.approvalStatuses.get(String(step.approval).trim()) !== "approved") {
     addUnresolved(state, id, "External action requires a successful human decision in this fixture.");
     return { kind: "terminal", status: "unresolved" };
   }
@@ -738,7 +739,7 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
         addUnresolved(state, id, "Approval fixture requires a reason when requesting changes.");
         return { kind: "terminal", status: "unresolved" };
       }
-      const target = outcome === "approve" ? staticTarget(step.on_approve)
+      const target = outcome === "approve" ? staticTarget(step.on_approve) ?? staticTarget(step.then) ?? staticTarget(step.goto)
         : outcome === "reject" ? staticTarget(step.on_reject) ?? "cancel"
           : staticTarget(step.on_cancel) ?? "cancel";
       if (outcome === "approve" || outcome === "reject") {
