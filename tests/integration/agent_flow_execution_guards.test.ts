@@ -2586,3 +2586,29 @@ for (const status of ["completed", "continue"]) test("preflight follows loop com
   expect(result.visitedSteps.some(step => step.id === "split")).toBe(status === "continue");
   expect(!!result.executionBlockers?.length).toBe(status === "continue");
 });
+
+test("command return_to metadata cannot make an unreachable parallel step executable", async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "before", type: "command", command: "true", then: "complete", return_to: "split" },
+    { id: "split", type: "parallel", strategy: "fail_fast", steps: [{ id: "worker", type: "command", command: "true" }] }
+  ])));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  expect(simulateAgentFlowWorkflow(workflow, {}).executionBlockers ?? []).toEqual([]);
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  expect((await executeAgentFlowCommandPipeline(store, id, workflow)).status).toBe("completed");
+});
+
+for (const input of ["approve", "reject", "cancel"]) test("human rehearsal checks watched dependencies on " + input, () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "review", type: "approval", reviewer: "human", artifacts: ["plan.md"], output: "decision.json" }, done
+  ], { approvals: { review: { invalidated_by: ["watched.md"] } } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const simulate = (artifacts: Record<string, string>) => simulateAgentFlowWorkflow(workflow, {
+    artifacts: { "plan.md": "plan", ...artifacts }, steps: { review: { input } }
+  });
+  const missing = simulate({});
+  expect(missing.status).toBe(input === "cancel" ? "cancelled" : "unresolved");
+  expect(missing.availableArtifacts).not.toContain("decision.json");
+  if (input !== "cancel") expect(missing.missingArtifacts).toEqual([{ stepId: "review", artifact: "watched.md", kind: "input" }]);
+  expect(simulate({ "watched.md": "available" }).availableArtifacts.includes("decision.json")).toBe(input !== "cancel");
+});

@@ -272,11 +272,27 @@ export function manualGateRoutes(step: AgentFlowWorkflowStep): string[] {
   return routes;
 }
 
-export function approvalRoutes(step: AgentFlowWorkflowStep): string[] {
+function approvalRoutes(step: AgentFlowWorkflowStep): string[] {
   const outcomes = nonEmptyString(step.reviewer) === "human" ? ["approve", "reject", "cancel"] : ["approve", "reject"];
   return outcomes.map(outcome =>
     manualGateOutcomeTarget(step, outcome) ?? nonEmptyString(step.then) ?? nonEmptyString(step.goto) ?? ""
   );
+}
+
+// Only fields the executor can select belong in reachability and review
+// graphs. In particular, return_to is never a local success route.
+export function successRoutes(step: AgentFlowWorkflowStep): string[] {
+  const type = nonEmptyString(step.type);
+  if (type === "result") return [];
+  if (type === "approval") return approvalRoutes(step).filter(Boolean);
+  if (type === "manual_gate") return manualGateRoutes(step).filter(Boolean);
+  if (type === "condition") {
+    const branches = Array.isArray(step.branches) && step.branches.length
+      ? step.branches.map(branch => isRecord(branch) ? branch.then : undefined) : [step.then];
+    return [...branches, step.else].flatMap(value => nonEmptyString(value) ?? []);
+  }
+  const target = nonEmptyString(step.then) ?? nonEmptyString(step.goto);
+  return target ? [target] : [];
 }
 
 export function approvalCanFallThrough(step: AgentFlowWorkflowStep, ids: { has(id: string): boolean }): boolean {
@@ -306,14 +322,7 @@ function collectReviewCycleGraph(steps: AgentFlowWorkflowStep[]): {
     const step = location.steps[location.index]!;
     const type = nonEmptyString(step.type);
     if (type === "result") continue;
-    const targets = type === "manual_gate" ? manualGateRoutes(step)
-      : type === "approval" ? approvalRoutes(step)
-      : [step.then, step.goto, step.else, step.on_approve, step.on_reject, step.on_cancel];
-    if (Array.isArray(step.branches)) {
-      for (const branch of step.branches) {
-        if (isRecord(branch)) targets.push(branch.then);
-      }
-    }
+    const targets = successRoutes(step);
     const failure = isRecord(step.on_failure) ? step.on_failure : undefined;
     let failureContinues = false;
     if (failure) {
@@ -332,7 +341,7 @@ function collectReviewCycleGraph(steps: AgentFlowWorkflowStep[]): {
       const normalized = nonEmptyString(target);
       if (normalized !== undefined && locations.has(normalized)) graph.get(id)!.add(normalized);
     }
-    const hasExplicitSuccess = type === "manual_gate" ? targets.every(target => hasStaticSuccessTarget(target, locations))
+    const hasExplicitSuccess = type === "manual_gate" ? manualGateRoutes(step).every(target => hasStaticSuccessTarget(target, locations))
       : type === "condition"
       ? conditionHasExplicitRoutes(step, locations)
       : type === "approval"

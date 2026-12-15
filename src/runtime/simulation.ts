@@ -767,6 +767,12 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
         : outcome === "reject" ? staticTarget(step.on_reject) ?? "cancel"
           : staticTarget(step.on_cancel) ?? "cancel";
       if (outcome === "approve" || outcome === "reject") {
+        const missing = simulationApprovalDependencies(state, id).filter(path => !state.artifacts.has(path));
+        if (missing.length) {
+          for (const artifact of missing) addMissingArtifact(state, { stepId: id, artifact, kind: "input" });
+          state.visitedSteps.at(-1)!.outcome = "failed";
+          return { kind: "terminal", status: "unresolved" };
+        }
         const output = canonicalArtifactName(nonEmptyString(step.output) ?? defaultAgentFlowApprovalOutputPath(id));
         if (state.artifacts.has(output) && state.artifactProducers.get(output) !== id && step.overwrite !== true) {
           const visitRecord = state.visitedSteps.at(-1);
@@ -2958,6 +2964,10 @@ function simulationApprovalOutputPath(state: SimulationState, approvalId: string
 }
 
 function simulationApprovalWatchedPaths(state: SimulationState, approvalId: string): string[] {
+  return [...simulationApprovalDependencies(state, approvalId), simulationApprovalOutputPath(state, approvalId)];
+}
+
+function simulationApprovalDependencies(state: SimulationState, approvalId: string): string[] {
   const location = state.stepLocations.get(approvalId);
   const step = location?.steps[location.index];
   const evidence = state.approvalEvidence.get(approvalId) ?? (Array.isArray(step?.artifacts)
@@ -2969,7 +2979,7 @@ function simulationApprovalWatchedPaths(state: SimulationState, approvalId: stri
   const configured = isRecord(declaration) && Array.isArray(declaration.invalidated_by)
     ? declaration.invalidated_by.flatMap((value) => nonEmptyString(value) ?? []).map(canonicalArtifactName)
     : [];
-  return [...new Set([...evidence, ...configured, simulationApprovalOutputPath(state, approvalId)])];
+  return [...new Set([...evidence, ...configured])];
 }
 
 function staleSimulationApprovalIds(state: SimulationState): string[] {

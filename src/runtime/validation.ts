@@ -38,7 +38,7 @@ import {
   approvalCanFallThrough,
   manualGateRoutes,
   conditionHasExplicitRoutes,
-  approvalRoutes,
+  successRoutes,
   isReviewBoundary,
   reviewMembers,
   workflowReviewCycleStepIds,
@@ -3463,17 +3463,17 @@ function outputField(step: AgentFlowWorkflowStep): string {
 }
 
 function directTargets(step: AgentFlowWorkflowStep): string[] {
-  // A result returns metadata to its caller, never a local jump.
-  if (nonEmptyString(step.type) === "result") return [];
-  if (nonEmptyString(step.type) === "manual_gate") return manualGateRoutes(step).filter(Boolean);
-  // Direct failure policies are never named routes, even when a step
-  // shares the policy's name. Recovery handlers resolve named routes first.
-  const approval = nonEmptyString(step.type) === "approval";
-  const targets = stepTargetReferences(step, "")
-    .filter(target => !approval || target.path.startsWith(".on_failure."))
-    .filter(target => target.path !== ".on_failure.then" || !["continue", "ignore", "pause", "fail"].includes(target.value))
-    .map(target => target.value);
-  return approval ? targets.concat(approvalRoutes(step).filter(Boolean)) : targets;
+  const targets = successRoutes(step);
+  const failure = step.on_failure;
+  if (!isRecord(failure) || step.type === "result" || step.type === "manual_gate") return targets;
+  // Direct failure policies are never named routes. Recovery handlers
+  // resolve named routes first, including a return to the failed step.
+  for (const handler of [failure.on_remediated, failure.on_unresolved]) {
+    if (!isRecord(handler)) continue;
+    const target = nonEmptyString(handler.return_to) ?? nonEmptyString(handler.then);
+    if (target && !isDynamicReference(target)) targets.push(target);
+  }
+  return targets;
 }
 
 function buildControlFlowGraph(contexts: StepContext[]): Map<string, string[]> {
