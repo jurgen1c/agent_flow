@@ -7375,8 +7375,8 @@ function allocateExternalAttempt(
 ): number | undefined {
   const previous = budget.attempts.get(stepId) ?? 0;
   const limit = budget.stepAttemptLimits.get(stepId);
-  if (!recovering && limit !== undefined && previous >= limit
-      && previous - store.receiptRecoveryCount(runId, stepId) >= limit) return undefined;
+  if (!recovering && limit !== undefined && previous + 1 > limit
+      && previous + 1 - store.receiptRecoveryCount(runId, stepId) > limit) return undefined;
   budget.attempts.set(stepId, previous + 1);
   return previous + 1;
 }
@@ -7390,7 +7390,7 @@ function allocateStepAttempt(budget: SuccessfulRoutingBudget, stepId: string): n
 
 function stepAttemptExhausted(budget: SuccessfulRoutingBudget, stepId: string): boolean {
   const limit = budget.stepAttemptLimits.get(stepId);
-  return limit !== undefined && (budget.attempts.get(stepId) ?? 0) >= limit;
+  return limit !== undefined && (budget.attempts.get(stepId) ?? 0) + 1 > limit;
 }
 
 function stepAttemptLimitResult(
