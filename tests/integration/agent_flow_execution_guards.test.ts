@@ -2729,3 +2729,53 @@ test("delivery rehearsal includes the newline in persisted structured answers", 
   expect(simulate(2_097_151).status).toBe("completed");
   expect(simulate(2_097_152).status).toBe("unresolved");
 });
+
+test("expired lease recovery cancels the child even before the parent records its wait", async () => {
+  const { workflows, childId } = await pausedChild([
+    { id: "save", type: "input_request", question: "Text?", save_as: "x.md" },
+    { id: "late", type: "command", command: "touch late" }
+  ], true);
+  const { waiting: _waiting, ...context } = store.getRun(id)!.context;
+  store.transitionRunWithEvent(id, { status: "running", allowedFrom: ["paused"], event: { type: "run.resume" } });
+  store.updateRun(id, { context });
+  store.upsertStep({ runId: id, stepId: "call", attempt: 1, status: "running",
+    input: { attempt: 1, workflow: "child", inputs: {} }, output: null });
+  store.upsertStep({ runId: id, stepId: "timer", attempt: 1, status: "running",
+    input: { type: "loop" }, output: { iteration: 1, startedAt: Date.now() - 90_000 } });
+  store.acquireRunLock(id, "run", { ttlMs: 60_000 });
+  store.close();
+  store = await openAgentFlowRunState({ cwd });
+  const result = await executeAgentFlowCommandPipeline(store, id, workflows.get("parent")!, undefined, undefined, undefined, undefined, workflows);
+  expect(result.status).toBe("failed");
+  expect(store.getRun(childId)?.status).toBe("cancelled");
+  expect(store.latestStepRecoveryState(id, "call")?.status).toBe("cancelled");
+  await expect(executeAgentFlowRunAction(store, childId, { action: "provide_input", answer: "late",
+    guard: buildAgentFlowRunActionSnapshot(store, childId).guard }, { workflows })).rejects.toThrow();
+  expect(fs.existsSync(file("late"))).toBe(false);
+});
+
+for (const field of ["from", "to"]) test("handoff preflight rejects dynamic " + field, () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "before", type: "command", command: "touch ran" },
+    { id: "pass", type: "handoff", from: "author", to: "reader", [field]: "{{ inputs.person }}", artifacts: ["plan.md"] },
+    done
+  ], { inputs: { person: {} }, sessions: { author, reader: reviewer } })));
+  const sim = simulateAgentFlowWorkflow(workflow, { inputs: { person: "reader" }, artifacts: { "plan.md": "ok" } });
+  expect(sim.executionBlockers?.[0]).toContain("pass");
+  expect(sim.status).toBe("unresolved");
+  expect(validateAgentFlowWorkflow(workflow).errors.map(issue => issue.code)).toContain("workflow.handoff.invalid");
+});
+
+for (const field of ["then", "goto"]) test("model approval preflight sees dynamic target fallback " + field, () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "check", type: "approval", reviewer: "reader", artifacts: ["plan.md"], output: "decision.json",
+      on_approve: "{{ inputs.next }}", [field]: "split", on_reject: "fail" },
+    done,
+    { id: "split", type: "parallel", strategy: "fail_fast", steps: [{ id: "worker", type: "command", command: "true" }] }
+  ], { inputs: { next: {} }, style: "collaborative", collaboration: { enabled: true }, sessions: { author, reader: reviewer } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const sim = simulateAgentFlowWorkflow(workflow, { inputs: { next: "done" }, artifacts: { "plan.md": "plan" },
+    steps: { check: { outputs: { "decision.json": { status: "approved", decision: "OK" } } } } });
+  expect(sim.visitedSteps.map(step => step.id)).toContain("split");
+  expect(sim.executionBlockers?.[0]).toContain("split");
+});

@@ -1,4 +1,4 @@
-import { executionBlockers } from "./validation";
+import { executionBlockers, validHandoffSessions } from "./validation";
 import { isDeepStrictEqual } from "node:util";
 import type {
   AgentFlowWorkflow,
@@ -78,6 +78,7 @@ import {
   type AgentFlowDisagreementDecision
 } from "./disagreement";
 import {
+  normalizedTarget as staticTarget,
   agentFlowAmbiguousSuccessTargetMessage,
   collectAgentFlowAmbiguousSuccessTargets
 } from "./success_routing";
@@ -647,8 +648,8 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
       return { kind: "terminal", status: "unresolved" };
     }
     const recipient = nonEmptyString(step.to);
-    if (!recipient || !Array.isArray(step.artifacts) || !step.artifacts.length) {
-      addUnresolved(state, id, "Handoff requires a recipient and evidence.");
+    if (!recipient || !validHandoffSessions(state.workflow, step) || !Array.isArray(step.artifacts) || !step.artifacts.length) {
+      addUnresolved(state, id, "Handoff requires two declared static sessions and evidence.");
       return { kind: "terminal", status: "unresolved" };
     }
     const paths = step.artifacts.flatMap(item => artifactName(item, state));
@@ -1236,11 +1237,6 @@ function declaredOutputArtifacts(step: AgentFlowWorkflowStep): string[] {
   if (declared.length === 0 && id !== undefined && step.type === "approval") declared.push(defaultAgentFlowApprovalOutputPath(id));
   if (declared.length === 0 && id !== undefined && step.type === "decision_record") declared.push(defaultAgentFlowDecisionRecordPath(id));
   return declared;
-}
-
-function staticTarget(value: AgentFlowYamlValue | undefined): string | undefined {
-  const target = nonEmptyString(value);
-  return target === undefined || target.includes("{{") || target.includes("}}") ? undefined : target;
 }
 
 function simulateMcpCallStep(

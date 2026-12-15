@@ -1,3 +1,4 @@
+import { normalizedTarget } from "./success_routing";
 import { manualGateOutcomeTarget } from "./disagreement";
 import { approvalAttempt, compareApprovalRecency } from "./approval_state";
 import { collectWorkflowSteps, collectRequiredWorkflowProviders, resolveResumeRuntime, type ResumeOptions } from "./resume_runtime";
@@ -306,7 +307,7 @@ export function buildAgentFlowRunActionSnapshot(
       String(candidate.id).trim() === waiting.stepId);
     if (step && workflowValid) {
       if (step.require_change_reason === true) waiting.requireChangeReason = true;
-      const next = String(step.then ?? step.goto ?? "next step").trim();
+      const next = normalizedTarget(step.then) ?? normalizedTarget(step.goto) ?? "next step";
       waiting.routes = Object.fromEntries(waiting.validOutcomes.map((choice) => {
         const target = choice === "pause" || choice === "paused" ? choice : manualGateOutcomeTarget(step, choice) ?? next;
         return [choice, target];

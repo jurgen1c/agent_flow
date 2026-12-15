@@ -93,7 +93,7 @@ import {
   selectAgentFlowConditionTarget,
   type AgentFlowConditionReferenceResolver
 } from "./condition";
-import { assertAgentFlowSuccessTargetsAreUnambiguous } from "./success_routing";
+import { assertAgentFlowSuccessTargetsAreUnambiguous, normalizedTarget } from "./success_routing";
 import {
   createAgentFlowNotificationRegistry,
   deliverAgentFlowNotificationEvent,
@@ -983,6 +983,20 @@ async function runAgentFlowCommandPipeline(
       }
       deadline = Math.min(ancestorDeadline, enclosingDeadline(store, runId, parent, progress.startedAt));
       if (stepIndex >= currentSteps.length || Date.now() >= deadline) {
+        // Lease recovery can preserve a child before its parent's waiting
+        // record exists. Settle that link while its loop is still active.
+        const pending = currentSteps[stepIndex];
+        if (pending && normalizedTarget(pending.type) === "workflow") {
+          const callId = requiredStepId(pending);
+          const child = interruptedWorkflowChild(store, runId, callId);
+          if (child) store.withRunStateTransaction(runId, () => {
+            const linked = store.getRun(child.childRunId)!;
+            if (!["completed", "failed", "cancelled"].includes(linked.status))
+              transitionAgentFlowLifecycleRun(store, child.childRunId, "cancel", notifications);
+            persistWorkflowStepInterruption(store, runId, callId, child.attempt, child.childRunId, "cancelled");
+            checkpointExecutionRouting(store, runId, routingBudget, loopId);
+          });
+        }
         const route = await advanceLoop(store, runId, workflow, completedSteps, parent, bodies.get(loopId)!,
           stepLocations, routingBudget, frame.attempt, progress.iteration, progress.startedAt, deadline, progress.wakeAt);
         if ("result" in route) return route.result;
@@ -8184,12 +8198,6 @@ function finalizationErrorCode(error: AgentFlowRunStateValue | undefined): strin
     return "pipeline.finalization.failed";
   }
   return typeof error.code === "string" ? error.code : "pipeline.finalization.failed";
-}
-
-function normalizedTarget(value: unknown): string | undefined {
-  if (typeof value !== "string" || value.trim().length === 0) return undefined;
-  const target = value.trim();
-  return target.includes("{{") || target.includes("}}") ? undefined : target;
 }
 
 function persistMcpCallFailure(

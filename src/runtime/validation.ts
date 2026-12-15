@@ -25,7 +25,8 @@ import {
 import {
   AGENT_FLOW_AMBIGUOUS_SUCCESS_TARGET_CODE,
   agentFlowAmbiguousSuccessTargetMessage,
-  agentFlowStepHasAmbiguousSuccessTarget
+  agentFlowStepHasAmbiguousSuccessTarget,
+  normalizedTarget
 } from "./success_routing";
 import { validateAgentFlowNotifications } from "./notifications";
 import { agentFlowPathLooksSensitive } from "./execution_security";
@@ -194,8 +195,8 @@ export function validateAgentFlowWorkflow(
         "Handoffs support only on_failure.then set to pause or fail.");
     }
     if (type === "handoff" && step.from && step.to && (!Array.isArray(step.artifacts) || !step.artifacts.length ||
-        !step.artifacts.every(isNormalizedStaticAgentFlowArtifactPath) || nonEmptyString(step.from) === nonEmptyString(step.to)))
-      addStepIssue(errors, context, "workflow.handoff.invalid", "artifacts", "Handoffs require distinct sessions and normalized artifact paths.");
+        !step.artifacts.every(isNormalizedStaticAgentFlowArtifactPath) || !validHandoffSessions(workflow, step)))
+      addStepIssue(errors, context, "workflow.handoff.invalid", "artifacts", "Handoffs require distinct, statically named, declared sessions and normalized artifact paths.");
     if (type === "parallel" && executableReviewGroup(workflow,step) &&
         ((step.steps ?? step.branches) as AgentFlowWorkflowStep[]).some(child => jumps.has(String(child.id).trim())))
       addStepIssue(errors, context, "workflow.parallel.branch.route", "steps", "Route to the review group instead of a single member.");
@@ -2775,6 +2776,12 @@ function validateParallelWriters(
   }
 }
 
+export function validHandoffSessions(workflow: AgentFlowWorkflow, step: AgentFlowWorkflowStep): boolean {
+  const from = normalizedTarget(step.from);
+  const to = normalizedTarget(step.to);
+  return !!from && !!to && from !== to && Object.hasOwn(workflow.sessions ?? {}, from) && Object.hasOwn(workflow.sessions ?? {}, to);
+}
+
 function supportedPauseOrFailPolicy(step: AgentFlowWorkflowStep): boolean {
   const policy = step.on_failure;
   return policy === undefined || (isRecord(policy) && Object.keys(policy).length === 1 &&
@@ -3542,7 +3549,7 @@ export function executionPreflight(workflow: AgentFlowWorkflow) {
     if ((type === "parallel" && !executableReviewGroup(workflow, step)) ||
         (type === "handoff" && (step.output !== undefined || step.outputs !== undefined ||
           !supportedPauseOrFailPolicy(step) || !Array.isArray(step.artifacts) || !step.artifacts.length ||
-          !step.artifacts.every(isNormalizedStaticAgentFlowArtifactPath) || nonEmptyString(step.from) === nonEmptyString(step.to)))) {
+          !step.artifacts.every(isNormalizedStaticAgentFlowArtifactPath) || !validHandoffSessions(workflow, step)))) {
       blockers.push(`Workflow ${workflow.name} step ${id} (${type}) is simulation-only.`);
     }
     const routes = directTargets(step);

@@ -1,3 +1,4 @@
+import { normalizedTarget } from "./success_routing";
 import { createHash } from "node:crypto";
 import type { AgentFlowWorkflow, AgentFlowWorkflowStep } from "./workflow";
 
@@ -256,9 +257,9 @@ export function collectAgentFlowReviewCyclePathReviewIds(
 }
 
 export function manualGateOutcomeTarget(step: AgentFlowWorkflowStep, outcome: string): string | undefined {
-  if (outcome === "approve") return nonEmptyString(step.on_approve);
-  if (outcome === "reject") return nonEmptyString(step.on_reject) ?? "cancel";
-  if (outcome === "cancel" || outcome === "cancelled") return nonEmptyString(step.on_cancel) ?? "cancel";
+  if (outcome === "approve") return normalizedTarget(step.on_approve);
+  if (outcome === "reject") return normalizedTarget(step.on_reject) ?? "cancel";
+  if (outcome === "cancel" || outcome === "cancelled") return normalizedTarget(step.on_cancel) ?? "cancel";
   if (outcome === "fail" || outcome === "failed") return "fail";
   if (outcome === "complete" || outcome === "completed") return "complete";
   return undefined;
@@ -271,7 +272,7 @@ export function manualGateRoutes(step: AgentFlowWorkflowStep): string[] {
   for (const value of Array.isArray(step.options) ? step.options : []) {
     const option = nonEmptyString(value);
     if (!option || option === "pause" || option === "paused") continue;
-    routes.push(manualGateOutcomeTarget(step, option) ?? nonEmptyString(step.then) ?? nonEmptyString(step.goto) ?? "");
+    routes.push(manualGateOutcomeTarget(step, option) ?? normalizedTarget(step.then) ?? normalizedTarget(step.goto) ?? "");
   }
   return routes;
 }
@@ -279,7 +280,7 @@ export function manualGateRoutes(step: AgentFlowWorkflowStep): string[] {
 function approvalRoutes(step: AgentFlowWorkflowStep): string[] {
   const outcomes = nonEmptyString(step.reviewer) === "human" ? ["approve", "reject", "cancel"] : ["approve", "reject"];
   return outcomes.map(outcome =>
-    manualGateOutcomeTarget(step, outcome) ?? nonEmptyString(step.then) ?? nonEmptyString(step.goto) ?? ""
+    manualGateOutcomeTarget(step, outcome) ?? normalizedTarget(step.then) ?? normalizedTarget(step.goto) ?? ""
   );
 }
 
@@ -295,7 +296,7 @@ export function successRoutes(step: AgentFlowWorkflowStep): string[] {
       ? step.branches.map(branch => isRecord(branch) ? branch.then : undefined) : [step.then];
     return [...branches, step.else].flatMap(value => nonEmptyString(value) ?? []);
   }
-  const target = nonEmptyString(step.then) ?? nonEmptyString(step.goto);
+  const target = normalizedTarget(step.then) ?? normalizedTarget(step.goto);
   return target ? [target] : [];
 }
 
