@@ -109,7 +109,8 @@ even when a large run has few or no warnings.
 `choose` needs an exact declared `outcome`, including a gate-specific cancel.
 `cancel` stops the run independently of any gate route. A decision can carry
 a `reason` up to 4,096 characters. Set `require_change_reason: true` on a
-human approval to require feedback on rejection. The reason becomes the
+human approval to require feedback on rejection. In a simulation fixture, supply
+`reason` alongside `input: reject` for that step. The reason becomes the
 approval artifact's `decision` string when supplied. The approval row keeps
 the outcome and stores the note in its context. `refresh_approval` discards
 a stale request and collects fresh evidence without approving it. Review

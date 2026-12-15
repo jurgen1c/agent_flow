@@ -51,6 +51,7 @@ import {
   executeAgentFlowDisagreementResolution,
   executeAgentFlowReview,
   pendingHandoff,
+  prepareSessionEvidence,
   prepareReviewGroup,
   executeAgentFlowSessionRequest,
   invokeAgentFlowSessionProvider,
@@ -1309,8 +1310,10 @@ async function runAgentFlowCommandPipeline(
         store.upsertStep({ runId, stepId, attempt, status: "running", input });
         store.appendRunEvent(runId, { type: "step.started", stepId, payload: input });
         try {
-          const effectiveMcpCalls = normalizedTarget(step.via) === "codex"
-            ? codexMcpCallRegistry(store, runId, workflow, step, sessionProviders)
+          const handoff = normalizedTarget(step.via) === "codex"
+            ? pendingHandoff(store, runId, normalizedTarget(step.session)!) : undefined;
+          const effectiveMcpCalls = handoff
+            ? codexMcpCallRegistry(store, runId, workflow, step, sessionProviders, handoff)
             : mcpCalls;
           await executeAgentFlowMcpCall(store, runId, workflow, step, effectiveMcpCalls, {
             attempt,
@@ -1323,6 +1326,7 @@ async function runAgentFlowCommandPipeline(
               if (status !== undefined) throw new AgentFlowMcpCallInterruptedError(status);
             },
             finalize: (result) => {
+              handoff?.consume();
               const output = {
                 attempt,
                 server: result.server,
@@ -3399,7 +3403,7 @@ function persistWaitingStepResume(
     const decidedBy = redactAgentFlowSensitiveText(response.decidedBy?.trim() ?? "human");
     const reason = response.reason?.trim() ? redactAgentFlowSensitiveText(response.reason.trim()) : undefined;
     if (outcome === "pause" || outcome === "paused") {
-      store.acceptActionRequest(runId);
+      store.recordActionTransition(runId, "paused");
       store.updateRun(runId, { context: store.getRun(runId)!.context });
       store.appendRunEvent(runId, {
         type: "manual_gate.paused",
@@ -3625,6 +3629,15 @@ function serializeRoutingBudget(budget: SuccessfulRoutingBudget): SerializedSucc
     disagreementRounds: Object.fromEntries([...budget.disagreementRounds].sort(([left], [right]) => left.localeCompare(right))),
     attempts: Object.fromEntries([...budget.attempts].sort(([left], [right]) => left.localeCompare(right)))
   };
+}
+
+export function hasPlainResumeCursor(run: AgentFlowRunRecord): boolean {
+  if (run.startedAt === null) return true;
+  if (run.currentStepId !== null) return mapping(run.context.executionRouting) !== undefined;
+  const output = mapping(run.output);
+  const route = mapping(output?.continuation) ?? mapping(output?.terminalRoute);
+  return route?.status === "paused" && normalizedTarget(route.stepId) !== undefined
+    && Array.isArray(output?.completedSteps) && output.completedSteps.at(-1) === route.stepId;
 }
 
 function persistedExecutionRouting(
@@ -9565,6 +9578,9 @@ async function restartPlainPausedNestedWorkflow(
             "AGENT_FLOW_RESUME_STATE"
           );
         }
+        if (!hasPlainResumeCursor(child)) {
+          throw new AgentFlowRunStateError("Paused child has no unambiguous continuation.", "AGENT_FLOW_RESUME_STATE");
+        }
         store.transitionRunWithEvent(childRunId, {
           status: "pending",
           allowedFrom: ["paused"],
@@ -9609,7 +9625,8 @@ function codexMcpCallRegistry(
   runId: string,
   workflow: AgentFlowWorkflow,
   step: AgentFlowWorkflowStep,
-  providers: AgentFlowSessionProviderRegistry
+  providers: AgentFlowSessionProviderRegistry,
+  handoff: ReturnType<typeof pendingHandoff>
 ): AgentFlowMcpCallRegistry {
   const server = normalizedTarget(step.server)!;
   const registry = createAgentFlowMcpCallRegistry();
@@ -9673,7 +9690,7 @@ function codexMcpCallRegistry(
         content: promptContent,
         checksum: `sha256:${createHash("sha256").update(promptContent).digest("hex")}`
       },
-      inputs: [],
+      inputs: prepareSessionEvidence(store, runId, workflow, mcpRequest.stepId, "Codex MCP", handoff).inputs,
       outputs: [...mcpRequest.outputs],
       repoRoot: store.repoRoot,
       canModifyFiles: false,

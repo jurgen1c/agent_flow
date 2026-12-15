@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { lintAgentFlowWorkflow, validateAgentFlowWorkflow } from "./validation";
 import {
   executeAgentFlowCommandPipeline,
+  hasPlainResumeCursor,
   preflightExecutionBindings,
   reachableProviderBindingWorkflows,
   resumeAgentFlowCommandPipeline,
@@ -364,6 +365,7 @@ export function buildAgentFlowRunActionSnapshot(
   });
   const actions = actionAvailability(
     run,
+    waitingRun,
     waiting,
     workflowValid && approvalEvidenceValid && disagreementEvidenceValid && waitingResult.error === null,
     staleApprovals.length > 0,
@@ -748,6 +750,7 @@ function validatedApprovalEvidence(
 
 function actionAvailability(
   run: AgentFlowRunRecord,
+  waitingRun: AgentFlowRunRecord,
   waiting: AgentFlowRunActionWaitingState | null,
   actionStateValid: boolean,
   hasStaleApprovals: boolean,
@@ -770,16 +773,12 @@ function actionAvailability(
     && (interactionKind === "approval" || interactionKind === "manual_gate" || interactionKind === "disagreement")
     && waiting.validOutcomes.includes(interactionKind === "disagreement" ? "request_changes" : "reject");
   const canInput = actionStateValid && !hasStaleApprovals && interactionKind === "input_request";
-  const canContinueWorkflow = waiting?.kind === "workflow" && waiting.childStatus !== undefined;
+  const pausedChildBlocked = waiting?.kind === "workflow" && waiting.childStatus === "paused"
+    && !hasPlainResumeCursor(waitingRun);
+  const canContinueWorkflow = waiting?.kind === "workflow" && waiting.childStatus !== undefined && !pausedChildBlocked;
   const staleApprovalBlocksResume = hasStaleApprovals
     && (!canContinueWorkflow || waiting.childStatus === "paused" || waiting.childStatus === "completed");
-  const output = run.output && typeof run.output === "object" && !Array.isArray(run.output) ? run.output : null;
-  const route = output?.terminalRoute;
-  const hasCursor = run.startedAt === null
-    || (run.currentStepId !== null && run.context.executionRouting !== undefined)
-    || (route && typeof route === "object" && !Array.isArray(route) && route.status === "paused"
-      && typeof route.stepId === "string" && Array.isArray(output?.completedSteps)
-      && output.completedSteps.at(-1) === route.stepId) === true;
+  const hasCursor = hasPlainResumeCursor(run);
   const canResume = (hasCursor || canContinueWorkflow) && actionStateValid && !staleApprovalBlocksResume && run.status === "paused"
     && (waiting === null || canContinueWorkflow);
   const canPause = actionStateValid && ["pending", "running", "waiting"].includes(run.status);
@@ -803,6 +802,7 @@ function actionAvailability(
       ? waiting?.childStatus === "paused" ? "Resume child" : "Settle child"
       : "Resume", canResume, unavailable ?? (waiting === null
       ? "Only a paused run can resume."
+      : pausedChildBlocked ? "The paused child has no unambiguous continuation."
       : canContinueWorkflow
         ? "The linked child workflow cannot be continued."
       : interactionKind === "provider_session"

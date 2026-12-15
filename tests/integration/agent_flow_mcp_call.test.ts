@@ -49,6 +49,41 @@ function completedCodexMcpCall(
 }
 
 describe("Agent Flow MCP call steps", () => {
+  test("Codex-mediated MCP consumes the next session handoff", async () => {
+    const root = temporaryRepo();
+    const workflow = parseAgentFlowWorkflowOrThrow(`name: codex-handoff
+version: 1
+style: pipeline
+maturity: experimental
+sessions:
+  author: { provider: fixture, role: author }
+  agent: { provider: codex, resume: true }
+limits: { max_frontier_calls: 1 }
+steps:
+  - { id: pass, type: handoff, from: author, to: agent, artifacts: [audit.md] }
+  - { id: fetch, type: mcp_call, via: codex, session: agent, server: jira, tool: get, arguments: { key: AF-1 }, outputs: [ticket.json] }
+  - { id: again, type: handoff, from: author, to: agent, artifacts: [audit.md] }
+`);
+    expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+    const store = await openAgentFlowRunState({ cwd: root });
+    createAgentFlowLifecycleRun(store, { id: "mcp", workflow });
+    const evidence = store.writeArtifact({ runId: "mcp", id: "audit", path: "audit.md", content: "note",
+      contentType: "text/plain", kind: "fixture" });
+    const seen: string[] = [];
+    const providers = createAgentFlowSessionProviderRegistry().register("codex", request => {
+      seen.push(...request.inputs.map(input => input.checksum));
+      expect(request.canModifyFiles).toBe(false);
+      return { externalSessionId: "thread", outputs: { "ticket.json": "{}" },
+        metadata: { mcpCalls: [completedCodexMcpCall("jira", "get", { key: "AF-1" }, "{}")] } };
+    });
+    const result = await executeAgentFlowCommandPipeline(store, "mcp", workflow, undefined, providers);
+    store.close();
+    expect(seen).toEqual([evidence.checksum!]);
+    expect(result.status).toBe("completed");
+    expect(simulateAgentFlowWorkflow(workflow, { artifacts: { "audit.md": "note" },
+      steps: { fetch: { outputs: { "ticket.json": {} } } } }).status).toBe("completed");
+  });
+
   test("routes a Codex-mediated call through a named resumable session and requires matching JSONL evidence", async () => {
     const root = temporaryRepo();
     const workflow = parseAgentFlowWorkflowOrThrow(`name: codex-mcp

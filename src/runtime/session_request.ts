@@ -1054,7 +1054,6 @@ async function prepareSessionStep(
   }
   const handoff = pendingHandoff(store, runId, sessionId);
   for (const path of handoff.paths.keys()) if (!inputPaths.includes(path)) inputPaths.push(path);
-  if (inputPaths.length > MAX_AGENT_FLOW_SESSION_INPUTS) throw new AgentFlowSessionRequestError("Too many handoff inputs.");
   if (kind === "approval") {
     const evidenceCollision = outputPaths.find((outputPath) => inputPaths.includes(outputPath));
     if (evidenceCollision !== undefined) {
@@ -1064,71 +1063,9 @@ async function prepareSessionStep(
       );
     }
   }
-  const inputs: AgentFlowSessionRequestArtifact[] = [];
-  const sourceInputEvidence: Array<{ path: string; checksum: string }> = [];
-  const redactedInputPaths = new Set<string>();
-  let totalSourceInputBytes = 0;
-  let totalProviderInputBytes = 0;
-  for (const inputPath of inputPaths) {
-    try {
-      preflightAgentFlowTextInputPath(
-        workflow,
-        `${label} ${stepId} input`,
-        inputPath
-      );
-    } catch (error) {
-      if (error instanceof AgentFlowSensitiveInputError) {
-        throw new AgentFlowSessionRequestError(errorMessage(error), error.code, { cause: sanitizedErrorCause(error) });
-      }
-      throw error;
-    }
-    const sourceInput = readAgentFlowSessionInput(store, runId, stepId, inputPath);
-    totalSourceInputBytes += sourceInput.content.byteLength;
-    if (totalSourceInputBytes > MAX_AGENT_FLOW_SESSION_TOTAL_INPUT_BYTES) {
-      throw new AgentFlowSessionRequestError(
-        `Session request ${stepId} inputs exceed the ${MAX_AGENT_FLOW_SESSION_TOTAL_INPUT_BYTES}-byte aggregate limit.`,
-        "AGENT_FLOW_SESSION_INPUT_LIMIT"
-      );
-    }
-    let securedInput: ReturnType<typeof secureAgentFlowReferencedByteInput>;
-    try {
-      securedInput = secureAgentFlowReferencedByteInput(
-        workflow,
-        `${label} ${stepId} input ${JSON.stringify(inputPath)}`,
-        sourceInput.content,
-        inputPath,
-        sourceInput.contentType,
-        resolvedSessionInputs.sensitivePaths.has(inputPath)
-      );
-    } catch (error) {
-      if (error instanceof AgentFlowSensitiveInputError) {
-        throw new AgentFlowSessionRequestError(errorMessage(error), error.code, { cause: sanitizedErrorCause(error) });
-      }
-      throw error;
-    }
-    const input = {
-      ...sourceInput,
-      content: securedInput.value,
-      checksum: `sha256:${digest(securedInput.value)}`
-    };
-    if (input.content.byteLength > MAX_AGENT_FLOW_SESSION_INPUT_BYTES) {
-      throw new AgentFlowSessionRequestError(
-        `Session request ${stepId} input ${inputPath} exceeds the ${MAX_AGENT_FLOW_SESSION_INPUT_BYTES}-byte input limit after sensitive-data handling.`,
-        "AGENT_FLOW_SESSION_INPUT_LIMIT"
-      );
-    }
-    totalProviderInputBytes += input.content.byteLength;
-    if (totalProviderInputBytes > MAX_AGENT_FLOW_SESSION_TOTAL_INPUT_BYTES) {
-      throw new AgentFlowSessionRequestError(
-        `Session request ${stepId} provider inputs exceed the ${MAX_AGENT_FLOW_SESSION_TOTAL_INPUT_BYTES}-byte aggregate limit after sensitive-data handling.`,
-        "AGENT_FLOW_SESSION_INPUT_LIMIT"
-      );
-    }
-    if (securedInput.redacted) redactedInputPaths.add(inputPath);
-    handoff.verify(inputPath, sourceInput.checksum);
-    sourceInputEvidence.push({ path: inputPath, checksum: sourceInput.checksum });
-    inputs.push(input);
-  }
+  const { inputs, sourceInputEvidence, redactedInputPaths } = prepareSessionEvidence(
+    store, runId, workflow, stepId, label, handoff, inputPaths, resolvedSessionInputs.sensitivePaths
+  );
   const requestDirectory = kind === "session_request" ? "session-requests" : `${kind}-requests`;
   const requestPath = `${requestDirectory}/${safePathSegment(stepId).slice(0, 200)}-${digest(stepId).slice(0, 12)}.json`;
   preflightOutputCollisions(store, runId, step, sessionId, outputPaths, requestPath, requestKind, outputKind, requestIdPrefix);
@@ -1140,10 +1077,6 @@ async function prepareSessionStep(
         prompt.path,
         { path: true }
       );
-    }
-    for (const input of inputs) {
-      assertAgentFlowAdapterStringSafe(workflow, "Session adapter input path", input.path, { path: true });
-      assertAgentFlowAdapterStringSafe(workflow, "Session adapter input content type", input.contentType);
     }
   } catch (error) {
     if (error instanceof AgentFlowSensitiveInputError) {
@@ -1783,6 +1716,87 @@ function promptWithStructuredContextTooLarge(
     `Prompt ${declaredPath} with structured context exceeds the ${MAX_AGENT_FLOW_SESSION_PROMPT_BYTES}-byte session prompt limit ${handlingStage}.`,
     "AGENT_FLOW_SESSION_PROMPT_TOO_LARGE"
   );
+}
+
+export function prepareSessionEvidence(
+  store: AgentFlowRunStateStore,
+  runId: string,
+  workflow: AgentFlowWorkflow,
+  stepId: string,
+  label: string,
+  handoff: ReturnType<typeof pendingHandoff>,
+  inputPaths: string[] = [...handoff.paths.keys()],
+  sensitivePaths: ReadonlySet<string> = new Set()
+) {
+  if (inputPaths.length > MAX_AGENT_FLOW_SESSION_INPUTS) throw new AgentFlowSessionRequestError("Too many handoff inputs.");
+  const inputs: AgentFlowSessionRequestArtifact[] = [];
+  const sourceInputEvidence: Array<{ path: string; checksum: string }> = [];
+  const redactedInputPaths = new Set<string>();
+  let totalSourceInputBytes = 0;
+  let totalProviderInputBytes = 0;
+  for (const inputPath of inputPaths) {
+    try {
+      preflightAgentFlowTextInputPath(
+        workflow,
+        `${label} ${stepId} input`,
+        inputPath
+      );
+    } catch (error) {
+      if (error instanceof AgentFlowSensitiveInputError) {
+        throw new AgentFlowSessionRequestError(errorMessage(error), error.code, { cause: sanitizedErrorCause(error) });
+      }
+      throw error;
+    }
+    const sourceInput = readAgentFlowSessionInput(store, runId, stepId, inputPath);
+    totalSourceInputBytes += sourceInput.content.byteLength;
+    if (totalSourceInputBytes > MAX_AGENT_FLOW_SESSION_TOTAL_INPUT_BYTES) {
+      throw new AgentFlowSessionRequestError(
+        `Session request ${stepId} inputs exceed the ${MAX_AGENT_FLOW_SESSION_TOTAL_INPUT_BYTES}-byte aggregate limit.`,
+        "AGENT_FLOW_SESSION_INPUT_LIMIT"
+      );
+    }
+    let securedInput: ReturnType<typeof secureAgentFlowReferencedByteInput>;
+    try {
+      assertAgentFlowAdapterStringSafe(workflow, "Session adapter input path", sourceInput.path, { path: true });
+      assertAgentFlowAdapterStringSafe(workflow, "Session adapter input content type", sourceInput.contentType);
+      securedInput = secureAgentFlowReferencedByteInput(
+        workflow,
+        `${label} ${stepId} input ${JSON.stringify(inputPath)}`,
+        sourceInput.content,
+        inputPath,
+        sourceInput.contentType,
+        sensitivePaths.has(inputPath)
+      );
+    } catch (error) {
+      if (error instanceof AgentFlowSensitiveInputError) {
+        throw new AgentFlowSessionRequestError(errorMessage(error), error.code, { cause: sanitizedErrorCause(error) });
+      }
+      throw error;
+    }
+    const input = {
+      ...sourceInput,
+      content: securedInput.value,
+      checksum: `sha256:${digest(securedInput.value)}`
+    };
+    if (input.content.byteLength > MAX_AGENT_FLOW_SESSION_INPUT_BYTES) {
+      throw new AgentFlowSessionRequestError(
+        `Session request ${stepId} input ${inputPath} exceeds the ${MAX_AGENT_FLOW_SESSION_INPUT_BYTES}-byte input limit after sensitive-data handling.`,
+        "AGENT_FLOW_SESSION_INPUT_LIMIT"
+      );
+    }
+    totalProviderInputBytes += input.content.byteLength;
+    if (totalProviderInputBytes > MAX_AGENT_FLOW_SESSION_TOTAL_INPUT_BYTES) {
+      throw new AgentFlowSessionRequestError(
+        `Session request ${stepId} provider inputs exceed the ${MAX_AGENT_FLOW_SESSION_TOTAL_INPUT_BYTES}-byte aggregate limit after sensitive-data handling.`,
+        "AGENT_FLOW_SESSION_INPUT_LIMIT"
+      );
+    }
+    if (securedInput.redacted) redactedInputPaths.add(inputPath);
+    handoff.verify(inputPath, sourceInput.checksum);
+    sourceInputEvidence.push({ path: inputPath, checksum: sourceInput.checksum });
+    inputs.push(input);
+  }
+  return { inputs, sourceInputEvidence, redactedInputPaths };
 }
 
 export function readAgentFlowSessionInput(

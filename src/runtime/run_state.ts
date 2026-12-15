@@ -572,6 +572,14 @@ export class AgentFlowRunStateStore {
         );
       }
       recoveredStaleLock = existing !== null;
+      if (recoveredStaleLock) {
+        // A child can be the only active executor for a parent-owned inspector action.
+        this.database.run(
+          `UPDATE action_receipts SET status='uncertain', result=NULL, updated_at=?
+           WHERE status='running' AND id NOT LIKE 'external:%' AND (run_id=? OR result=?)`,
+          [acquiredAt, runId, `executor:${runId}`]
+        );
+      }
       this.database.run(
         `INSERT INTO run_locks (run_id, owner_token, acquisition_id, owner_executor_id, owner_process_id, operation, acquired_at, expires_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -1159,7 +1167,19 @@ export class AgentFlowRunStateStore {
   // transaction as its first mutation, never by observing another executor.
   actionRequest?: { runId: string; id: string; action: string; acceptedRunId?: string };
 
-  acceptActionRequest(runId: string) {
+  recordActionTransition(runId: string, status: AgentFlowRunStatus) {
+    const request = this.actionRequest;
+    if (!request) return;
+    this.acceptActionRequest(runId);
+    // A nested pause returns directly to the inspector. Other nested outcomes
+    // still have to route the parent, which will settle its own receipt.
+    if (runId !== request.runId && !(status === "paused" && runId === request.acceptedRunId)) return;
+    if (status === "paused" || status === "waiting" || TERMINAL_RUN_STATUSES.has(status)) {
+      this.finishReceipt(request.runId, request.id, status === "failed" ? "failed" : "completed");
+    }
+  }
+
+  private acceptActionRequest(runId: string) {
     const request = this.actionRequest;
     if (!request || this.receipt(request.runId, request.id)) return;
     // The child can commit the decision while every ancestor stays paused.
@@ -1170,7 +1190,7 @@ export class AgentFlowRunStateStore {
       current = this.getRun(current)?.parentRunId ?? null;
     }
     if (current === request.runId) {
-      this.beginReceipt(request.runId, request.id, request.action);
+      this.beginReceipt(request.runId, request.id, request.action, runId);
       request.acceptedRunId = runId;
     }
   }
@@ -1201,9 +1221,9 @@ export class AgentFlowRunStateStore {
     });
   }
 
-  beginReceipt(runId: string, id: string, action: string) {
-    this.database.run("INSERT INTO action_receipts(run_id,id,action,status,updated_at) VALUES (?,?,?,'running',?)",
-      [runId, id, action, currentTimestamp(this.now)]);
+  beginReceipt(runId: string, id: string, action: string, executorRunId?: string) {
+    this.database.run("INSERT INTO action_receipts(run_id,id,action,status,updated_at,result) VALUES (?,?,?,'running',?,?)",
+      [runId, id, action, currentTimestamp(this.now), executorRunId ? `executor:${executorRunId}` : null]);
   }
 
   finishReceipt(runId: string, id: string, status: "completed" | "failed" | "uncertain", result?: string) {
@@ -1254,7 +1274,7 @@ export class AgentFlowRunStateStore {
           [input.status, timestamp, timestamp, runId]
         );
       }
-      this.acceptActionRequest(runId);
+      this.recordActionTransition(runId, input.status);
       this.appendNextEvent(runId, input.event);
       const run = this.requireRun(runId);
       if (manageTransaction) this.database.exec("COMMIT");

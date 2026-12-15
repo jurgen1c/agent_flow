@@ -27,7 +27,7 @@ import {
   secureAgentFlowSensitiveJsonInputValue,
   secureAgentFlowTextInput
 } from "./execution_security";
-import { agentFlowInputKeyLooksSensitive } from "./failure_payload";
+import { agentFlowInputKeyLooksSensitive, redactAgentFlowSensitiveText } from "./failure_payload";
 import {
   isAgentFlowFrontierProvider,
   type AgentFlowProviderKindResolver
@@ -91,6 +91,7 @@ export interface AgentFlowSimulationStepFixture {
   iterations?: number;
   loop_termination?: "condition_met" | "max_iterations" | "max_duration";
   input?: AgentFlowYamlValue;
+  reason?: string;
   recovery?: "remediated" | "unresolved";
   disagreement?: AgentFlowDisagreementDecision | "unresolved" | "failed"
     | Array<AgentFlowDisagreementDecision | "unresolved" | "failed">;
@@ -166,6 +167,7 @@ interface SimulationState {
   terminalStates: AgentFlowSimulationTerminalState[];
   missingInputs: string[];
   visits: Map<string, number>;
+  routingVisits: Map<string, number>;
   retryAttempts: Map<string, number>;
   immediateRetries: Set<string>;
   failureAttempts: Map<string, number>;
@@ -234,7 +236,7 @@ export function parseAgentFlowSimulationFixture(source: string): AgentFlowSimula
       if (!isRecord(stepFixture)) {
         return { ok: false, error: `Simulation fixture step ${stepId} must be an object.` };
       }
-      const stepFields = new Set(["outcome", "outputs", "choice", "iterations", "loop_termination", "input", "recovery", "disagreement"]);
+      const stepFields = new Set(["outcome", "outputs", "choice", "iterations", "loop_termination", "input", "reason", "recovery", "disagreement"]);
       const unknownStepField = Object.keys(stepFixture).find((field) => !stepFields.has(field));
       if (unknownStepField !== undefined) {
         return { ok: false, error: `Unknown simulation fixture field steps.${stepId}.${unknownStepField}.` };
@@ -244,6 +246,9 @@ export function parseAgentFlowSimulationFixture(source: string): AgentFlowSimula
       }
       if (!validOutputs(stepFixture.outputs)) {
         return { ok: false, error: `Simulation fixture step ${stepId}.outputs must be a list of non-empty artifact names or an object.` };
+      }
+      if (stepFixture.reason !== undefined && (typeof stepFixture.reason !== "string" || stepFixture.reason.length > 4096)) {
+        return { ok: false, error: `Simulation fixture step ${stepId} reason must be a string of at most 4096 characters.` };
       }
       if (!validChoice(stepFixture.choice)) {
         return { ok: false, error: `Simulation fixture step ${stepId}.choice must be a non-empty string or list of non-empty strings.` };
@@ -295,6 +300,7 @@ export function simulateAgentFlowWorkflow(
     terminalStates: [],
     missingInputs: requiredWorkflowInputs(workflow).filter((name) => !Object.hasOwn(fixture.inputs ?? {}, name)),
     visits: new Map(),
+    routingVisits: new Map(),
     retryAttempts: new Map(),
     immediateRetries: new Set(),
     failureAttempts: new Map(),
@@ -505,6 +511,7 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
     return { kind: "terminal", status };
   }
   state.visits.set(id, visit + 1);
+  state.routingVisits.set(id, (state.routingVisits.get(id) ?? 0) + 1);
   const outcome = pickAt(stepFixture.outcome, visit) ?? "succeeded";
 
   state.visitedSteps.push({ id, type, outcome: type === "condition" && outcome === "succeeded" ? "selected" : outcome });
@@ -696,6 +703,11 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
         addUnresolved(state, id, "Approval fixture input must be one of: approve, reject, cancel.");
         return { kind: "terminal", status: "unresolved" };
       }
+      const reason = stepFixture.reason?.trim();
+      if (outcome === "reject" && step.require_change_reason === true && !reason) {
+        addUnresolved(state, id, "Approval fixture requires a reason when requesting changes.");
+        return { kind: "terminal", status: "unresolved" };
+      }
       const target = outcome === "approve" ? staticTarget(step.on_approve)
         : outcome === "reject" ? staticTarget(step.on_reject) ?? "cancel"
           : staticTarget(step.on_cancel) ?? "cancel";
@@ -710,7 +722,7 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
         state.approvalStatuses.delete(id);
         markArtifactProduced(state, output, id, {
           status: outcome === "approve" ? "approved" : "rejected",
-          decision: outcome
+          decision: reason ? redactAgentFlowSensitiveText(reason) : outcome
         }, true);
         if (outcome === "approve") state.approvalStatuses.set(id, "approved");
         else state.approvalStatuses.delete(id);
@@ -894,22 +906,25 @@ function preflightSimulationDisagreementInputs(
     const name = nonEmptyString(value);
     if (name !== undefined) inputs.add(canonicalArtifactName(name));
   }
+  preflightSessionEvidence(state, disagreementStepId, resolver, [...inputs]);
+}
+
+function preflightSessionEvidence(state: SimulationState, stepId: string, session: string, evidence: string[]) {
   let totalSourceInputBytes = 0;
   let totalProviderInputBytes = 0;
-  const evidence = [...inputs];
-  addHandoffInputs(state, resolver, evidence);
+  addHandoffInputs(state, session, evidence);
   for (const artifact of evidence) {
-    const sizes = preflightSimulationSessionInput(state, disagreementStepId, artifact);
+    const sizes = preflightSimulationSessionInput(state, stepId, artifact);
     totalSourceInputBytes += sizes.sourceBytes;
     if (totalSourceInputBytes > MAX_AGENT_FLOW_SESSION_TOTAL_INPUT_BYTES) {
       throw new Error(
-        `Session request ${disagreementStepId} inputs exceed the ${MAX_AGENT_FLOW_SESSION_TOTAL_INPUT_BYTES}-byte aggregate limit.`
+        `Session request ${stepId} inputs exceed the ${MAX_AGENT_FLOW_SESSION_TOTAL_INPUT_BYTES}-byte aggregate limit.`
       );
     }
     totalProviderInputBytes += sizes.securedBytes;
     if (totalProviderInputBytes > MAX_AGENT_FLOW_SESSION_TOTAL_INPUT_BYTES) {
       throw new Error(
-        `Session request ${disagreementStepId} provider inputs exceed the ${MAX_AGENT_FLOW_SESSION_TOTAL_INPUT_BYTES}-byte aggregate limit after sensitive-data handling.`
+        `Session request ${stepId} provider inputs exceed the ${MAX_AGENT_FLOW_SESSION_TOTAL_INPUT_BYTES}-byte aggregate limit after sensitive-data handling.`
       );
     }
   }
@@ -978,6 +993,7 @@ function publishSimulationReviewDecision(
     return false;
   }
   state.visits.set(stepId, (state.visits.get(stepId) ?? 0) + 1);
+  state.routingVisits.set(stepId, (state.routingVisits.get(stepId) ?? 0) + 1);
   for (const output of declaredOutputArtifacts(step)) {
     markArtifactProduced(state, output, stepId, {
       status: decision,
@@ -1162,7 +1178,13 @@ function simulateMcpCallStep(
   if (collisionError !== undefined) {
     return simulatedMcpContractFailure(step, fixture, stepId, state, collisionError);
   }
-  if (nonEmptyString(step.via) === "codex") {
+  const session = nonEmptyString(step.via) === "codex" ? nonEmptyString(step.session) : undefined;
+  if (session !== undefined) {
+    try {
+      preflightSessionEvidence(state, stepId, session, []);
+    } catch (error) {
+      return simulatedMcpContractFailure(step, fixture, stepId, state, error instanceof Error ? error.message : String(error));
+    }
     const budgetControl = simulationModelBudgetControl(step, stepId, state);
     if (budgetControl !== undefined) {
       const visit = state.visitedSteps.at(-1);
@@ -1191,6 +1213,7 @@ function simulateMcpCallStep(
     );
   }
   recordOutputs(step, fixture, stepId, state);
+  if (session) state.handoffs.delete(session);
   return { kind: "done" };
 }
 
@@ -1817,7 +1840,10 @@ function loopControl(
   }
 
   const body = Array.isArray(step.body) ? step.body.filter(isRecord) as AgentFlowWorkflowStep[] : [];
+  const bodyIds = [...collectSimulationStepLocations(body).keys()];
   for (let iteration = 0; iteration < iterations; iteration += 1) {
+    // Iterations start fresh routing paths, but still consume attempts and fixtures.
+    for (const bodyId of bodyIds) state.routingVisits.delete(bodyId);
     if (iteration > 0) {
       const guardControl = simulationRecoveryGuard(step, id, state);
       if (guardControl !== undefined) return guardControl;
@@ -2672,7 +2698,7 @@ function checkTargetBudget(control: Extract<SequenceControl, { kind: "target" }>
   if (staysWithinBoundedReviewCycle) {
     return { ...control, budgetChecked: true };
   }
-  if (control.budgetChecked || (state.visits.get(control.target) ?? 0) === 0) {
+  if (control.budgetChecked || (state.routingVisits.get(control.target) ?? 0) === 0) {
     return { ...control, budgetChecked: true };
   }
 
@@ -2700,7 +2726,7 @@ function advancesSimulatedReviewCycle(stepId: string, target: string, state: Sim
   if (sourceReviewIds === undefined || targetReviewIds === undefined) return false;
   return [...sourceReviewIds].some((reviewId) => targetReviewIds.has(reviewId)
     && (target === reviewId
-      || (state.visits.get(target) ?? 0) < (state.visits.get(reviewId) ?? 0)));
+      || (state.routingVisits.get(target) ?? 0) < (state.routingVisits.get(reviewId) ?? 0)));
 }
 
 function simulationRecoveryLimitStatus(state: SimulationState): "failed" | "paused" {

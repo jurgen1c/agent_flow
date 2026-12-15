@@ -1430,3 +1430,76 @@ for (const route of ["complete", "continue", "ignore", "gate"]) test("graph join
   expect(joins.map(edge => edge.to)).toEqual(Array(2).fill(route === "complete" ? "terminal:complete" : "gate"));
   expect(joins.every(edge => graph.nodes.some(node => node.id === edge.to))).toBe(true);
 });
+
+async function pausedChild(steps: unknown[]) {
+  const parse = (steps: unknown[], name: string) => parseAgentFlowWorkflowOrThrow(JSON.stringify(definition(steps, { name })));
+  const child = parse([...steps, { id: "save", type: "input_request", question: "Text?", save_as: "x.md" }], "child");
+  const parent = parse([{ id: "call", type: "workflow", workflow: "child", inputs: {}, outputs: ["x.md"] }], "parent");
+  const workflows = createAgentFlowWorkflowRegistry().register(parent.name, parent).register(child.name, child);
+  createAgentFlowLifecycleRun(store, { id, workflow: parent });
+  await executeAgentFlowCommandPipeline(store, id, parent, undefined, undefined, undefined, undefined, workflows);
+  const childId = snapshot().waiting!.childRunId!;
+  expect(store.getRun(childId)?.status).toBe("paused");
+  return { workflows, childId };
+}
+
+test("a child paused without a continuation stays cancellable and cannot become pending", async () => {
+  const { workflows, childId } = await pausedChild([{ ...done, status: "paused" }]);
+  expect(snapshot().actions.find(item => item.action === "resume")?.enabled).toBe(false);
+  await expect(executeAgentFlowRunAction(store, id, { action: "resume", guard: snapshot().guard }, { workflows })).rejects.toThrow();
+  expect(store.getRun(childId)?.status).toBe("paused");
+  expect(snapshot().actions.find(item => item.action === "cancel")?.enabled).toBe(true);
+});
+
+test("inspector settlement survives an exit between the final transition and HTTP response", async () => {
+  const { workflows } = await pausedChild([gate("a"), gate("b")]);
+  store.actionRequest = { id: "approval", action: "approve", runId: id };
+  await executeAgentFlowRunAction(store, id, { action: "approve", guard: snapshot().guard }, { workflows });
+  expect(store.receipt(id, "approval")?.status).toBe("completed");
+  store.actionRequest = { id: "stop", action: "cancel", runId: id };
+  await executeAgentFlowRunAction(store, id, { action: "cancel", guard: snapshot().guard }, { workflows });
+  expect(store.receipt(id, "stop")?.status).toBe("completed");
+});
+
+test("child lease recovery retires the interrupted inspector request on its parent", async () => {
+  const { childId } = await pausedChild([gate("a")]);
+  store.acquireRunLock(childId, "run", { ttlMs: 60_000 });
+  store.actionRequest = { id: "approval", action: "approve", runId: id };
+  store.transitionRunWithEvent(childId, { status: "running", allowedFrom: ["paused"], event: { type: "run.resume" } });
+  expect(store.receipt(id, "approval")?.status).toBe("running");
+  store.close();
+  store = await openAgentFlowRunState({ cwd });
+  store.recoverInterruptedRun(store.acquireRunLock(childId, "run", { ttlMs: 60_000 }));
+  expect(store.receipt(id, "approval")?.status).toBe("uncertain");
+});
+
+test("simulation counts loop routing visits locally and step attempts cumulatively", async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "repeat", type: "loop", max_iterations: 3, body: [
+      { id: "decide", type: "condition", if: "inputs.ok == true", then: "end", else: "fail" },
+      { id: "end", type: "result", status: "continue" }
+    ] }, done
+  ], { style: "recovery_pipeline", inputs: { ok: { type: "boolean" } }, limits: { max_recovery_cycles: 1 } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const inputs = { ok: true };
+  createAgentFlowLifecycleRun(store, { id, workflow, inputs });
+  expect((await executeAgentFlowCommandPipeline(store, id, workflow)).status).toBe("completed");
+  const simulate = () => simulateAgentFlowWorkflow(workflow, { inputs, steps: { repeat: { iterations: 3 } } });
+  expect(simulate().status).toBe("completed");
+  workflow.limits = { max_recovery_cycles: 1, max_step_attempts: { end: 2 } };
+  expect(simulate().status).toBe("paused");
+});
+
+test("simulation requires and publishes human change reasons", () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "decide", type: "approval", reviewer: "human", artifacts: ["plan.md"], output: "choice.json",
+      on_approve: "complete", on_reject: "done", require_change_reason: true }, done
+  ])));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const simulate = (reason?: string) => simulateAgentFlowWorkflow(workflow, {
+    artifacts: { "plan.md": "draft" }, steps: { decide: { input: "reject", reason } }
+  });
+  expect(simulate().status).toBe("unresolved");
+  expect(simulate("  ").availableArtifacts).not.toContain("choice.json");
+  expect(simulate("  Add tests  ").artifactValues["choice.json"]).toEqual({ status: "rejected", decision: "Add tests" });
+});
