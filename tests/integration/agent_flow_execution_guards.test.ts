@@ -2844,3 +2844,32 @@ test("parallel handoff conflicts leave neither branch's outputs behind", () => {
   expect(sim.unresolvedBranches[0]?.reason).toContain("handoff");
   expect(sim.availableArtifacts).toEqual(["plan.md"]);
 });
+
+for (const first of ["recovery", "loop"]) test("the first deadline governs an interval, first=" + first, async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "timer", type: "loop", max_iterations: 2, every_seconds: 3, max_duration_seconds: first === "recovery" ? 1.6 : 0.25,
+      body: [{ id: "work", type: "command", command: "echo ran >> trace" }] }, done
+  ], { style: "recovery_pipeline", limits: { max_duration_seconds: first === "recovery" ? 0.25 : 1.6 },
+    policies: { recovery_limits: "pause" } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const sim = simulateAgentFlowWorkflow(workflow, {});
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  const start = Date.now();
+  const result = await executeAgentFlowCommandPipeline(store, id, workflow);
+  expect(result.status).toBe(first === "recovery" ? "paused" : "failed");
+  expect(Date.now() - start).toBeLessThan(1300);
+  expect(sim.status).toBe(first === "recovery" ? "paused" : "timed_out");
+  expect(store.listFailures(id).at(-1)?.classification).toBe(first === "recovery" ? "recovery_duration_limit" : "loop_limit");
+  expect(fs.readFileSync(file("trace"), "utf8")).toBe("ran\n");
+});
+
+for (const concurrency of [1, 2]) test("parallel waits share elapsed time within concurrency " + concurrency, () => {
+  const parallel = { id: "split", type: "parallel", strategy: "fail_fast", max_concurrency: concurrency,
+    steps: ["a", "b"].map(name => ({ id: name, type: "loop", max_iterations: 2, every_seconds: 3,
+      body: [{ id: name + "_child", type: "command", command: "true" }] })) };
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "outer", type: "loop", max_iterations: 1, max_duration_seconds: 5, body: [parallel] }, done
+  ])));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  expect(simulateAgentFlowWorkflow(workflow, {}).status).toBe(concurrency === 1 ? "timed_out" : "completed");
+});

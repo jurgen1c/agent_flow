@@ -132,6 +132,7 @@ import {
   assertAgentFlowWorkflowRegistryContracts,
   createAgentFlowWorkflowRegistry,
   createAgentFlowWorkflowRegistryFromSnapshot,
+  recoveryDuration,
   validateAgentFlowWorkflowStepInputExpressions,
   type AgentFlowRecoveryStatus
 } from "./recovery";
@@ -2193,6 +2194,17 @@ async function advanceLoop(
   const stopped = stoppedPipelineResult(store, runId, completed);
   if (stopped) return { result: stopped };
   const timeout = () => fail(`Loop ${stepId} exceeded its duration bound.`, true);
+  const duration = recoveryDuration(workflow);
+  const runStart = duration && store.getRun(runId)?.startedAt;
+  const recoveryDeadline = duration && runStart
+    ? Date.parse(runStart) + duration.milliseconds - Date.parse(store.currentTimestamp()) + Date.now()
+    : Infinity;
+  // A resumed interval can already be past both deadlines. Preserve the
+  // earlier policy even when the executor was offline for the entire wait.
+  if (wakeAt !== undefined && recoveryDeadline < deadline && Date.now() >= recoveryDeadline) {
+    const guard = recoveryGuardFailure(store, runId, workflow, completed, stepId, step, budget);
+    if (guard) return { result: guard };
+  }
   if (Date.now() >= deadline) return timeout();
   if (wakeAt !== undefined && (typeof wakeAt !== "number" || !Number.isFinite(wakeAt))) {
     throw new AgentFlowRunStateError(`Invalid loop wake time for ${stepId}.`, "AGENT_FLOW_RESUME_STATE");
@@ -2218,7 +2230,7 @@ async function advanceLoop(
   }
   if (last) return fail(`Loop ${stepId} reached max_iterations without satisfying until.`, true);
   const interval = Number(step.every_seconds ?? 0) * 1000;
-  const wake = Math.min(deadline, wakeAt ?? Date.now() + interval);
+  const wake = Math.min(deadline, recoveryDeadline, wakeAt ?? Date.now() + interval);
   if (wakeAt === undefined) {
     // The body is consumed even when its last command failed with an allowed continuation.
     store.withRunStateTransaction(runId, () => {
@@ -2235,7 +2247,7 @@ async function advanceLoop(
     const stopped = stoppedPipelineResult(store, runId, completed);
     if (stopped) return { result: stopped };
   } while (Date.now() < wake);
-  if (Date.now() >= deadline) return timeout();
+  if (deadline <= recoveryDeadline && Date.now() >= deadline) return timeout();
   const guard = recoveryGuardFailure(store, runId, workflow, completed, stepId, step, budget);
   if (guard) return { result: guard };
   startLoopIteration(store, runId, stepId, body, budget, attempt, iteration + 1, startedAt);
@@ -4983,12 +4995,7 @@ function evaluateRecoveryGuard(
 ): RecoveryGuardDecision | undefined {
   if (workflow.style !== "recovery_pipeline") return undefined;
   const run = store.getRun(runId)!;
-  const limits = mapping(workflow.limits);
-  const duration = typeof limits?.max_duration_seconds === "number"
-    ? { name: "max_duration_seconds", value: limits.max_duration_seconds, milliseconds: limits.max_duration_seconds * 1_000 }
-    : typeof limits?.max_duration_minutes === "number"
-      ? { name: "max_duration_minutes", value: limits.max_duration_minutes, milliseconds: limits.max_duration_minutes * 60_000 }
-      : undefined;
+  const duration = recoveryDuration(workflow);
   if (duration !== undefined && run.startedAt !== null &&
       Date.parse(store.currentTimestamp()) - Date.parse(run.startedAt) >= duration.milliseconds) {
     return {

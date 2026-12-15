@@ -12,6 +12,17 @@ import { parseAgentFlowWorkflowOrThrow, type AgentFlowWorkflow, type AgentFlowWo
 export type AgentFlowRecoveryStatus = "remediated" | "unresolved";
 export { MAX_AGENT_FLOW_RECOVERY_CONTEXT_BYTES } from "./run_state";
 
+export function recoveryDuration(workflow: AgentFlowWorkflow) {
+  if (workflow.style !== "recovery_pipeline") return undefined;
+  const limits = workflow.limits;
+  if (!limits || typeof limits !== "object" || Array.isArray(limits)) return undefined;
+  return typeof limits?.max_duration_seconds === "number"
+    ? { name: "max_duration_seconds", value: limits.max_duration_seconds, milliseconds: limits.max_duration_seconds * 1_000 }
+    : typeof limits?.max_duration_minutes === "number"
+      ? { name: "max_duration_minutes", value: limits.max_duration_minutes, milliseconds: limits.max_duration_minutes * 60_000 }
+      : undefined;
+}
+
 export class AgentFlowWorkflowRegistry {
   private readonly workflows = new Map<string, AgentFlowWorkflow>();
 

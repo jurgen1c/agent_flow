@@ -1,3 +1,4 @@
+import { recoveryDuration } from "./recovery";
 import { executionBlockers, validHandoffSessions } from "./validation";
 import { isDeepStrictEqual } from "node:util";
 import type {
@@ -1088,10 +1089,7 @@ function simulationRecoveryGuard(
   state: SimulationState
 ): SequenceControl | undefined {
   if (state.workflowStyle !== "recovery_pipeline") return undefined;
-  const limits = isRecord(state.workflow.limits) ? state.workflow.limits : undefined;
-  const duration = typeof limits?.max_duration_seconds === "number" ? limits.max_duration_seconds * 1000
-    : typeof limits?.max_duration_minutes === "number" ? limits.max_duration_minutes * 60_000 : Infinity;
-  if (state.elapsedMs >= duration) {
+  if (state.elapsedMs >= (recoveryDuration(state.workflow)?.milliseconds ?? Infinity)) {
     const status = simulationRecoveryLimitStatus(state);
     state.terminalStates.push({ stepId, status });
     return { kind: "terminal", status };
@@ -1934,10 +1932,11 @@ function loopControl(
     Number(step.max_duration_minutes ?? Infinity) * 60_000);
   const enclosingDeadline = state.loopDeadlineMs;
   const deadline = Math.min(enclosingDeadline, state.elapsedMs + duration);
+  const recoveryDeadline = recoveryDuration(state.workflow)?.milliseconds ?? Infinity;
   for (let iteration = 0; iteration < iterations; iteration += 1) {
     // Every enclosing loop shares the same minimum elapsed time. Only
     // mandatory waits advance this clock, never guessed execution times.
-    if (iteration > 0) state.elapsedMs += interval;
+    if (iteration > 0) state.elapsedMs = Math.min(state.elapsedMs + interval, deadline, recoveryDeadline);
     if (state.elapsedMs >= deadline) {
       state.terminalStates.push({ stepId: id, status: "max_duration" });
       return { kind: "terminal", status: "timed_out" };
@@ -2024,11 +2023,19 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
     groupVisit.outcome = "failed";
   }
   let finalControl: SequenceControl = { kind: "done" };
+  // Branches start in declaration order on the first available worker.
+  // Only mandatory waits contribute to the time at the join.
+  const startedAt = state.elapsedMs;
+  const concurrency = Math.max(1, Number(step.max_concurrency ?? 2));
+  const availableAt: number[] = [];
 
   for (const entries of [step.branches, step.body, step.steps]) {
     if (!Array.isArray(entries)) continue;
     for (const entry of entries) {
       if (!isRecord(entry)) continue;
+      const worker = availableAt.length < concurrency ? availableAt.length :
+        availableAt.reduce((earliest, time, index) => time < availableAt[earliest]! ? index : earliest, 0);
+      state.elapsedMs = availableAt[worker] ?? startedAt;
       state.handoffs = new Map(initialHandoffs);
       state.artifacts = new Set(initialArtifacts);
       state.artifactValues = new Map(initialArtifactValues);
@@ -2064,6 +2071,7 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
         control = runSequence(nested.filter(isRecord) as AgentFlowWorkflowStep[], state, insideLoop);
         if (control.kind !== "done") break;
       }
+      availableAt[worker] = state.elapsedMs;
       if (reviews && control.kind === "terminal" && control.status !== "completed") {
         // Review outputs and consumed transfers are committed as one unit.
         rollbackBranches();
@@ -2151,6 +2159,7 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
     }
   }
 
+  state.elapsedMs = availableAt.reduce((latest, time) => Math.max(latest, time), startedAt);
   state.handoffs = mergedHandoffs;
   state.artifacts = mergedArtifacts;
   state.artifactValues = mergedArtifactValues;
