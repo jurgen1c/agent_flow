@@ -1899,3 +1899,87 @@ test("simulation derives every count-only loop pass even for a short fixture", (
     expect(simulateAgentFlowWorkflow(workflow, { steps: { repeat: { iterations } } }).status).toBe("paused");
   }
 });
+
+async function interruptParent() {
+  const child = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "first", type: "command", command: "echo first >> trace" },
+    { id: "work", type: "command", command: "if [ ! -e busy ]; then touch busy; sleep 3; fi" },
+    { id: "save", type: "input_request", question: "Text?", save_as: "x.md" }
+  ], { name: "child" })));
+  const call = { id: "call", type: "workflow", workflow: "child", inputs: {}, outputs: ["x.md"] };
+  const parent = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "timer", type: "loop", max_duration_seconds: 60, max_iterations: 1, body: [call] }
+  ], { name: "parent", limits: { max_step_attempts: { call: 1 } } })));
+  const workflows = createAgentFlowWorkflowRegistry().register(parent.name, parent).register(child.name, child);
+  createAgentFlowLifecycleRun(store, { id, workflow: parent });
+  const pending = executeAgentFlowCommandPipeline(store, id, parent, undefined, undefined, undefined, undefined, workflows);
+  for (let i = 0; i < 100 && !fs.existsSync(file("busy")); i++) await Bun.sleep(10);
+  expect(fs.existsSync(file("busy"))).toBe(true);
+  await executeAgentFlowRunAction(store, id, { action: "pause", guard: snapshot().guard }, { workflows });
+  expect((await pending).status).toBe("paused");
+  const childId = (store.latestStepRecoveryState(id, "call")!.output as { childRunId: string }).childRunId;
+  expect(store.getRun(childId)?.status).toBe("paused");
+  return { workflows, childId };
+}
+
+test("operator-paused parent resumes the existing child within its one attempt", async () => {
+  const { workflows, childId } = await interruptParent();
+  await executeAgentFlowRunAction(store, id, { action: "resume", guard: snapshot().guard }, { workflows });
+  expect(store.latestStepRecoveryState(childId, "save")?.status).toBe("waiting");
+  expect(snapshot().waiting?.childRunId).toBe(childId);
+  expect(fs.readFileSync(file("trace"), "utf8")).toBe("first\n");
+  expect((await executeAgentFlowRunAction(store, id,
+    { action: "provide_input", answer: "yes", guard: snapshot().guard }, { workflows })).status).toBe("completed");
+});
+
+test("operator-paused parent still bounds a direct child resume without a waiting record", async () => {
+  const { workflows, childId } = await interruptParent();
+  const { waiting: _waiting, ...context } = store.getRun(id)!.context;
+  store.updateRun(id, { context });
+  store.upsertStep({ runId: id, stepId: "timer", attempt: 1, status: "running",
+    input: { type: "loop" }, output: { iteration: 1, startedAt: Date.now() - 90_000 } });
+  const guard = buildAgentFlowRunActionSnapshot(store, childId).guard;
+  await expect(executeAgentFlowRunAction(store, childId, { action: "resume", guard }, { workflows })).rejects.toThrow(/loop.*deadline/i);
+  expect(store.latestStepRecoveryState(childId, "save")).toBeNull();
+});
+
+for (const resolved of [true, false]) test("expired arbitration cannot publish or retry, resolved=" + resolved, async () => {
+  const workflow = reviewCycle("cancel");
+  const body = [workflow.steps[0]!, { id: "route", type: "condition", if: 'artifacts.left.status == "changes_requested"', then: "reviews", else: "complete" }];
+  workflow.steps = [{ id: "timer", type: "loop", max_duration_seconds: 0.2, max_iterations: 1, body }];
+  workflow.limits = { max_recovery_cycles: 1, max_model_calls: 6 };
+  Object.assign(workflow.sessions!, { arbiter: { ...reviewer, role: "arbiter" } });
+  Object.assign(workflow.collaboration!, { on_disagreement: { strategy: "arbiter", arbiter: "arbiter", max_rounds: 2 } });
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  store.writeArtifact({ id: "patch", runId: id, path: "patch.md", kind: "fixture", contentType: "text/plain", content: "diff" });
+  const paths: string[] = [];
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", async request => {
+    if (request.kind === "disagreement") {
+      paths.push(request.outputs[0]!);
+      await Bun.sleep(260);
+      return { outputs: { [request.outputs[0]!]: JSON.stringify(resolved
+        ? { status: "resolved", decision: "approved", rationale: "OK" } : { status: "unresolved", rationale: "Tied" }) } };
+    }
+    return { outputs: { [request.outputs[0]!]: JSON.stringify({ status: "changes_requested", findings: [{ summary: "Revise" }] }) } };
+  });
+  const result = await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers);
+  expect(paths).toHaveLength(1);
+  expect(store.getArtifact(id, paths[0]!)).toBeNull();
+  expect(result.status).toBe("failed");
+  expect(store.listFailures(id).some(f => f.classification === "loop_limit")).toBe(true);
+});
+
+test("pause receipt reflects required notification failure", async () => {
+  const { createAgentFlowNotificationRegistry } = await import("../../src/runtime");
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([done], {
+    notify: [{ on: "workflow.paused", channels: ["system"], required: true }]
+  })));
+  const notifications = createAgentFlowNotificationRegistry({ system: () => { throw new Error("unavailable"); } });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  store.transitionRunWithEvent(id, { status: "running", allowedFrom: ["pending"], event: { type: "run.started" } });
+  store.actionRequest = { id: "pause", action: "pause", runId: id };
+  const result = await executeAgentFlowRunAction(store, id, { action: "pause", guard: snapshot().guard }, { notifications });
+  expect(result.status).toBe("failed");
+  expect(store.receipt(id, "pause")?.status).toBe("failed");
+});

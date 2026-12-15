@@ -876,13 +876,18 @@ async function runAgentFlowCommandPipeline(
         completedSteps,
         routingBudget,
         sessionProviders,
+        Math.min(ancestorDeadline, activeLoopDeadline(store, runId, stepLocations.get(stepId)?.parentLoop)),
         true
       );
       if ("result" in disagreement) return disagreement.result;
-      completedSteps.push(stepId);
-      routed = routeAfterSuccessfulStep(
-        store, runId, completedSteps, stepId, step, currentSteps, stepIndex, stepLocations, routingBudget
-      );
+      if ("expired" in disagreement) {
+        routed = { steps: currentSteps, nextIndex: currentSteps.length };
+      } else {
+        completedSteps.push(stepId);
+        routed = routeAfterSuccessfulStep(
+          store, runId, completedSteps, stepId, step, currentSteps, stepIndex, stepLocations, routingBudget
+        );
+      }
     } else {
       if (isPersistedDisagreementResolution(recoveredCompletedCursorPayload)) {
         const output = mapping(recoveredCompletedCursorPayload)!;
@@ -997,8 +1002,10 @@ async function runAgentFlowCommandPipeline(
         step,
         completedSteps,
         routingBudget,
-        sessionProviders
+        sessionProviders,
+        deadline
       );
+      if ("expired" in disagreement) continue execution;
       if ("result" in disagreement) return disagreement.result;
       completedSteps.push(stepId);
       const routed = routeAfterSuccessfulStep(
@@ -1025,7 +1032,10 @@ async function runAgentFlowCommandPipeline(
       continue;
     }
     if (stepType === "workflow") {
-      const firstAttempt = allocateStepAttempt(routingBudget, stepId);
+      // Earlier operator pauses recorded only the interrupted step. Reattach
+      // its existing child before considering a fresh dispatch.
+      const interrupted = interruptedWorkflowChild(store, runId, stepId);
+      const firstAttempt = interrupted?.attempt ?? allocateStepAttempt(routingBudget, stepId);
       if (firstAttempt === undefined) return stepAttemptLimitResult(store, runId, completedSteps, stepId, routingBudget);
       const preflightError = validateWorkflowStep(step, workflows);
       if (preflightError !== undefined) {
@@ -1058,7 +1068,13 @@ async function runAgentFlowCommandPipeline(
           );
           const stopped = activeStopStatus(store, runId);
           if (stopped !== undefined) {
-            persistWorkflowStepInterruption(store, runId, stepId, attempt, child.runId, stopped);
+            store.withRunStateTransaction(runId, () => {
+              persistWorkflowStepInterruption(store, runId, stepId, attempt, child.runId, stopped);
+              if (stopped === "paused" && store.getRun(runId)?.status === "paused") {
+                pauseForNestedWorkflow(store, runId, step, attempt, attemptIndex, child.runId,
+                  completedSteps, routingBudget, child.message, true);
+              }
+            });
             return stoppedPipelineResult(store, runId, completedSteps)!;
           }
           if (Date.now() >= Math.min(ancestorDeadline, activeLoopDeadline(store, runId, active?.parent))) {
@@ -2283,6 +2299,7 @@ type ResumedWaitingStep =
   | { result: AgentFlowCommandPipelineResult };
 
 type ReviewDisagreementControl =
+  | { expired: true }
   | { resolved: true }
   | { result: AgentFlowCommandPipelineResult };
 
@@ -2302,8 +2319,11 @@ async function resolveReviewDisagreement(
   completedSteps: string[],
   routingBudget: SuccessfulRoutingBudget,
   sessionProviders: AgentFlowSessionProviderRegistry,
+  deadline: number,
   resumePersistedRound = false
 ): Promise<ReviewDisagreementControl> {
+  const expired = () => Date.now() >= deadline;
+  if (expired()) return { expired: true };
   const reviewStep = disagreementReview(declaredStep);
   const stepId = requiredStepId(reviewStep);
   const reviewer = requiredStaticString(reviewStep.reviewer, `Review ${stepId} reviewer`);
@@ -2385,6 +2405,7 @@ async function resolveReviewDisagreement(
     };
   }
 
+  if (expired()) return { expired: true };
   if (policy.strategy === "ask_user") {
     return { result: pauseForReviewDisagreement(store, runId, reviewStep, completedSteps, routingBudget, policy) };
   }
@@ -2425,6 +2446,7 @@ async function resolveReviewDisagreement(
   const persistedOutcome = resumingRound
     ? persistedDisagreementRoundOutcome(store, runId, stepId, policy.strategy, resolver, episode, persistedRound)
     : undefined;
+  if (expired()) return { expired: true };
   if (persistedOutcome?.status === "resolved") {
     const priorAttempt = routingBudget.attempts.get(stepId);
     try {
@@ -2462,6 +2484,7 @@ async function resolveReviewDisagreement(
   let round = persistedRound;
   let resumeCurrentRound = resumingRound && persistedOutcome === undefined;
   while (resumeCurrentRound || round < maxRounds) {
+    if (expired()) return { expired: true };
     if (resumeCurrentRound) {
       resumeCurrentRound = false;
     } else {
@@ -2483,9 +2506,10 @@ async function resolveReviewDisagreement(
         outputPath,
         sessionProviders,
         {
-          stopStatus: () => activeStopStatus(store, runId),
+          stopStatus: () => activeStopStatus(store, runId) ?? (expired() ? "cancelled" : undefined),
           interruptError: () => store.runLockInterruption(),
           finalize: (finalized) => {
+            if (expired()) throw new Error("Disagreement deadline expired.");
             const resolutionEvidence = finalized.outputArtifacts.map((artifact) => {
               if (artifact.checksum === null) {
                 throw new AgentFlowRunStateError(
@@ -2512,6 +2536,7 @@ async function resolveReviewDisagreement(
           }
         }
       );
+      if (expired()) return { expired: true };
       const result = resolved.disagreementResult!;
       if (evidence === undefined) {
         throw new AgentFlowRunStateError(
@@ -2541,6 +2566,7 @@ async function resolveReviewDisagreement(
       const lockError = store.runLockInterruption();
       if (lockError !== undefined) throw lockError;
       const message = redactAgentFlowSensitiveText(error instanceof Error ? error.message : String(error));
+      if (expired()) return { expired: true };
       if (error instanceof AgentFlowSessionRequestError
           && error.code === "AGENT_FLOW_PROVIDER_SESSION_UNAVAILABLE") {
         const attempt = attemptBase + round;
@@ -2580,6 +2606,7 @@ async function resolveReviewDisagreement(
     }
   }
 
+  if (expired()) return { expired: true };
   if (policy.strategy === "arbiter_then_user") {
     return { result: pauseForReviewDisagreement(store, runId, reviewStep, completedSteps, routingBudget, policy) };
   }
@@ -7517,6 +7544,17 @@ function createSuccessfulRoutingBudget(
   };
 }
 
+function interruptedWorkflowChild(store: AgentFlowRunStateStore, runId: string, stepId: string) {
+  const latest = store.latestStepRecoveryState(runId, stepId);
+  if (latest?.status !== "paused") return;
+  const childRunId = mapping(latest.output)?.childRunId;
+  if (childRunId !== workflowChildId(runId, stepId, latest.attempt)
+      || store.getRun(childRunId)?.parentRunId !== runId) {
+    throw new AgentFlowRunStateError("Invalid interrupted child workflow link.", "AGENT_FLOW_RESUME_STATE");
+  }
+  return { attempt: latest.attempt, childRunId };
+}
+
 // Direct child actions do not traverse resumeNestedWorkflowWaitingStep. Follow
 // the persisted links before accepting a response or changing a paused cursor.
 export function assertAncestorLoopDeadlines(store: AgentFlowRunStateStore, run: AgentFlowRunRecord): number {
@@ -7529,8 +7567,12 @@ export function assertAncestorLoopDeadlines(store: AgentFlowRunStateStore, run: 
     if (!parent || seen.has(parent.id)) throw new AgentFlowRunStateError("Invalid run ancestry.", "AGENT_FLOW_RESUME_STATE");
     seen.add(parent.id);
     const waiting = mapping(parent.context.waiting);
-    const stepId = waiting?.kind === "workflow" && waiting.childRunId === child.id
+    let stepId = waiting?.kind === "workflow" && waiting.childRunId === child.id
       ? String(waiting.stepId) : parent.status === "running" ? parent.currentStepId : null;
+    if (!stepId && parent.status === "paused" && parent.currentStepId && !waiting && !child.recoveryOfRunId) {
+      const interrupted = interruptedWorkflowChild(store, parent.id, parent.currentStepId);
+      if (interrupted?.childRunId === child.id) stepId = parent.currentStepId;
+    }
     if (stepId) {
       const workflow = mapping(parent.context.workflow) as AgentFlowWorkflow;
       const location = collectRuntimeStepLocations(workflow.steps).get(stepId);
@@ -9182,6 +9224,10 @@ function workflowStepArtifactReferenceIsSensitive(
   ].some(agentFlowInputKeyLooksSensitive);
 }
 
+function workflowChildId(parentRunId: string, stepId: string, attempt: number): string {
+  return `${parentRunId}:workflow:${safeId(stepId)}:attempt-${attempt}`;
+}
+
 async function executeNestedWorkflowStep(
   store: AgentFlowRunStateStore,
   parentRunId: string,
@@ -9210,7 +9256,7 @@ async function executeNestedWorkflowStep(
   const prepared = prepareNestedRecoveryInputs(
     store, parentRunId, `workflow:${stepId}`, step.inputs, rawInputs, null, parentWorkflow, workflow, true
   );
-  const childRunId = `${parentRunId}:workflow:${safeId(stepId)}:attempt-${attempt}`;
+  const childRunId = workflowChildId(parentRunId, stepId, attempt);
   const existing = store.getRun(childRunId);
   if (existing !== null && !(existing.workflowName === workflow.name
       && existing.workflowVersion === workflow.version
@@ -9520,7 +9566,8 @@ function pauseForNestedWorkflow(
   childRunId: string,
   completedSteps: string[],
   routingBudget: SuccessfulRoutingBudget,
-  childMessage?: string
+  childMessage?: string,
+  alreadyPaused = false
 ): AgentFlowCommandPipelineResult {
   const stepId = requiredStepId(step);
   const prompt = childMessage ?? `Child workflow ${String(step.workflow)} is paused.`;
@@ -9541,6 +9588,7 @@ function pauseForNestedWorkflow(
     currentStepId: stepId,
     context: { ...store.getRun(runId)!.context, waiting: waiting as unknown as AgentFlowRunStateValue }
   });
+  if (alreadyPaused) return { status: "paused", completedSteps, failedStep: stepId, failureOutcome: "pause", message: prompt };
   store.upsertStep({ runId, stepId, attempt, status: "waiting", input: { childRunId, workflow: step.workflow as string } });
   store.appendRunEvent(runId, { type: "workflow.waiting", stepId, payload: { attempt, childRunId, prompt } });
   store.transitionRunWithEvent(runId, {

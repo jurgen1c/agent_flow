@@ -1165,7 +1165,7 @@ export class AgentFlowRunStateStore {
 
   // A request owns its own store connection. Record acceptance in the same
   // transaction as its first mutation, never by observing another executor.
-  actionRequest?: { runId: string; id: string; action: string; acceptedRunId?: string };
+  actionRequest?: { runId: string; id: string; action: string; acceptedRunId?: string; settledPause?: boolean };
 
   recordActionTransition(runId: string, status: AgentFlowRunStatus) {
     const request = this.actionRequest;
@@ -1176,6 +1176,7 @@ export class AgentFlowRunStateStore {
     if (runId !== request.runId && !(status === "paused" && runId === request.acceptedRunId)) return;
     if (status === "paused" || status === "waiting" || TERMINAL_RUN_STATUSES.has(status)) {
       this.finishReceipt(request.runId, request.id, status === "failed" ? "failed" : "completed");
+      request.settledPause = status === "paused";
     }
   }
 
@@ -1227,8 +1228,13 @@ export class AgentFlowRunStateStore {
   }
 
   finishReceipt(runId: string, id: string, status: "completed" | "failed" | "uncertain", result?: string) {
-    this.database.run("UPDATE action_receipts SET status=?,result=?,updated_at=? WHERE run_id=? AND id=? AND status IN ('running','uncertain')",
-      [status, result ?? null, currentTimestamp(this.now), runId, id]);
+    // A pause is durably acknowledged at the transition. Only the owning
+    // inspector request may correct it if required finalization then fails.
+    const correctPause = status === "failed" && this.actionRequest?.runId === runId
+      && this.actionRequest.id === id && this.actionRequest.settledPause === true;
+    this.database.run(`UPDATE action_receipts SET status=?,result=?,updated_at=? WHERE run_id=? AND id=?
+      AND (status IN ('running','uncertain') OR (? = 1 AND status='completed'))`,
+      [status, result ?? null, currentTimestamp(this.now), runId, id, correctPause ? 1 : 0]);
   }
 
   transitionRunWithEvent(id: string, input: TransitionAgentFlowRunWithEventInput): AgentFlowRunMutationResult {
