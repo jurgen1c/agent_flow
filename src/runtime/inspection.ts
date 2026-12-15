@@ -442,7 +442,9 @@ function explicitTargets(step: AgentFlowWorkflowStep): Array<{ to: string; kind:
   const routes = successRoutes(step);
   for (const field of ["then", "else", "goto", "on_approve", "on_cancel", "on_reject"] as const) {
     const value = nonEmptyString(step[field]);
-    if (value && !routes.includes(value)) continue;
+    // Keep declared interaction options visible in the definition graph,
+    // including those on simulation-only parallel branches.
+    if (value && !field.startsWith("on_") && !routes.includes(value)) continue;
     if (value !== undefined && !isDynamic(value)) {
       targets.push({ to: value, kind: field });
     }
