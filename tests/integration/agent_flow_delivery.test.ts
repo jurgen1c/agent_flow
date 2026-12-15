@@ -124,6 +124,12 @@ test("deployment requires exact verified revision and explicitly names its desti
     await expect(api.send()).rejects.toThrow();
     expect(api.count()).toBe(0);
   }
+  for (const workflow_run_id of [true, [1], "01", "1e0", -1, 1.5, Number.MAX_SAFE_INTEGER + 1, "0", " 1 "]) {
+    const invalid = mock("github.deploy", settings, [{ sha }, { workflow_run_id, html_url: "https://example.invalid/run" }],
+      JSON.stringify(evidence));
+    await expect(invalid.send()).rejects.toThrow("Dispatch unconfirmed");
+    expect(invalid.count()).toBe(1);
+  }
   const api = mock(
     "github.deploy",
     settings,

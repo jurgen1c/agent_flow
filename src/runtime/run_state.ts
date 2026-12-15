@@ -1210,17 +1210,43 @@ export class AgentFlowRunStateStore {
       "SELECT id, action, status, updated_at FROM action_receipts WHERE run_id=? ORDER BY updated_at DESC LIMIT 20", [runId]);
   }
 
+  private requireExternalReceiptOwner(runId: string) {
+    const active = this.database.get<{ status: string }>(
+      `SELECT runs.status FROM runs
+       JOIN run_locks locks ON locks.run_id = runs.id
+       JOIN agent_flow_held_run_locks held ON held.run_id = locks.run_id
+         AND held.owner_token = locks.owner_token AND held.acquisition_id = locks.acquisition_id
+       WHERE runs.id = ? AND locks.expires_at > ?`, [runId, new Date().toISOString()]
+    );
+    if (!active) throw runLockLostError(runId);
+    return active;
+  }
+
+  async confirmExternalReceipt(runId: string, id: string, result: string): Promise<void> {
+    // Only retry the local transaction, never the already confirmed effect.
+    for (let attempt = 1; ; attempt++) {
+      const interruption = this.runLockInterruption();
+      if (interruption) throw interruption;
+      try {
+        this.withRunStateTransaction(runId, () => {
+          this.requireExternalReceiptOwner(runId);
+          this.finishReceipt(runId, id, "completed", result);
+          const saved = this.receipt(runId, id);
+          if (saved?.status !== "completed" || saved.result !== result)
+            throw new AgentFlowRunStateError("External receipt could not be confirmed.");
+        });
+        return;
+      } catch (error) {
+        if (attempt >= 3 || runLockErrorCode(error) !== "AGENT_FLOW_CONCURRENT_MUTATION") throw error;
+        await waitForRunLockRetry(attempt * 25);
+      }
+    }
+  }
+
   claimExternalReceipt(runId: string, id: string, action: string): void {
     // Serialize the dispatch decision with cancellation and lease takeover.
     this.withRunStateTransaction(runId, () => {
-      const active = this.database.get<{ status: string }>(
-        `SELECT runs.status FROM runs
-         JOIN run_locks locks ON locks.run_id = runs.id
-         JOIN agent_flow_held_run_locks held ON held.run_id = locks.run_id
-           AND held.owner_token = locks.owner_token AND held.acquisition_id = locks.acquisition_id
-         WHERE runs.id = ? AND locks.expires_at > ?`, [runId, new Date().toISOString()]
-      );
-      if (!active) throw runLockLostError(runId);
+      const active = this.requireExternalReceiptOwner(runId);
       if (active.status !== "running") throw new AgentFlowRunStateError("External dispatch interrupted.");
       this.beginReceipt(runId, id, action);
     });

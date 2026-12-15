@@ -726,7 +726,7 @@ export function inspectionGraph(store: AgentFlowRunStateStore, runId: string) {
 }
 
 // Copies have their own kind and may be renamed. Follow the recorded
-// source, including copies written by older runtimes, without reading it.
+// source, including older copies, without changing inspection state.
 function previewAllowed(store: AgentFlowRunStateStore, artifact: AgentFlowArtifactRecord): boolean {
   const seen = new Set<string>();
   for (;;) {
@@ -735,6 +735,7 @@ function previewAllowed(store: AgentFlowRunStateStore, artifact: AgentFlowArtifa
     if (seen.has(key) || artifact.kind === "input_request" || agentFlowPathLooksSensitive(path) ||
         path.split(/[/.]/).some(agentFlowInputKeyLooksSensitive) ||
         /(?:^|\/)\.env(?:$|\.)|\.(?:pem|key|p12)$/i.test(path)) return false;
+    if (seen.size > 0) store.readArtifactRecordForInspection(artifact, { maxBytes: 128 * 1024 });
     seen.add(key);
     const meta = artifact.metadata;
     const attachment = artifact.kind === "failure_attachment" && typeof meta.sourcePath === "string";

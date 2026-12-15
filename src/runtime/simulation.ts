@@ -1058,6 +1058,14 @@ function simulationRecoveryGuard(
   state: SimulationState
 ): SequenceControl | undefined {
   if (state.workflowStyle !== "recovery_pipeline") return undefined;
+  const limits = isRecord(state.workflow.limits) ? state.workflow.limits : undefined;
+  const duration = typeof limits?.max_duration_seconds === "number" ? limits.max_duration_seconds * 1000
+    : typeof limits?.max_duration_minutes === "number" ? limits.max_duration_minutes * 60_000 : Infinity;
+  if (state.elapsedMs >= duration) {
+    const status = simulationRecoveryLimitStatus(state);
+    state.terminalStates.push({ stepId, status });
+    return { kind: "terminal", status };
+  }
   const expressions = [state.workflow.short_circuit_if, step.short_circuit_if]
     .flatMap((value) => Array.isArray(value) ? value : [])
     .filter((value): value is string => typeof value === "string");
@@ -1874,6 +1882,10 @@ function loopControl(
   }
 
   const termination = counted ? "condition_met" : stepFixture.loop_termination ?? "condition_met";
+  if (termination === "condition_met" && iterations < 1) {
+    addUnresolved(state, id, "Loop conditions are evaluated after the first iteration.");
+    return { kind: "terminal", status: "unresolved" };
+  }
   if (termination === "max_iterations" && typeof step.max_iterations !== "number") {
     addUnresolved(state, id, "Fixture selects max_iterations termination for a loop without max_iterations.");
     return { kind: "terminal", status: "unresolved" };

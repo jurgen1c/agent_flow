@@ -1221,6 +1221,7 @@ async function runAgentFlowCommandPipeline(
             }, () => activeStopStatus(store, runId));
         }
         store.withRunFinalizationTransaction(runId, () => {
+          if (delivery && activeStopStatus(store, runId)) throw new Error("External action interrupted.");
           if (group) {
             if (Date.now() >= deadline) throw new Error("Review group deadline expired.");
             result = group.publish();

@@ -273,7 +273,8 @@ export function manualGateRoutes(step: AgentFlowWorkflowStep): string[] {
 }
 
 export function approvalRoutes(step: AgentFlowWorkflowStep): string[] {
-  return ["approve", "reject", "cancel"].map(outcome =>
+  const outcomes = nonEmptyString(step.reviewer) === "human" ? ["approve", "reject", "cancel"] : ["approve", "reject"];
+  return outcomes.map(outcome =>
     manualGateOutcomeTarget(step, outcome) ?? nonEmptyString(step.then) ?? nonEmptyString(step.goto) ?? ""
   );
 }

@@ -2440,3 +2440,84 @@ test("reviewer attempt preflight stops the whole simulated group before a second
   expect(simulation.visitedSteps.map(step => step.id)).toEqual(["rounds", "reviews", "left", "right"]);
   expect(simulation.terminalStates.at(-1)?.stepId).toBe("right");
 });
+
+test("a confirmed delivery survives contention while saving its receipt", async () => {
+  const { AgentFlowRunStateError } = await import("../../src/runtime/run_state");
+  expect((await delivery("message.md", "deny", "cat >/dev/null; echo post >> trace; echo '{\"id\":\"one\",\"verified\":true}'")).code).toBe(3);
+  const runtime = { config: { configPath: file("installer.yml") } };
+  await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "provide_input", answer: "hello" }, runtime);
+  const finish = store.finishReceipt.bind(store);
+  let writes = 0;
+  store.finishReceipt = (run, key, status, result) => {
+    if (key.startsWith("external:") && status === "completed" && ++writes === 1)
+      throw new AgentFlowRunStateError("Receipt busy", "AGENT_FLOW_CONCURRENT_MUTATION");
+    finish(run, key, status, result);
+  };
+  const result = await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "approve" }, runtime);
+  expect(result.status).toBe("completed");
+  expect(writes).toBe(2);
+  expect(JSON.parse(store.readArtifact(id, "sent.json").content.toString())).toMatchObject({ id: "one" });
+  expect(fs.readFileSync(file("trace"), "utf8")).toBe("post\n");
+});
+
+test.skipIf(process.platform === "win32")("interrupted integration stops a wrapper's descendants", async () => {
+  const { program } = await import("../../src/runtime/integrations");
+  fs.writeFileSync(file("wrapper"), "#!/bin/sh\ncat >/dev/null\n(sleep 0.3; echo orphan > trace) &\ntouch ready\nwait\n", { mode: 0o700 });
+  const controller = new AbortController();
+  const task = program(file("wrapper"), {}, cwd, controller.signal);
+  for (let count = 0; count < 100 && !fs.existsSync(file("ready")); count++) await Bun.sleep(10);
+  controller.abort();
+  await expect(task).rejects.toThrow();
+  expect(fs.existsSync(file("ready"))).toBe(true);
+  await Bun.sleep(400);
+  expect(fs.existsSync(file("trace"))).toBe(false);
+});
+
+test("model approval preflight excludes independent human cancellation", () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "check", type: "approval", reviewer: "reader", artifacts: ["plan.md"], output: "decision.json",
+      on_approve: "done", on_reject: "fail" },
+    { id: "cancel", type: "parallel", strategy: "fail_fast", steps: [{ id: "worker", type: "command", command: "true" }] }, done
+  ], { style: "collaborative", collaboration: { enabled: true }, sessions: { author, reader: reviewer } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  expect(simulateAgentFlowWorkflow(workflow, {}).executionBlockers ?? []).toEqual([]);
+  delete workflow.steps[0]!.on_reject;
+  expect(simulateAgentFlowWorkflow(workflow, {}).executionBlockers?.[0]).toContain("cancel");
+});
+
+test("conditional rehearsal cannot skip a mandatory first iteration", () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "repeat", type: "loop", until: "artifacts.ready.done == true", max_iterations: 2, body: [gate("human")] }, done
+  ])));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  expect(simulateAgentFlowWorkflow(workflow, { steps: { repeat: { iterations: 0 } } }).status).toBe("unresolved");
+});
+
+test("preview withholds copies after unregistered source edits and deletion", async () => {
+  const { inspectionPreview } = await import("../../src/runtime/run_inspection");
+  createAgentFlowLifecycleRun(store, { id, workflow: parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([done]))) });
+  const content = "example";
+  const original = store.writeArtifact({ runId: id, id: "source", kind: "fixture", path: "safe.md", contentType: "text/plain", content });
+  const copy = store.writeArtifact({ runId: id, id: "copy", kind: "failure_attachment", path: "copy.md",
+    metadata: { sourcePath: original.declaredPath }, contentType: "text/plain", content });
+  const preview = () => inspectionPreview(store, id, copy.declaredPath, copy.checksum!);
+  expect(preview()?.text).toBe(content);
+  fs.writeFileSync(file(original.storagePath), "changed");
+  expect(preview()).toBeNull();
+  fs.renameSync(file(original.storagePath), file("missing"));
+  expect(preview()).toBeNull();
+  expect(store.getArtifactMetadataForInspection(id, "safe.md")).toEqual(original);
+});
+
+for (const policy of ["pause", "fail"]) test("mandatory waits count toward recovery limits, policy=" + policy, () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "repeat", type: "loop", max_iterations: 2, every_seconds: 60, body: [
+      { id: "work", type: "command", command: "true" }
+    ] }, done
+  ], { style: "recovery_pipeline", policies: { recovery_limits: policy },
+    limits: policy === "pause" ? { max_duration_seconds: 2 } : { max_duration_minutes: 1 } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const result = simulateAgentFlowWorkflow(workflow, {});
+  expect(result.status).toBe(policy === "pause" ? "paused" : "failed");
+  expect(result.visitedSteps.map(entry => entry.id)).toEqual(["repeat", "work"]);
+});

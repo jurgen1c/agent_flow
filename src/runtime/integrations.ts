@@ -189,27 +189,49 @@ export function program(
   token?: string
 ): Promise<string> {
   return new Promise((resolve, reject) => {
+    signal.throwIfAborted();
+    const payload = JSON.stringify(input);
+    const detached = process.platform !== "win32";
     const child = spawn(executable, [], {
       cwd,
-      signal,
-      timeout: 600_000,
-      killSignal: "SIGKILL",
+      detached,
       stdio: ["pipe", "pipe", "ignore"],
       env: { PATH: process.env.PATH, ...(token ? { AGENT_FLOW_CREDENTIAL: token } : {}) }
     });
     const chunks: Buffer[] = [];
     let size = 0;
     const failed = () => reject(new Error("Integration program failed or was interrupted."));
-    child.on("error", failed);
-    child.stdin.on("error", failed);
+    let interrupted = false;
+    const interrupt = () => {
+      if (interrupted) return;
+      interrupted = true;
+      // A wrapper may already have exited while a descendant holds stdout.
+      try {
+        if (detached && child.pid) process.kill(-child.pid, "SIGKILL");
+        else child.kill("SIGKILL");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") child.kill("SIGKILL");
+      }
+      child.stdin.destroy();
+      child.stdout.destroy();
+      failed();
+    };
+    const timeout = setTimeout(interrupt, 600_000);
+    signal.addEventListener("abort", interrupt, { once: true });
+    child.on("error", interrupt);
+    child.stdin.on("error", interrupt);
+    child.stdout.on("error", interrupt);
     child.stdout.on("data", (buf: Buffer) => {
-      if ((size += buf.length) > 8_388_608) child.kill("SIGKILL");
+      if ((size += buf.length) > 8_388_608) interrupt();
       else chunks.push(buf);
     });
-    child.on("close", (code) =>
-      code === 0 && size <= 8_388_608 ? resolve(Buffer.concat(chunks).toString()) : failed()
-    );
-    child.stdin.end(JSON.stringify(input));
+    child.on("close", (code) => {
+      clearTimeout(timeout);
+      signal.removeEventListener("abort", interrupt);
+      if (code === 0 && !interrupted) resolve(Buffer.concat(chunks).toString());
+      else failed();
+    });
+    child.stdin.end(payload);
   });
 }
 
@@ -499,8 +521,10 @@ export async function executeExternal(
       controller.abort();
     }
   }, 100);
+  let result: AgentFlowRunStateValue;
+  let json: string;
   try {
-    const result = await deliver({
+    result = await deliver({
       target,
       inputs,
       publication,
@@ -511,11 +535,8 @@ export async function executeExternal(
       reconcile: !!existing,
       beforeDispatch
     });
-    if (controller.signal.aborted || stop()) throw new Error("Execution interrupted.");
-    const json = JSON.stringify(result);
+    json = JSON.stringify(result);
     if (redactAgentFlowSensitiveText(json) !== json) throw new Error("Sensitive receipt.");
-    store.finishReceipt(runId, key, "completed", json);
-    return { result, destination };
   } catch (error) {
     if (error instanceof UncertainDelivery) throw error;
     if (!dispatched)
@@ -542,4 +563,8 @@ export async function executeExternal(
   } finally {
     clearInterval(timer);
   }
+  // The adapter confirmed delivery. Local persistence failures must never
+  // enter transport error handling or downgrade the result to uncertain.
+  await store.confirmExternalReceipt(runId, key, json);
+  return { result, destination };
 }

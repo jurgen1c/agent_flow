@@ -359,6 +359,8 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
       ...(s.correlation_input ? { [s.correlation_input]: d.digest } : {})
     }
   });
-  if (!run.workflow_run_id) throw new Error("Dispatch unconfirmed.");
-  return { id: String(run.workflow_run_id), sha, repository: repo, url: required(run.html_url) };
+  const id = run.workflow_run_id;
+  if (!(typeof id === "number" && Number.isSafeInteger(id) && id > 0) &&
+      !(typeof id === "string" && /^[1-9][0-9]*$/.test(id))) throw new Error("Dispatch unconfirmed.");
+  return { id: String(id), sha, repository: repo, url: required(run.html_url) };
 }
