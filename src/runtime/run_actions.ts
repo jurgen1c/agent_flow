@@ -1,3 +1,4 @@
+import { approvalAttempt, compareApprovalRecency } from "./approval_state";
 import { collectWorkflowSteps, collectRequiredWorkflowProviders, resolveResumeRuntime, type ResumeOptions } from "./resume_runtime";
 import crypto from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -724,17 +725,6 @@ function relevantApprovals(
   }
   if (active !== undefined) relevant.set(active.id, active);
   return [...relevant.values()];
-}
-
-function compareApprovalRecency(left: AgentFlowApprovalRecord, right: AgentFlowApprovalRecord): number {
-  const attemptDifference = approvalAttempt(left.id) - approvalAttempt(right.id);
-  if (attemptDifference !== 0) return attemptDifference;
-  const updatedDifference = left.updatedAt.localeCompare(right.updatedAt);
-  return updatedDifference !== 0 ? updatedDifference : left.id.localeCompare(right.id);
-}
-
-function approvalAttempt(id: string): number {
-  return Number(/:attempt-(\d+)(?::|$)/.exec(id)?.[1] ?? 0);
 }
 
 function validatedApprovalEvidence(

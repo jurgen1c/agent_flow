@@ -7,7 +7,7 @@ import type { AgentFlowWorkflow, AgentFlowWorkflowStep } from "./workflow";
 import type { AgentFlowSessionProviderRegistry, AgentFlowSessionProviderAdapter } from "./session_request";
 import { redactAgentFlowSensitiveText } from "./failure_payload";
 import { checkExternalEvidence } from "./execution_security";
-import { latestStaleApprovalStepIds } from "./approval_state";
+import { compareApprovalRecency, latestStaleApprovalStepIds } from "./approval_state";
 import type { AgentFlowConfiguredTarget } from "./provider_config";
 import { deliver, WorkspaceVerificationFailure } from "./delivery";
 
@@ -417,7 +417,7 @@ function receiptDestination(
 
 // Lookup and publication use the same approval key as the original dispatch.
 export function externalOperation(store: AgentFlowRunStateStore, runId: string, step: AgentFlowWorkflowStep) {
-  const approvals = store.listApprovals(runId);
+  const approvals = store.listApprovals(runId).sort(compareApprovalRecency);
   const gate = approvals.filter(a => a.stepId === step.approval).at(-1);
   if (!gate) return undefined;
   const approvalKey = hash([step.id, gate.id]);

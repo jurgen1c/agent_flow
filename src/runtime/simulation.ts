@@ -1824,7 +1824,10 @@ function loopControl(
   id: string,
   state: SimulationState
 ): SequenceControl {
-  const iterations = stepFixture.iterations;
+  // Only a condition or an earlier duration timeout can shorten a counted loop.
+  const counted = step.until === undefined && typeof step.max_iterations === "number"
+    && stepFixture.loop_termination !== "max_duration";
+  const iterations = counted ? Math.max(Number(step.max_iterations), stepFixture.iterations ?? 0) : stepFixture.iterations;
   if (iterations === undefined) {
     addUnresolved(state, id, "Fixture does not declare a loop iteration count.");
     return { kind: "terminal", status: "unresolved" };
@@ -1836,7 +1839,7 @@ function loopControl(
     return { kind: "terminal", status: "unresolved" };
   }
 
-  const termination = stepFixture.loop_termination ?? "condition_met";
+  const termination = counted ? "condition_met" : stepFixture.loop_termination ?? "condition_met";
   if (termination === "max_iterations" && typeof step.max_iterations !== "number") {
     addUnresolved(state, id, "Fixture selects max_iterations termination for a loop without max_iterations.");
     return { kind: "terminal", status: "unresolved" };

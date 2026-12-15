@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { collectSessionRequestSteps, duplicateFixtureSessionStep } from "../../src/runtime/resume_runtime";
+import { externalOperation } from "../../src/runtime/integrations";
 import { runCli } from "../../src/cli/router";
 import {
   buildAgentFlowRunActionSnapshot, buildAgentFlowWorkflowGraph, createAgentFlowLifecycleRun, createAgentFlowSessionProviderRegistry,
@@ -1341,6 +1342,9 @@ for (const stage of ["apply", "verify"]) test("a known workspace failure settles
     expect(receipt.status).toBe("failed");
     const details = JSON.parse(store.receipt(id, receipt.id)!.result!);
     expect(details.stage).toBe(stage);
+    const failure = store.listFailures(id).find(entry => entry.stepId === "check");
+    expect(failure).toMatchObject({ classification: "external_action_failure", outcome: "fail", payload: { receiptId: receipt.id } });
+    if (stage === "verify") expect(failure?.message).toContain("lint failed");
     if (stage === "verify") expect(details.report).toMatchObject({ passed: false, diagnostic: "lint failed" });
     expect(store.getArtifact(id, "checked.json")).toBeNull();
     expect(fs.readFileSync(file("file"), "utf8")).toBe("old\n");
@@ -1659,6 +1663,7 @@ test("handoff failure policies allow repair without publishing outputs", async (
   createAgentFlowLifecycleRun(store, { id, workflow });
   expect((await executeAgentFlowCommandPipeline(store, id, workflow)).status).toBe("paused");
   expect(simulateAgentFlowWorkflow(workflow, {}).status).toBe("paused");
+  expect(store.listFailures(id)[0]).toMatchObject({ classification: "handoff_failure", outcome: "pause" });
   store.writeArtifact({ id: "audit", runId: id, path: "audit.json", kind: "fixture", contentType: "application/json", content: "{}" });
   expect((await executeAgentFlowRunAction(store, id, { action: "resume", guard: snapshot().guard })).status).toBe("completed");
   workflow.steps[0]!.on_failure = { then: "continue", allowed: true };
@@ -1851,4 +1856,46 @@ test("review handoff preflight stops all simulated workers and uses the group fa
   expect(result.status).toBe("paused");
   expect(result.visitedSteps.map(step => step.id)).toEqual(["pass", "reviews"]);
   expect(result.availableArtifacts).not.toContain("left.json");
+});
+
+for (const recovery of [false, true]) test("no retry or recovery after loop expiry, recovery=" + recovery, async () => {
+  fs.writeFileSync(file("prompt.md"), "Repair");
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "repeat", type: "loop", max_duration_seconds: 0.2, max_iterations: 1, body: [
+      { id: "work", type: "command", command: "echo ran >> trace; sleep 0.25; exit 1",
+        on_failure: recovery ? { route_to: { session: "repair", prompt: "prompt.md" },
+          on_remediated: { then: "complete" }, on_unresolved: { then: "fail" } } : { retry: 2, then: "fail" } }
+    ] }
+  ], { style: "recovery_pipeline", sessions: { repair: { provider: "fixture" } }, limits: { max_recovery_cycles: 1 } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  let calls = 0;
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", () => {
+    calls++;
+    return { outputs: {}, metadata: { recovery_status: "remediated" } };
+  });
+  const result = await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers);
+  expect(fs.readFileSync(file("trace"), "utf8")).toBe("ran\n");
+  expect(calls).toBe(0);
+  expect(result).toMatchObject({ status: "failed", timedOut: true });
+});
+
+test("external operation keys select the latest numeric approval on timestamp ties", async () => {
+  store.close();
+  store = await openAgentFlowRunState({ cwd, now: () => "2026-01-01T00:00:00.000Z" });
+  const workflow = stagingWorkflow();
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  for (let attempt = 1; attempt <= 10; attempt++) {
+    store.upsertApproval({ runId: id, stepId: "merge_gate", id: "approval:merge_gate:attempt-" + attempt, status: "requested" });
+  }
+  expect(externalOperation(store, id, workflow.steps[3]!)?.gate.id).toEndWith("attempt-10");
+});
+
+test("simulation derives every count-only loop pass even for a short fixture", () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "repeat", type: "loop", max_iterations: 3, body: [{ id: "work", type: "command", command: "true" }] }, done
+  ], { limits: { max_step_attempts: { work: 2 } } })));
+  for (const iterations of [1, undefined, 3]) {
+    expect(simulateAgentFlowWorkflow(workflow, { steps: { repeat: { iterations } } }).status).toBe("paused");
+  }
 });

@@ -916,7 +916,7 @@ async function runAgentFlowCommandPipeline(
     const stepId = requiredStepId(step);
     const recoveryRoute = await routeAfterFailedStep(
       store, runId, workflow, completedSteps, stepId, step, currentSteps, stepIndex,
-      stepLocations, routingBudget, transforms, sessionProviders, mcpCalls, notifications, workflows
+      stepLocations, routingBudget, transforms, sessionProviders, mcpCalls, notifications, workflows, ancestorDeadline
     );
     if (recoveryRoute === undefined) {
       if (failureContinues(step)) {
@@ -1038,6 +1038,7 @@ async function runAgentFlowCommandPipeline(
       let failure: string | undefined;
       const firstAttemptIndex = nextRetryAttemptIndex(recoveredRetryAttemptIndex, retries, stepId);
       for (let attemptIndex = firstAttemptIndex; attemptIndex <= retries + 1; attemptIndex += 1) {
+        if (Date.now() >= deadline) continue execution;
         const attempt = attemptIndex === firstAttemptIndex ? firstAttempt : allocateStepAttempt(routingBudget, stepId);
         if (attempt === undefined) return stepAttemptLimitResult(store, runId, completedSteps, stepId, routingBudget);
         const stopped = activeStopStatus(store, runId);
@@ -1106,7 +1107,7 @@ async function runAgentFlowCommandPipeline(
       }
       const recoveryRoute = await routeAfterFailedStep(
         store, runId, workflow, completedSteps, stepId, step, currentSteps, stepIndex,
-        stepLocations, routingBudget, transforms, sessionProviders, mcpCalls, notifications, workflows
+        stepLocations, routingBudget, transforms, sessionProviders, mcpCalls, notifications, workflows, ancestorDeadline
       );
       if (recoveryRoute !== undefined) {
         if ("result" in recoveryRoute) return recoveryRoute.result;
@@ -1251,18 +1252,31 @@ async function runAgentFlowCommandPipeline(
             exitCode: null, timedOut: false, message: error.message
           }, outcome === "pause" ? "paused" : "failed", routingBudget.terminalEffects);
         }
-        const message = redactAgentFlowSensitiveText(error instanceof Error ? error.message : String(error));
-        store.upsertStep({ ...record, status: "failed", error: message });
-        store.appendRunEvent(runId, { type: "step.failed", stepId, payload: { attempt, message } });
+        const receipt = operation && store.receipt(runId, operation.key);
         // A local storage failure must not strand a pending or confirmed effect.
-        // After repair, the original key allows lookup or receipt publication.
         const receiptConflict = stepType === "external_action" && error instanceof AgentFlowRunStateError &&
           (error.code === "AGENT_FLOW_ARTIFACT_STALE" || error.code === "AGENT_FLOW_ARTIFACT_COLLISION" ||
-            (operation && store.receipt(runId, operation.key) &&
-              (error.code === "AGENT_FLOW_ARTIFACT_PATH" || error.code === "AGENT_FLOW_ARTIFACT_WRITE")));
+            (receipt && (error.code === "AGENT_FLOW_ARTIFACT_PATH" || error.code === "AGENT_FLOW_ARTIFACT_WRITE")));
+        const paused = error instanceof UncertainDelivery || receiptConflict ||
+          ((stepType === "parallel" || stepType === "handoff") && failureThen(step) === "pause");
+        const outcome = paused ? "pause" : "fail";
+        let message = redactAgentFlowSensitiveText(error instanceof Error ? error.message : String(error));
+        // Only use the screened workspace report saved in the ledger. Avoid
+        // copying the raw adapter response or a large diff into the timeline.
+        if (receipt?.status === "failed" && receipt.result) {
+          const diagnostic = mapping(mapping(JSON.parse(receipt.result))?.report)?.diagnostic;
+          if (typeof diagnostic === "string") message += " " + redactAgentFlowSensitiveText(diagnostic).slice(0, 2048);
+        }
+        const persisted = persistAgentFlowFailurePayload(store, {
+          id: `${stepType}:${safeId(stepId)}:attempt-${attempt}`, runId, stepId, stepType, attempt,
+          summary: message, classification: `${stepType}_failure`, retryable: false, outcome,
+          indexPayload: { attempt, message, outcome, ...(operation && receipt ? { receiptId: operation.key } : {}) }
+        });
+        const details = { ...persisted.indexPayload, ...failureReference(persisted) };
+        store.upsertStep({ ...record, status: "failed", error: details });
+        store.appendRunEvent(runId, { type: "step.failed", stepId, payload: details });
         return finishFailure(store, runId, completedSteps, stepId, { exitCode: null, timedOut: false, message },
-          error instanceof UncertainDelivery || receiptConflict || ((stepType === "parallel" || stepType === "handoff") && failureThen(step) === "pause")
-            ? "paused" : "failed", routingBudget.terminalEffects);
+          paused ? "paused" : "failed", routingBudget.terminalEffects);
       }
       completedSteps.push(stepId);
       const routed = routeAfterSuccessfulStep(store, runId, completedSteps, stepId, step, currentSteps, stepIndex, stepLocations, routingBudget);
@@ -1338,6 +1352,7 @@ async function runAgentFlowCommandPipeline(
       let failure: string | undefined;
       const firstAttemptIndex = nextRetryAttemptIndex(recoveredRetryAttemptIndex, retries, stepId);
       for (let attemptIndex = firstAttemptIndex; attemptIndex <= retries + 1; attemptIndex += 1) {
+        if (Date.now() >= deadline) continue execution;
         const attempt = attemptIndex === firstAttemptIndex ? firstAttempt : allocateStepAttempt(routingBudget, stepId);
         if (attempt === undefined) return stepAttemptLimitResult(store, runId, completedSteps, stepId, routingBudget);
         const stopped = activeStopStatus(store, runId);
@@ -1444,7 +1459,7 @@ async function runAgentFlowCommandPipeline(
       }
       const recoveryRoute = await routeAfterFailedStep(
         store, runId, workflow, completedSteps, stepId, step, currentSteps, stepIndex,
-        stepLocations, routingBudget, transforms, sessionProviders, mcpCalls, notifications, workflows
+        stepLocations, routingBudget, transforms, sessionProviders, mcpCalls, notifications, workflows, ancestorDeadline
       );
       if (recoveryRoute !== undefined) {
         if ("result" in recoveryRoute) return recoveryRoute.result;
@@ -1481,6 +1496,7 @@ async function runAgentFlowCommandPipeline(
       let failure: string | undefined;
       const firstAttemptIndex = nextRetryAttemptIndex(recoveredRetryAttemptIndex, retries, stepId);
       for (let attemptIndex = firstAttemptIndex; attemptIndex <= retries + 1; attemptIndex += 1) {
+        if (Date.now() >= deadline) continue execution;
         const attempt = attemptIndex === firstAttemptIndex ? firstAttempt : allocateStepAttempt(routingBudget, stepId);
         if (attempt === undefined) return stepAttemptLimitResult(store, runId, completedSteps, stepId, routingBudget);
         const outcome = executeTransformStep(store, runId, stepId, step, transforms, attempt, attemptIndex <= retries);
@@ -1504,7 +1520,7 @@ async function runAgentFlowCommandPipeline(
       }
       const recoveryRoute = await routeAfterFailedStep(
         store, runId, workflow, completedSteps, stepId, step, currentSteps, stepIndex,
-        stepLocations, routingBudget, transforms, sessionProviders, mcpCalls, notifications, workflows
+        stepLocations, routingBudget, transforms, sessionProviders, mcpCalls, notifications, workflows, ancestorDeadline
       );
       if (recoveryRoute !== undefined) {
         if ("result" in recoveryRoute) return recoveryRoute.result;
@@ -1553,6 +1569,7 @@ async function runAgentFlowCommandPipeline(
       let sessionSelectedTarget: string | undefined;
       const firstAttemptIndex = nextRetryAttemptIndex(recoveredRetryAttemptIndex, retries, stepId);
       for (let attemptIndex = firstAttemptIndex; attemptIndex <= retries + 1; attemptIndex += 1) {
+        if (Date.now() >= deadline) continue execution;
         const attempt = attemptIndex === firstAttemptIndex ? firstAttempt : allocateStepAttempt(routingBudget, stepId);
         if (attempt === undefined) return stepAttemptLimitResult(store, runId, completedSteps, stepId, routingBudget);
         const stopped = activeStopStatus(store, runId);
@@ -1757,7 +1774,7 @@ async function runAgentFlowCommandPipeline(
       }
       const recoveryRoute = await routeAfterFailedStep(
         store, runId, workflow, completedSteps, stepId, step, currentSteps, stepIndex,
-        stepLocations, routingBudget, transforms, sessionProviders, mcpCalls, notifications, workflows
+        stepLocations, routingBudget, transforms, sessionProviders, mcpCalls, notifications, workflows, ancestorDeadline
       );
       if (recoveryRoute !== undefined) {
         if ("result" in recoveryRoute) return recoveryRoute.result;
@@ -1954,6 +1971,7 @@ async function runAgentFlowCommandPipeline(
     let lastResult: CommandAttemptResult | undefined;
     const firstAttemptIndex = nextRetryAttemptIndex(recoveredRetryAttemptIndex, retries, stepId);
     for (let attemptIndex = firstAttemptIndex; attemptIndex <= retries + 1; attemptIndex += 1) {
+      if (Date.now() >= deadline) continue execution;
       const attempt = attemptIndex === firstAttemptIndex ? firstAttempt : allocateStepAttempt(routingBudget, stepId);
       if (attempt === undefined) return stepAttemptLimitResult(store, runId, completedSteps, stepId, routingBudget);
       store.updateRun(runId, { currentStepId: stepId, error: null });
@@ -2044,7 +2062,7 @@ async function runAgentFlowCommandPipeline(
     if (lastResult !== undefined) {
       const recoveryRoute = await routeAfterFailedStep(
         store, runId, workflow, completedSteps, stepId, step, currentSteps, stepIndex,
-        stepLocations, routingBudget, transforms, sessionProviders, mcpCalls, notifications, workflows
+        stepLocations, routingBudget, transforms, sessionProviders, mcpCalls, notifications, workflows, ancestorDeadline
       );
       if (recoveryRoute !== undefined) {
         if ("result" in recoveryRoute) return recoveryRoute.result;
@@ -4458,8 +4476,13 @@ async function routeAfterFailedStep(
   sessionProviders: AgentFlowSessionProviderRegistry,
   mcpCalls: AgentFlowMcpCallRegistry,
   notifications: AgentFlowNotificationRegistry,
-  workflows: AgentFlowWorkflowRegistry
+  workflows: AgentFlowWorkflowRegistry,
+  ancestorDeadline: number
 ): Promise<SuccessfulRoute | undefined> {
+  const parent = stepLocations.get(stepId)?.parentLoop;
+  const deadline = Math.min(activeLoopDeadline(store, runId, parent), ancestorDeadline);
+  const timeout = { steps: currentSteps, nextIndex: currentSteps.length };
+  if (Date.now() >= deadline) return timeout;
   const onFailure = mapping(step.on_failure);
   const route = mapping(onFailure?.route_to);
   if (route === undefined) return undefined;
@@ -4565,6 +4588,8 @@ async function routeAfterFailedStep(
     });
   }
 
+  // Capturing the workspace can itself exhaust the remaining interval.
+  if (Date.now() >= deadline) return timeout;
   let status: AgentFlowRecoveryStatus = "unresolved";
   let recoveryRunId: string | undefined;
   let message: string | undefined;

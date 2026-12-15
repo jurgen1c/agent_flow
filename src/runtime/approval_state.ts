@@ -1,7 +1,18 @@
 import type {
-  AgentFlowApprovalStatus,
+  AgentFlowApprovalRecord,
   AgentFlowRunStateStore
 } from "./run_state";
+
+export function compareApprovalRecency(left: AgentFlowApprovalRecord, right: AgentFlowApprovalRecord): number {
+  const attemptDifference = approvalAttempt(left.id) - approvalAttempt(right.id);
+  if (attemptDifference !== 0) return attemptDifference;
+  const updatedDifference = left.updatedAt.localeCompare(right.updatedAt);
+  return updatedDifference !== 0 ? updatedDifference : left.id.localeCompare(right.id);
+}
+
+export function approvalAttempt(id: string): number {
+  return Number(/:attempt-(\d+)(?::|$)/.exec(id)?.[1] ?? 0);
+}
 
 export function staleApprovalStepIdsAcrossLineage(
   store: AgentFlowRunStateStore,
@@ -45,27 +56,11 @@ function persistedLatestStaleApprovalStepIds(
   store: AgentFlowRunStateStore,
   runId: string
 ): string[] {
-  const latestByStep = new Map<string, {
-    status: AgentFlowApprovalStatus;
-    attempt: number;
-    updatedAt: string;
-    id: string;
-  }>();
+  const latestByStep = new Map<string, AgentFlowApprovalRecord>();
   for (const approval of store.listApprovals(runId)) {
-    if (approval.stepId === null) continue;
-    if (approval.status === "requested" || approval.status === "cancelled") continue;
-    const attempt = Number(/:attempt-(\d+)(?::|$)/.exec(approval.id)?.[1] ?? 0);
+    if (approval.stepId === null || approval.status === "requested" || approval.status === "cancelled") continue;
     const previous = latestByStep.get(approval.stepId);
-    if (previous === undefined || attempt > previous.attempt
-        || attempt === previous.attempt && (approval.updatedAt > previous.updatedAt
-          || approval.updatedAt === previous.updatedAt && approval.id > previous.id)) {
-      latestByStep.set(approval.stepId, {
-        status: approval.status,
-        attempt,
-        updatedAt: approval.updatedAt,
-        id: approval.id
-      });
-    }
+    if (!previous || compareApprovalRecency(approval, previous) > 0) latestByStep.set(approval.stepId, approval);
   }
   return [...latestByStep]
     .filter(([, approval]) => approval.status === "stale")

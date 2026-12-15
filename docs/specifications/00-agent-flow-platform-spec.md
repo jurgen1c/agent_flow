@@ -173,7 +173,9 @@ agent-flow simulate workflows/ticket-lifecycle.yml --fixture fixtures/ticket.jso
 agent-flow explain workflows/ticket-lifecycle.yml
 ```
 
-Loop simulation fixtures use `iterations` to select the number of body passes
+Count-only loops run all `max_iterations` passes unless the fixture selects
+an earlier duration timeout. For conditional loops, simulation fixtures use
+`iterations` to select the number of body passes
 and `loop_termination` to state whether the loop condition matched or a bound
 was exhausted. Supported termination values are `condition_met`,
 `max_iterations`, and `max_duration`. Bound exhaustion produces a
