@@ -203,8 +203,9 @@ export function validateAgentFlowWorkflow(
         addStepIssue(errors, context, "workflow.external.on_failure", "on_failure", "External actions use receipt recovery and cannot declare on_failure.");
       if (step.outputs !== undefined)
         addStepIssue(errors, context, "workflow.external.outputs", "outputs", "Use output for the single action receipt.");
+      const consent = step.staging_consent === undefined ? undefined
+        : workflow.steps.find(candidate => nonEmptyString(candidate.id) === nonEmptyString(step.staging_consent));
       if (step.staging_consent !== undefined) {
-        const consent = workflow.steps.find(candidate => nonEmptyString(candidate.id) === nonEmptyString(step.staging_consent));
         if (consent?.type !== "approval" || consent.reviewer !== "human" || nonEmptyString(consent.id) === nonEmptyString(step.approval) ||
             nonEmptyString(consent.on_approve) !== nonEmptyString(step.approval) || JSON.stringify(consent.artifacts) !== JSON.stringify(step.artifacts)) {
           addStepIssue(errors, context, "workflow.external.staging_consent", "staging_consent",
@@ -212,6 +213,10 @@ export function validateAgentFlowWorkflow(
         }
       }
       const gate = workflow.steps.find(candidate => nonEmptyString(candidate.id) === nonEmptyString(step.approval));
+      const receipt = nonEmptyString(step.output);
+      if (receipt && [gate, consent].some(approval => approval && stepOutputs(approval).includes(receipt)))
+        addStepIssue(errors, context, "workflow.external.receipt_collision", "output",
+          "An action receipt cannot replace the decision from its approval or staging consent.");
       if (context.depth !== 0 || gate?.type !== "approval" || gate.reviewer !== "human" || nonEmptyString(gate.on_approve) !== nonEmptyString(step.id) ||
           JSON.stringify(gate.artifacts) !== JSON.stringify(step.artifacts) ||
           (step.output !== undefined && (!isNormalizedStaticAgentFlowArtifactPath(step.output) ||
@@ -3531,15 +3536,27 @@ export function executionPreflight(workflow: AgentFlowWorkflow) {
       ? reviewMembers(step).map(child => String(child.id).trim()) : []));
   const graph = buildControlFlowGraph(contexts);
   const byId = new Map(contexts.map((entry) => [entry.id, entry]));
-  const pending = [contexts[0]?.id];
+  const byPath = new Map(contexts.map(entry => [entry.path, entry]));
+  const ids = new Set(contexts.flatMap(entry => entry.id ?? []));
+  const pending: Array<string | undefined | { exitLoop: string }> = [contexts[0]?.id];
   const visited = new Set<string>();
+  const exits = new Set<string>();
   while (pending.length) {
-    const id = pending.pop();
-    if (!id || visited.has(id)) continue;
-    visited.add(id);
+    const entry = pending.pop();
+    const exiting = typeof entry === "object";
+    const id = exiting ? entry.exitLoop : entry;
+    const seen = exiting ? exits : visited;
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
     const context = byId.get(id);
     if (!context) continue;
     const { step, type } = context;
+    // A loop always enters its first iteration. Only a reachable end of
+    // the body or a continue result can enable the loop's success routes.
+    if (type === "loop" && !exiting) {
+      pending.push(byPath.get(context.path + ".body[0]")?.id);
+      continue;
+    }
     if (type === "parallel") reachableGroups.add(id);
     if ((type === "parallel" && !executableReviewGroup(workflow, step)) ||
         (type === "handoff" && (step.output !== undefined || step.outputs !== undefined ||
@@ -3547,7 +3564,8 @@ export function executionPreflight(workflow: AgentFlowWorkflow) {
           !step.artifacts.every(isNormalizedStaticAgentFlowArtifactPath) || nonEmptyString(step.from) === nonEmptyString(step.to)))) {
       blockers.push(`Workflow ${workflow.name} step ${id} (${type}) is simulation-only.`);
     }
-    for (const target of directTargets(step)) {
+    const routes = directTargets(step);
+    for (const target of routes) {
       if (reviewChildren.has(target)) blockers.push(`Route to the review group instead of its member ${target}.`);
     }
     pending.push(...(graph.get(id) ?? []));
@@ -3555,14 +3573,23 @@ export function executionPreflight(workflow: AgentFlowWorkflow) {
     // or an interaction route suppresses the ordinary success edge.
     const failure = step.on_failure;
     const handlers = isRecord(failure) ? [failure, failure.on_remediated, failure.on_unresolved] : [failure];
-    if ((!byId.has("pause") && directTargets(step).includes("pause"))
+    const canAdvance = type !== "result" && (!hasPrimaryControlTarget(step, ids)
+        || (!byId.has("pause") && routes.includes("pause"))
         || handlers.some(handler => {
           const target = nonEmptyString(isRecord(handler) ? handler.then : handler);
           return target !== undefined && ["continue", "ignore"].includes(target)
             && (handler === failure || !byId.has(target));
-        })) {
-      const next = context.path.replace(/\[(\d+)\]$/, (_, index) => `[${Number(index) + 1}]`);
-      pending.push(contexts.find((candidate) => candidate.path === next)?.id);
+        }));
+    const loopContinue = type === "result" && nonEmptyString(step.status) === "continue";
+    if (canAdvance || loopContinue) {
+      const next = context.path.replace(/\[(\d+)\]$/, (_, index) => "[" + (Number(index) + 1) + "]");
+      const sibling = byPath.get(next)?.id;
+      if (sibling && !loopContinue) pending.push(sibling);
+      else {
+        const parentPath = /^(.*)\.body\[\d+\]$/.exec(context.path)?.[1];
+        const owner = parentPath ? byPath.get(parentPath) : undefined;
+        if (owner?.type === "loop" && owner.id) pending.push({ exitLoop: owner.id });
+      }
     }
   }
   return { blockers, reachableGroups };

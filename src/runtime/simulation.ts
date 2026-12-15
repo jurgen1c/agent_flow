@@ -160,6 +160,7 @@ interface SimulationState {
   producedArtifacts: Map<string, number>;
   artifactProducers: Map<string, string>;
   handoffs: Map<string, Map<string, AgentFlowYamlValue | undefined>>;
+  deliveries: Map<string, { approvalVisit: number; dispatches: number }>;
   approvalStatuses: Map<string, "approved" | "stale">;
   approvalInvalidations: Map<string, number>;
   approvalEvidence: Map<string, readonly string[]>;
@@ -296,6 +297,7 @@ export function simulateAgentFlowWorkflow(
     producedArtifacts: new Map(),
     artifactProducers: new Map(),
     handoffs: new Map(),
+    deliveries: new Map(),
     approvalStatuses: new Map(),
     approvalInvalidations: new Map(),
     approvalEvidence: new Map(),
@@ -524,12 +526,15 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
       if (blocked) return blocked;
     }
   }
-  const blocked = simulationAttemptLimit(id, state);
+  const priorDelivery = type === "external_action" ? state.deliveries.get(id) : undefined;
+  const approvalVisit = state.visits.get(nonEmptyString(step.approval) ?? "") ?? 0;
+  const replay = priorDelivery?.approvalVisit === approvalVisit;
+  const blocked = replay ? undefined : simulationAttemptLimit(id, state);
   if (blocked) return blocked;
   const visit = priorVisits;
   state.visits.set(id, visit + 1);
   state.routingVisits.set(id, (state.routingVisits.get(id) ?? 0) + 1);
-  const outcome = pickAt(stepFixture.outcome, visit) ?? "succeeded";
+  const outcome = replay ? "succeeded" : pickAt(stepFixture.outcome, priorDelivery?.dispatches ?? visit) ?? "succeeded";
 
   state.visitedSteps.push({ id, type, outcome: type === "condition" && outcome === "succeeded" ? "selected" : outcome });
   if (type === "approval") {
@@ -595,7 +600,7 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
   }
   if (type === "external_action" && typeof step.output === "string") {
     const receipt = canonicalArtifactName(step.output);
-    if (state.artifacts.has(receipt) && (state.artifactProducers.get(receipt) !== id || step.overwrite !== true)) {
+    if (state.artifacts.has(receipt) && (state.artifactProducers.get(receipt) !== id || (!replay && step.overwrite !== true))) {
       state.visitedSteps.at(-1)!.outcome = "failed";
       addUnresolved(state, id, `Receipt ${receipt} already exists. Only its producer can replace it with overwrite: true.`);
       return { kind: "terminal", status: "unresolved" };
@@ -616,6 +621,13 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
     state.visitedSteps.at(-1)!.outcome = "failed";
     addUnresolved(state, id, `${type === "approval" ? "Approval" : "Decision record"} output must not overwrite evidence artifact ${evidenceCollision}.`);
     return { kind: "terminal", status: "unresolved" };
+  }
+
+  if (replay) {
+    // A completed operation only follows its success route. The original
+    // receipt and dispatch budget belong to the approving gate visit.
+    const target = staticTarget(step.then) ?? staticTarget(step.goto);
+    return target === undefined ? { kind: "done" } : controlForTarget(target, id, state);
   }
 
   if (type === "parallel_branch" && nonEmptyString(step.session) !== undefined) {
@@ -727,6 +739,9 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
     recordOutputs(step, stepFixture, id, state);
   }
 
+  if (type === "external_action") {
+    state.deliveries.set(id, { approvalVisit, dispatches: (priorDelivery?.dispatches ?? 0) + 1 });
+  }
   if (type === "condition") return conditionControl(step, id, state);
   if (type === "approval") {
     if (nonEmptyString(step.reviewer) === "human") {
@@ -1046,7 +1061,8 @@ function publishSimulationReviewDecision(
 
 function simulationAttemptLimit(id: string, state: SimulationState): SequenceControl | undefined {
   const limit = state.stepAttemptLimits.get(id);
-  if (limit === undefined || (state.visits.get(id) ?? 0) + 1 <= limit) return undefined;
+  const attempts = state.deliveries.get(id)?.dispatches ?? state.visits.get(id) ?? 0;
+  if (limit === undefined || attempts + 1 <= limit) return undefined;
   const status = simulationRecoveryLimitStatus(state);
   state.terminalStates.push({ stepId: id, status });
   return { kind: "terminal", status };
@@ -2786,7 +2802,9 @@ function checkTargetBudget(control: Extract<SequenceControl, { kind: "target" }>
     && state.maxReviewCycles !== undefined
     && (state.visits.get(control.target) ?? 0) >= state.maxReviewCycles;
   const attemptLimit = state.stepAttemptLimits.get(control.target);
-  if (!entersDisagreement && attemptLimit !== undefined && (state.visits.get(control.target) ?? 0) + 1 > attemptLimit) {
+  // Check external dispatch limits at step entry, once the approval is known.
+  if (!entersDisagreement && !state.deliveries.has(control.target)
+      && attemptLimit !== undefined && (state.visits.get(control.target) ?? 0) + 1 > attemptLimit) {
     const status = simulationRecoveryLimitStatus(state);
     state.terminalStates.push({ stepId: control.target, status });
     return { kind: "terminal", status };

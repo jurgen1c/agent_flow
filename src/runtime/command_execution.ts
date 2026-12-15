@@ -669,6 +669,12 @@ function recoverInterruptedExecution(
   const reattaching = cursorStepId && latestCursorStep?.status === "running" && !cursorHasPersistedFailure
       && interruptedWorkflowChild(store, lock.runId, cursorStepId)
     ? { stepId: cursorStepId, attempt: latestCursorStep.attempt } : undefined;
+  // The open child is the current attempt. Only earlier attempts in this
+  // visit count toward retry exhaustion, even after prior loop iterations.
+  const retryIndex = reattaching && checkpointCompletedAttempts !== undefined
+      && reattaching.attempt > checkpointCompletedAttempts
+    ? reattaching.attempt - checkpointCompletedAttempts - 1
+    : pendingRetryAttemptIndex;
   return {
     attempts: store.recoverInterruptedRun(lock, reattaching),
     routing,
@@ -676,10 +682,10 @@ function recoverInterruptedExecution(
     ...(cursorStepId === undefined ? {} : { cursorStepId }),
     ...(completedCursorPayload === undefined ? {} : { completedCursorPayload }),
     ...(interruptedRecoveryCursor ? { interruptedRecoveryCursor: true } : {}),
-    ...(pendingCursorCheckpoint || pendingRecoveredCursor || pendingRetryAttemptIndex !== undefined
+    ...(pendingCursorCheckpoint || pendingRecoveredCursor || retryIndex !== undefined
       ? { pendingExecutionCursor: true }
       : {}),
-    ...(pendingRetryAttemptIndex === undefined ? {} : { pendingRetryAttemptIndex })
+    ...(retryIndex === undefined ? {} : { pendingRetryAttemptIndex: retryIndex })
   };
 }
 
@@ -1032,7 +1038,7 @@ async function runAgentFlowCommandPipeline(
     // visit. A later execution checkpoint has already counted the visit.
     const resumedVisit = pendingExecutionCursor && stepId === recoveredExecution?.cursorStepId;
     pendingExecutionCursor = false;
-    if (!resumedVisit || !routingBudget.visits.get(stepId)) {
+    if ((!resumedVisit && recoveredRetryAttemptIndex === undefined) || !routingBudget.visits.get(stepId)) {
       routingBudget.visits.set(stepId, (routingBudget.visits.get(stepId) ?? 0) + 1);
       checkpointExecutionRouting(store, runId, routingBudget, stepId);
     }
@@ -7415,7 +7421,7 @@ function successfulTransitionFailure(
   const attemptLimit = budget.stepAttemptLimits.get(target);
   // External dispatch budgets require the latest approval and its durable receipt at step entry.
   if (!entersDisagreement && attemptLimit !== undefined && (budget.attempts.get(target) ?? 0) + 1 > attemptLimit
-      && !budget.terminalEffects.workflow.steps.some(step => step.id === target && step.type === "external_action")) {
+      && !budget.terminalEffects.workflow.steps.some(step => normalizedTarget(step.id) === target && step.type === "external_action")) {
     return finishRoutingFailure(store, runId, completedSteps, stepId, target, {
       exitCode: null,
       timedOut: false,

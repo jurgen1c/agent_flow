@@ -2521,3 +2521,68 @@ for (const policy of ["pause", "fail"]) test("mandatory waits count toward recov
   expect(result.status).toBe(policy === "pause" ? "paused" : "failed");
   expect(result.visitedSteps.map(entry => entry.id)).toEqual(["repeat", "work"]);
 });
+
+test("reattaching the last child retry does not allocate another retry", async () => {
+  const child = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "work", type: "command", command: "echo ran >> trace; exit 1", outputs: ["out.md"], on_failure: { then: "fail" } }
+  ], { name: "child" })));
+  const parent = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "call", type: "workflow", workflow: "child", inputs: {}, outputs: ["out.md"], on_failure: { retry: 1, then: "fail" } }
+  ], { name: "parent" })));
+  expect(validateAgentFlowWorkflow(parent)).toEqual({ valid: true, errors: [] });
+  const workflows = createAgentFlowWorkflowRegistry().register(parent.name, parent).register(child.name, child);
+  createAgentFlowLifecycleRun(store, { id, workflow: parent });
+  const record = store.recordFailure.bind(store);
+  store.recordFailure = input => {
+    if (input.runId === id && input.id?.endsWith("attempt-2"))
+      throw Object.assign(new Error("interrupted"), { code: "AGENT_FLOW_RUN_LOCK_LOST" });
+    record(input);
+  };
+  const run = () => executeAgentFlowCommandPipeline(store, id, parent, undefined, undefined, undefined, undefined, workflows);
+  await expect(run()).rejects.toThrow("interrupted");
+  store.acquireRunLock(id, "run", { ttlMs: 60_000 });
+  store.close();
+  store = await openAgentFlowRunState({ cwd });
+  expect((await run()).status).toBe("failed");
+  expect(fs.readFileSync(file("trace"), "utf8")).toBe("ran\nran\n");
+  expect(store.listRuns()).toHaveLength(3);
+});
+
+for (const index of [1, 2]) for (const explicit of [false, true])
+test("receipt paths exclude required approval " + index + ", explicit=" + explicit, () => {
+  const workflow = stagingWorkflow();
+  const gate = workflow.steps[index]!;
+  if (explicit) gate.output = "consent.json";
+  workflow.steps[3]!.output = explicit ? "consent.json" : "approvals/" + gate.id + ".json";
+  workflow.steps[3]!.overwrite = true;
+  expect(validateAgentFlowWorkflow(workflow).errors.map(issue => issue.code)).toContain("workflow.external.receipt_collision");
+});
+
+for (const fresh of [false, true]) test("receipt replay follows the approval instance, fresh=" + fresh, () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "approve", type: "approval", reviewer: "human", artifacts: ["message.md"], on_approve: "send" },
+    { id: "send", type: "external_action", integration: "post", artifacts: ["message.md"], approval: "approve", output: "sent.json" },
+    { ...gate("again"), options: ["approve", "complete", "cancel"], on_approve: fresh ? "approve" : "send" }
+  ], { style: "recovery_pipeline", limits: { max_recovery_cycles: 4, max_step_attempts: { send: fresh ? 2 : 1 } } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const sim = simulateAgentFlowWorkflow(workflow, { artifacts: { "message.md": "hello" }, steps: {
+    approve: { input: "approve" }, send: { outputs: { "sent.json": "ok" }, outcome: ["succeeded", "failed"] },
+    again: { choice: ["approve", "complete"] }
+  } });
+  expect(sim.status).toBe(fresh ? "unresolved" : "completed");
+  expect(sim.visitedSteps.filter(step => step.id === "send").map(step => step.outcome))
+    .toEqual(["succeeded", fresh ? "failed" : "succeeded"]);
+});
+
+for (const status of ["completed", "continue"]) test("preflight follows loop completion only when reachable, status=" + status, () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "outer", type: "loop", max_iterations: 2, body: [
+      { id: "inner", type: "loop", max_iterations: 1, body: [{ ...done, status }] }
+    ] },
+    { id: "split", type: "parallel", strategy: "fail_fast", steps: [{ id: "worker", type: "command", command: "true" }] }
+  ])));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const result = simulateAgentFlowWorkflow(workflow, {});
+  expect(result.visitedSteps.some(step => step.id === "split")).toBe(status === "continue");
+  expect(!!result.executionBlockers?.length).toBe(status === "continue");
+});
