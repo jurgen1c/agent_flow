@@ -162,6 +162,7 @@ interface SimulationState {
   handoffs: Map<string, Map<string, AgentFlowYamlValue | undefined>>;
   approvalStatuses: Map<string, "approved" | "stale">;
   approvalInvalidations: Map<string, number>;
+  approvalEvidence: Map<string, readonly string[]>;
   transforms: AgentFlowArtifactTransformRegistry;
   providerKind: AgentFlowProviderKindResolver | undefined;
   visitedSteps: AgentFlowSimulationVisitedStep[];
@@ -297,6 +298,7 @@ export function simulateAgentFlowWorkflow(
     handoffs: new Map(),
     approvalStatuses: new Map(),
     approvalInvalidations: new Map(),
+    approvalEvidence: new Map(),
     transforms,
     providerKind,
     visitedSteps: [],
@@ -1595,8 +1597,12 @@ function simulateSessionRequestStep(
   if (isApproval) state.approvalStatuses.delete(stepId);
   recordOutputs(step, fixture, stepId, state);
   if (isApproval) {
-    if (approvalApproved) state.approvalStatuses.set(stepId, "approved");
-    else state.approvalStatuses.delete(stepId);
+    if (approvalApproved) {
+      state.approvalStatuses.set(stepId, "approved");
+      state.approvalEvidence.set(stepId, resolvedInputs);
+    } else {
+      state.approvalEvidence.delete(stepId);
+    }
   }
   return { kind: "done" };
 }
@@ -1930,6 +1936,9 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
   const mergedProducedArtifacts = new Map(initialProducedArtifacts);
   const initialArtifactProducers = new Map(state.artifactProducers);
   const mergedArtifactProducers = new Map(initialArtifactProducers);
+  const groupVisit = state.visitedSteps.at(-1)!;
+  const initialApprovalEvidence = new Map(state.approvalEvidence);
+  const mergedApprovalEvidence = new Map(initialApprovalEvidence);
   const initialApprovalStatuses = new Map(state.approvalStatuses);
   const initialApprovalInvalidations = new Map(state.approvalInvalidations);
   const mergedApprovalInvalidations = new Map(initialApprovalInvalidations);
@@ -1947,6 +1956,7 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
       state.artifactValues = new Map(initialArtifactValues);
       state.producedArtifacts = new Map(initialProducedArtifacts);
       state.artifactProducers = new Map(initialArtifactProducers);
+      state.approvalEvidence = new Map(initialApprovalEvidence);
       state.approvalStatuses = new Map(initialApprovalStatuses);
       state.approvalInvalidations = new Map(initialApprovalInvalidations);
       const branchId = nonEmptyString(entry.id) ?? "(unnamed)";
@@ -1955,6 +1965,7 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
         break;
       }
       const nestedLists = [entry.body, entry.steps].filter(Array.isArray) as AgentFlowYamlValue[][];
+      const priorTerminals = state.terminalStates.length;
       const branchControl = runStep(
         { ...entry, body: undefined, steps: undefined, type: nonEmptyString(entry.type) ?? "parallel_branch" },
         state,
@@ -1985,11 +1996,15 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
         state.artifactValues = initialArtifactValues;
         state.producedArtifacts = initialProducedArtifacts;
         state.artifactProducers = initialArtifactProducers;
+        state.approvalEvidence = initialApprovalEvidence;
         state.approvalStatuses = initialApprovalStatuses;
         state.approvalInvalidations = initialApprovalInvalidations;
         state.handoffs = initialHandoffs;
+        groupVisit.outcome = "failed";
         if (control.kind === "terminal" && control.status === "paused" &&
             state.failureAttempts.get(branchId) === state.visits.get(branchId) && state.visits.has(branchId)) {
+          // Replace the member's provisional pause with the group decision.
+          state.terminalStates.length = priorTerminals;
           return reviewGroupFailure(step, parallelId, state);
         }
         return control;
@@ -2045,6 +2060,9 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
           : approvalStatus;
         if (branchStatus === "stale" || mergedApprovalChanges.get(approvalId) !== "stale") {
           mergedApprovalChanges.set(approvalId, branchStatus);
+          const evidence = state.approvalEvidence.get(approvalId);
+          if (evidence) mergedApprovalEvidence.set(approvalId, evidence);
+          else mergedApprovalEvidence.delete(approvalId);
         }
       }
       if (control.kind !== "done" && finalControl.kind === "done") {
@@ -2058,6 +2076,7 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
   state.producedArtifacts = mergedProducedArtifacts;
   state.artifactProducers = mergedArtifactProducers;
   state.approvalStatuses = new Map(initialApprovalStatuses);
+  state.approvalEvidence = mergedApprovalEvidence;
   state.approvalInvalidations = mergedApprovalInvalidations;
   for (const [approvalId, status] of mergedApprovalChanges) {
     if (status === undefined) state.approvalStatuses.delete(approvalId);
@@ -2893,9 +2912,9 @@ function simulationApprovalOutputPath(state: SimulationState, approvalId: string
 function simulationApprovalWatchedPaths(state: SimulationState, approvalId: string): string[] {
   const location = state.stepLocations.get(approvalId);
   const step = location?.steps[location.index];
-  const evidence = Array.isArray(step?.artifacts)
+  const evidence = state.approvalEvidence.get(approvalId) ?? (Array.isArray(step?.artifacts)
     ? step.artifacts.flatMap((value) => nonEmptyString(value) ?? []).map(canonicalArtifactName)
-    : [];
+    : []);
   const declaration = isRecord(state.workflow.approvals?.[approvalId])
     ? state.workflow.approvals[approvalId]
     : undefined;

@@ -2258,7 +2258,10 @@ for (const policy of [undefined, "pause", " pause ", "fail"]) test("review group
   if (policy) group.on_failure = { then: policy };
   for (const target of ["reviews", "left"]) {
     const sim = simulateAgentFlowWorkflow(workflow, { artifacts: { "patch.md": "review" }, steps: { [target]: { outcome: "failed" } } });
-    expect(sim.status).toBe(policy?.trim() === "pause" ? "paused" : "failed");
+    const status = policy?.trim() === "pause" ? "paused" : "failed";
+    expect(sim.status).toBe(status);
+    expect(sim.visitedSteps[0]).toMatchObject({ id: "reviews", outcome: "failed" });
+    expect(sim.terminalStates).toEqual([{ stepId: "reviews", status }]);
     expect(sim.visitedSteps.some(visit => visit.id === "pause" || visit.id === "fail")).toBe(false);
   }
 });
@@ -2332,4 +2335,44 @@ for (const reachable of [false, true]) test("non-live group isolation follows re
   if (reachable) await expect(execution).rejects.toThrow(/Guarded models/);
   else expect((await execution).status).toBe("completed");
   expect(fs.existsSync(file("trace"))).toBe(!reachable);
+});
+
+test("publication contention pauses and reuses the confirmed delivery", async () => {
+  const { AgentFlowRunStateError } = await import("../../src/runtime/run_state");
+  expect((await delivery("message.md", "deny", "cat >/dev/null; echo post >> trace; echo '{\"id\":\"one\",\"verified\":true}'")).code).toBe(3);
+  const runtime = { config: { configPath: file("installer.yml") } };
+  await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "provide_input", answer: "hello" }, runtime);
+  const finalize = store.withRunFinalizationTransaction.bind(store);
+  let contention = false;
+  store.withRunFinalizationTransaction = (run, callback) => {
+    if (!contention && store.recentReceipts(run).some(r => r.status === "completed" && r.id.startsWith("external:"))) {
+      contention = true;
+      throw new AgentFlowRunStateError("Transient publication contention", "AGENT_FLOW_CONCURRENT_MUTATION");
+    }
+    return finalize(run, callback);
+  };
+  const result = await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "approve" }, runtime);
+  expect(contention).toBe(true);
+  expect(result.status).toBe("paused");
+  expect(store.getArtifact(id, "sent.json")).toBeNull();
+  expect((await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "resume" }, runtime)).status).toBe("completed");
+  expect(JSON.parse(store.readArtifact(id, "sent.json").content.toString())).toMatchObject({ id: "one" });
+  expect(fs.readFileSync(file("trace"), "utf8")).toBe("post\n");
+});
+
+test("rehearsal invalidates approvals when transferred evidence changes", () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "pass", type: "handoff", from: "author", to: "reader", artifacts: ["audit.json"] },
+    { id: "check", type: "approval", reviewer: "reader", artifacts: ["plan.md"], output: "decision.json" },
+    { id: "revise", type: "command", command: "true", outputs: ["audit.json"], overwrite: true }, done
+  ], { style: "collaborative", collaboration: { enabled: true }, sessions: { author, reader: reviewer } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  for (const changed of [true, false]) {
+    const sim = simulateAgentFlowWorkflow(workflow, { artifacts: { "audit.json": { v: 1 }, "plan.md": "original" }, steps: {
+      check: { outputs: { "decision.json": { status: "approved", decision: "Approved both." } } },
+      revise: { outputs: { "audit.json": { v: changed ? 2 : 1 } } }
+    } });
+    expect(sim.status).toBe(changed ? "failed" : "completed");
+    expect(sim.availableArtifacts.includes("decision.json")).toBe(!changed);
+  }
 });
