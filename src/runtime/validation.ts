@@ -35,6 +35,7 @@ import { defaultAgentFlowApprovalOutputPath } from "./approval";
 import { defaultAgentFlowDecisionRecordPath } from "./decision_record";
 import {
   AgentFlowDisagreementError,
+  approvalCanFallThrough,
   isReviewBoundary,
   reviewMembers,
   collectAgentFlowReviewCycleStepIds,
@@ -175,7 +176,7 @@ export function validateAgentFlowWorkflow(
   for (const context of executableContexts) {
     const { step, type } = context;
     if (type === "handoff" && step.from && step.to && (!Array.isArray(step.artifacts) || !step.artifacts.length ||
-        !step.artifacts.every(isNormalizedStaticAgentFlowArtifactPath) || step.from === step.to))
+        !step.artifacts.every(isNormalizedStaticAgentFlowArtifactPath) || nonEmptyString(step.from) === nonEmptyString(step.to)))
       addStepIssue(errors, context, "workflow.handoff.invalid", "artifacts", "Handoffs require distinct sessions and normalized artifact paths.");
     if (type === "parallel" && executableReviewGroup(workflow,step) &&
         ((step.steps ?? step.branches) as AgentFlowWorkflowStep[]).some(child => jumps.has(String(child.id))))
@@ -3474,7 +3475,7 @@ export function executionBlockers(workflow: AgentFlowWorkflow): string[] {
     const { step, type } = context;
     if ((type === "parallel" && !executableReviewGroup(workflow, step)) ||
         (type === "handoff" && (!Array.isArray(step.artifacts) || !step.artifacts.length ||
-          !step.artifacts.every(isNormalizedStaticAgentFlowArtifactPath) || step.from === step.to))) {
+          !step.artifacts.every(isNormalizedStaticAgentFlowArtifactPath) || nonEmptyString(step.from) === nonEmptyString(step.to)))) {
       blockers.push(`Workflow ${workflow.name} step ${id} (${type}) is simulation-only.`);
     }
     pending.push(...(graph.get(id) ?? []));
@@ -3565,16 +3566,10 @@ function hasPrimaryControlTarget(step: AgentFlowWorkflowStep, ids: ReadonlySet<s
     return hasElse && (hasThen || hasBranches);
   }
 
-  if (nonEmptyString(step.type) === "approval" && [step.on_approve, step.on_reject, step.on_cancel].some(value => {
-    const target = nonEmptyString(value);
-    return (target === "continue" || target === "ignore") && !ids.has(target);
-  })) return false;
+  if (nonEmptyString(step.type) === "approval") return !approvalCanFallThrough(step, ids);
 
-  if (["goto", "on_approve", "return_to", "then"].some((field) => hasStaticControlTarget(step[field], ids))) {
-    return true;
-  }
-
-  return false;
+  // Only result steps interpret return_to. Ordinary success routes follow then or goto.
+  return hasStaticControlTarget(step.then ?? step.goto, ids);
 }
 
 function hasStaticControlTarget(value: AgentFlowYamlValue | undefined, ids: ReadonlySet<string>): boolean {

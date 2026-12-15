@@ -923,6 +923,14 @@ export class AgentFlowRunStateStore {
     return row === null ? null : hydrateRun(row);
   }
 
+  receiptRecoveryCount(runId: string, stepId: string): number {
+    this.assertOpen();
+    return this.database.get<{ count: number }>(
+      `SELECT COUNT(*) AS count FROM run_steps WHERE run_id = ? AND step_id = ?
+       AND json_extract(input_json, '$.receiptRecovery') = 1`, [runId, stepId]
+    )!.count;
+  }
+
   consumedAttempts(runId: string): Record<string, number> {
     this.assertOpen();
     return Object.fromEntries(this.database.all<{ step_id: string; attempt: number }>(

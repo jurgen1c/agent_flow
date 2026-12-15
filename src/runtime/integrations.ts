@@ -37,10 +37,13 @@ type Environment = Readonly<Record<string, string | undefined>>;
 const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 export const hash = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
 
-export function integrationTargets(global: unknown = {}, repo: unknown = {}): Targets {
+export function integrationTargets(global: unknown = {}, repo: unknown = {}, aliases?: ReadonlySet<string>): Targets {
   if (!record(global) || !record(repo)) throw new Error("Expected integration mappings.");
+  const entries = Object.entries(repo).filter(([alias]) => !aliases || aliases.has(alias));
+  const selected = aliases && new Set(entries.map(([, name]) => name));
   const targets: Targets = Object.create(null);
   for (const [name, value] of Object.entries(global)) {
+    if (selected && !selected.has(name)) continue;
     if (
       !record(value) ||
       !drivers.some((driver) => driver === value.driver) ||
@@ -99,7 +102,7 @@ export function integrationTargets(global: unknown = {}, repo: unknown = {}): Ta
     targets[name] = target;
   }
   const resolved: Targets = Object.create(null);
-  for (const [alias, key] of Object.entries(repo)) {
+  for (const [alias, key] of entries) {
     if (typeof key !== "string" || !targets[key]) throw new Error("Unknown integration target for " + alias);
     resolved[alias] = targets[key];
   }
@@ -337,14 +340,28 @@ function receiptDestination(
   return { artifact: owner, backingExists: backing.exists, backingChecksum: backing.checksum };
 }
 
+// Lookup and publication use the same approval key as the original dispatch.
+export function externalOperation(store: AgentFlowRunStateStore, runId: string, step: AgentFlowWorkflowStep) {
+  const approvals = store.listApprovals(runId);
+  const gate = approvals.filter(a => a.stepId === step.approval).at(-1);
+  if (!gate) return undefined;
+  const approvalKey = hash([step.id, gate.id]);
+  const legacyKey = "external:" + approvalKey;
+  const legacy = store.receipt(runId, legacyKey);
+  const key = legacy ? legacyKey : "external:v2:" + approvalKey;
+  return { approvals, gate, key, existing: legacy ?? store.receipt(runId, key), legacy: !!legacy };
+}
+
 export async function executeExternal(
   store: AgentFlowRunStateStore,
   runId: string,
   step: AgentFlowWorkflowStep,
-  registry: AgentFlowSessionProviderRegistry
+  registry: AgentFlowSessionProviderRegistry,
+  operation: ReturnType<typeof externalOperation>
 ): Promise<{ result: AgentFlowRunStateValue; destination: WriteAgentFlowArtifactInput["requiredCurrentArtifact"] }> {
   const { target, inputs, digest, summary, token } = proposal(store, runId, step, registry);
-  const approvals = store.listApprovals(runId);
+  if (!operation) throw new Error("No matching human approval for this operation.");
+  const { approvals, gate, key, existing, legacy } = operation;
   if (target.driver === "github.merge") {
     const staging = approvals.filter((a) => a.stepId === step.staging_consent).at(-1);
     if (
@@ -354,19 +371,13 @@ export async function executeExternal(
     )
       throw new Error("Staging consent is missing or stale.");
   }
-  const gate = approvals.filter((a) => a.stepId === step.approval).at(-1);
-  if (gate?.status !== "approved" || gate.requestedBy !== "human" || !String(gate.context.message).endsWith(summary))
+  if (gate.status !== "approved" || gate.requestedBy !== "human" || !String(gate.context.message).endsWith(summary))
     throw new Error("No matching human approval for this exact operation.");
   if (latestStaleApprovalStepIds(store, runId).length)
     throw new Error("Refresh stale approvals before external actions.");
 
   // The proposal is shared by related gates. Only the dispatching approval identifies a send.
   // Older in-flight deliveries used the proposal digest itself, so keep their original lookup key.
-  const approvalKey = hash([step.id, gate.id]);
-  const legacyKey = "external:" + approvalKey;
-  const legacy = store.receipt(runId, legacyKey);
-  const key = legacy ? legacyKey : "external:v2:" + approvalKey;
-  const existing = legacy ?? store.receipt(runId, key);
   const operationKey = legacy ? digest : hash([digest, gate.id]);
   let destination = existing ? receiptDestination(store, runId, step, existing.status === "completed") : undefined;
   if (existing?.status === "completed") return { result: JSON.parse(existing.result!), destination };

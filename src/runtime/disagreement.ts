@@ -226,6 +226,14 @@ export function collectAgentFlowReviewCyclePathReviewIds(
   return reviewIdsByPathStep;
 }
 
+// Rejection and cancellation default to cancellation. An explicit continue or
+// ignore still advances to the next sibling unless it names a real step.
+export function approvalCanFallThrough(step: AgentFlowWorkflowStep, ids: { has(id: string): boolean }): boolean {
+  const approve = nonEmptyString(step.on_approve) ?? step.then ?? step.goto;
+  return !hasStaticSuccessTarget(approve, ids)
+    || [step.on_reject, step.on_cancel].some(value => nonEmptyString(value) && !hasStaticSuccessTarget(value, ids));
+}
+
 function collectReviewCycleGraph(steps: AgentFlowWorkflowStep[]): {
   graph: Map<string, Set<string>>;
   reviewIds: string[];
@@ -248,7 +256,7 @@ function collectReviewCycleGraph(steps: AgentFlowWorkflowStep[]): {
     const hasExplicitSuccess = type === "condition"
       ? hasStaticSuccessTarget(step.else, locations)
       : type === "approval"
-        ? hasStaticSuccessTarget(step.on_approve, locations)
+        ? !approvalCanFallThrough(step, locations)
         : hasStaticSuccessTarget(step.then, locations) || hasStaticSuccessTarget(step.goto, locations);
     const next = type === "result" || hasExplicitSuccess
       ? undefined
@@ -274,7 +282,7 @@ function collectReviewCycleGraph(steps: AgentFlowWorkflowStep[]): {
 
 function hasStaticSuccessTarget(
   value: unknown,
-  locations: ReadonlyMap<string, { steps: AgentFlowWorkflowStep[]; index: number }>
+  locations: { has(id: string): boolean }
 ): boolean {
   const target = nonEmptyString(value);
   return target !== undefined

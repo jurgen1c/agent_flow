@@ -85,6 +85,7 @@ export function resolveResumeRuntime(run: AgentFlowRunRecord, options: ResumeOpt
     homeDir: options.homeDir,
     ...(options.configPath === undefined ? {} : { configPath: options.configPath }),
     overrides: pinnedOverrides,
+    allIntegrations: run.context.livePin !== undefined,
     aliases: pinnedOverrides.map((override) => override.slice(0, override.indexOf("=")))
   });
   const providers = createAgentFlowConfiguredProviderRegistry(catalog, { env: options.env });

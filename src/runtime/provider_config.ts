@@ -59,6 +59,8 @@ export interface LoadAgentFlowProviderCatalogOptions {
   configPath?: string;
   overrides?: readonly string[];
   aliases?: readonly string[];
+  /** Live runs pin the entire integration catalog, even with a subset of providers. */
+  allIntegrations?: boolean;
 }
 
 export class AgentFlowProviderConfigError extends Error {
@@ -121,10 +123,12 @@ export function loadAgentFlowProviderCatalog(
     ? Object.keys(providers)
     : [...new Set([...options.aliases, ...Object.keys(overrides)])];
   if (repository?.integration_targets !== undefined) throw new Error("Integration targets belong in global config.");
-  const needsTargets = repository?.integrations !== undefined || options.aliases === undefined || selectedAliases.length > 0;
+  const allIntegrations = options.aliases === undefined || options.allIntegrations === true;
+  const needsTargets = allIntegrations || selectedAliases.length > 0;
   const global = needsTargets ? readConfig(globalConfigPath, "global", globalConfigRequired) : undefined;
   if (global?.integrations !== undefined) throw new Error("Integration aliases belong in repository config.");
-  const integrations = integrationTargets(global?.integration_targets,repository?.integrations);
+  const integrations = integrationTargets(global?.integration_targets, repository?.integrations,
+    allIntegrations ? undefined : new Set(selectedAliases));
   const targets = parseTargets(global, globalConfigPath);
   if (global !== undefined && Object.hasOwn(global, "providers")) {
     throw configError(globalConfigPath, "providers", "Provider aliases belong in the repository .agent-flow.yml file.");

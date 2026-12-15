@@ -32,6 +32,11 @@ agent-flow run examples/dev-flow/live.yml --id release-01 --live
 agent-flow inspect --actions --port 0
 ```
 
+Live runs and configuration checks validate every integration alias. Offline
+runs resolve only the integrations needed for their configured providers.
+A relative `--config` path on `run`, `resume` or `inspect` starts in the
+directory where you invoke that command.
+
 A pause returns exit code 3. Open the private loopback URL, select **Needs
 review**, and supply intake details. Include the source excerpts needed to
 produce a patch. The API model receives only supplied context. Review the
@@ -140,6 +145,9 @@ credentials, agents, sockets, registries and unintended network destinations.
 Schema version 6 adds durable action receipts. Back up existing run databases
 before upgrading. An uncertain effect is never automatically resent.
 **Reconcile delivery** resumes the lookup using the original evidence.
+The history records each lookup and any retry to save a confirmed receipt.
+Neither counts against `limits.max_step_attempts` for new dispatches, so
+recovery remains available even when the limit is one.
 For a plain resume, pass the same installer configuration used at launch,
 for example `agent-flow resume release-01 --config /path/to/config.yml`.
 Programs receive `reconcile`, and Calendar looks up the deterministic event ID.

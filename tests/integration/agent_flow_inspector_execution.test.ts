@@ -399,7 +399,7 @@ for (const strategy of ["ask_user", "fail", "arbiter", "arbiter_then_user", "own
 test("handoff delivers declared evidence once and keeps recipient read only",async()=>{
   const {createAgentFlowSessionProviderRegistry}=await import("../../src/runtime");
   fs.writeFileSync(path.join(cwd,"task.md"),"read");
-  const workflow=definition([{id:"pass",type:"handoff",from:"owner",to:"reader",artifacts:["patch.md"]},
+  const workflow=definition([{id:"pass",type:"handoff",from:" owner ",to:" reader ",artifacts:["patch.md"]},
     ...["one","two"].map(id=>({id,type:"session_request",session:"reader",prompt:"task.md",inputs:[],context:{read:true},outputs:[id+".md"]}))],
     {style:"collaborative",collaboration:{enabled:true},sessions:{owner:{role:"owner",provider:"fixture"},reader:{role:"reader",provider:"fixture"}}});
   createAgentFlowLifecycleRun(store,{id:"ticket",workflow});
@@ -412,6 +412,7 @@ test("handoff delivers declared evidence once and keeps recipient read only",asy
   });
   expect((await executeAgentFlowCommandPipeline(store,"ticket",workflow,undefined,providers)).status).toBe("completed");
   expect(seen).toEqual([["patch.md"],[]]);
+  expect(store.getRun("ticket")!.context.handoffs).toEqual({});
 });
 
 for (const lost of [true, false, "lookup"] as const) test("live integration binds approval and executes once, lost receipt=" + lost, async()=>{

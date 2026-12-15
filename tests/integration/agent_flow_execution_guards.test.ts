@@ -44,7 +44,7 @@ test("an isolated provider cannot change or become native at a non-live approval
   const configure = (setting: string, program = "isolated.cjs") => write("installer.yml", { version: 1, targets,
     integration_targets: { isolated: { driver: "isolated", program: file(program), settings: { setting } } }
   });
-  const repository = { version: 1, providers, integrations: { writer: "isolated" } };
+  const repository = { version: 1, providers, integrations: { writer: "isolated", unrelated: "uninstalled" } };
   configure("original");
   write(".agent-flow.yml", repository);
   fs.writeFileSync(file("isolated.cjs"), '#!/usr/bin/env node\nprocess.stdin.resume();console.log(JSON.stringify({outputs:{"plan.md":"plan"}}));',{mode:0o700});
@@ -77,7 +77,8 @@ function delivery(evidence: string, mode = "deny", program = "cat >> trace; echo
     { id: "consent", type: "approval", reviewer: "human", artifacts: [evidence], on_approve: "send" },
     { id: "send", type: "external_action", integration: "send", artifacts: [evidence], approval: "consent", output: "sent.json", overwrite,
       ...(repeat ? { then: "consent" } : {}) }
-  ], { policies: { sensitive_inputs: mode }, ...(repeat ? { style: "recovery_pipeline", limits: { max_recovery_cycles: 2 } } : {}) }));
+  ], { policies: { sensitive_inputs: mode }, ...(repeat ? { style: "recovery_pipeline", limits: { max_recovery_cycles: 2, max_step_attempts: { send: 2 } } }
+    : { limits: { max_step_attempts: { send: 1 } } }) }));
   return cli("run", "flow.yml", "--id", id, "--live", "--config", file("installer.yml"));
 }
 
@@ -236,6 +237,9 @@ test("plain resume restores an installer override to reconcile without resending
   const requests = fs.readFileSync(file("trace"), "utf8").trim().split("\n").map(line => JSON.parse(line));
   expect(requests.map(r => r.mode)).toEqual(["execute", "reconcile", "reconcile", "reconcile"]);
   expect(requests.every(r => r.idempotencyKey === original)).toBe(true);
+  const attempts = store.listSteps(id).filter(step => step.stepId === "send");
+  expect(attempts.map(step => step.input)).toEqual([{ type: "external_action" },
+    ...Array(3).fill({ type: "external_action", receiptRecovery: true })]);
   expect(JSON.parse(store.readArtifact(id, "sent.json").content.toString())).toEqual({ id: "ok", verified: true });
 });
 
@@ -339,3 +343,173 @@ for (const action of ["cancel", "pause"] as const) {
     expect(store.recentReceipts(id)[0]?.status).toBe("uncertain");
   });
 }
+
+test("offline workflows ignore unselected integration aliases while live runs and config validate check them", async () => {
+  write(".agent-flow.yml", { version: 1, integrations: { publish: "uninstalled" } });
+  write("offline.yml", definition([done]));
+  const result = await cli("run", "offline.yml", "--id", id);
+  expect(result.code, result.output).toBe(0);
+  expect((await cli("config", "validate")).output).toContain("Unknown integration target");
+  expect((await cli("run", "offline.yml", "--live", "--id", "live")).output).toContain("Unknown integration target");
+});
+
+test("a command return_to cannot hide an unsupported sibling from execution preflight", async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "before", type: "command", command: "echo ran > trace", return_to: "complete" },
+    { id: "split", type: "parallel", strategy: "fail_fast", steps: [{ id: "worker", type: "command", command: "true" }] }
+  ])));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  expect(simulateAgentFlowWorkflow(workflow, {}).executionBlockers?.[0]).toContain("split");
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  await expect(executeAgentFlowCommandPipeline(store, id, workflow)).rejects.toMatchObject({ code: "AGENT_FLOW_EXECUTION_UNSUPPORTED" });
+  expect(fs.existsSync(file("trace"))).toBe(false);
+});
+
+const reviewer = { provider: "fixture", role: "reviewer", resume: false,
+  authority: { can_approve: true, can_request_changes: true, can_modify_files: false } };
+const author = { provider: "fixture", role: "author" };
+
+test("an approval cannot replace handoff evidence even with overwrite enabled", async () => {
+  const handoff = { id: "pass", type: "handoff", from: "author", to: "reader", artifacts: ["audit.json"] };
+  const options = { style: "collaborative", collaboration: { enabled: true }, sessions: { author, reader: reviewer } };
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    handoff, { id: "gate", type: "approval", reviewer: "reader", artifacts: ["plan.md"], output: "audit.json", overwrite: true }
+  ], options)));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  for (const name of ["plan.md", "audit.json"]) store.writeArtifact({ id: name, runId: id, path: name, kind: "fixture",
+    content: "{}", contentType: "application/json" });
+  let calls = 0;
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", () => {
+    calls++;
+    return { outputs: { "audit.json": JSON.stringify({ status: "approved", decision: "OK" }) } };
+  });
+  const result = await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers);
+  expect(calls).toBe(0);
+  expect(result).toMatchObject({ status: "paused", message: expect.stringContaining("must not overwrite evidence") });
+  expect(store.readArtifact(id, "audit.json").content.toString()).toBe("{}");
+});
+
+test("a handoff cannot use whitespace to target its own session", () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "pass", type: "handoff", from: "author", to: " author ", artifacts: ["audit.json"] }
+  ], { style: "collaborative", collaboration: { enabled: true }, sessions: { author } })));
+  expect(validateAgentFlowWorkflow(workflow).errors.some(e => e.code === "workflow.handoff.invalid")).toBe(true);
+});
+
+test("pausing between loop iterations cannot replay a consumed failed command or reset the wait", async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "repeat", type: "loop", max_iterations: 2, every_seconds: 0.5, body: [
+      { id: "work", type: "command", command: "echo ran >> trace; exit 1", on_failure: { then: "continue", allowed: true } }
+    ] }, done
+  ])));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  const running = executeAgentFlowCommandPipeline(store, id, workflow);
+  for (let i = 0; i < 200 && store.latestStepRecoveryState(id, "work")?.status !== "failed"; i++) await Bun.sleep(10);
+  await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "pause" });
+  expect((await running).status).toBe("paused");
+  const frame = store.latestStepRecoveryState(id, "repeat")!.output as { wakeAt: number };
+  store.close();
+  store = await openAgentFlowRunState({ cwd });
+  const result = await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "resume" });
+  expect(result.status).toBe("completed");
+  expect(fs.readFileSync(file("trace"), "utf8")).toBe("ran\nran\n");
+  expect(frame.wakeAt).toBeGreaterThan(0);
+  expect(Date.now()).toBeGreaterThanOrEqual(frame.wakeAt);
+});
+
+function reviewCycle(rejection: string) {
+  return parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "reviews", type: "parallel", strategy: "fail_fast", steps: ["left", "right"].map(name => ({
+      id: name, type: "review", reviewer: name, subject: "author", artifacts: ["patch.md"], outputs: [name + ".json"]
+    })) },
+    { id: "gate", type: "approval", reviewer: "human", artifacts: ["patch.md"], on_approve: "complete", on_reject: rejection },
+    { id: "revise", type: "command", command: "echo revised >> trace", then: "reviews" }
+  ], { style: "collaborative", collaboration: { enabled: true, max_review_cycles: 1, on_disagreement: { strategy: "ask_user" } },
+    sessions: { author, left: reviewer, right: reviewer } })));
+}
+
+for (const target of ["continue", "ignore"]) test("parallel rejection via " + target + " invokes the disagreement policy", async () => {
+  const workflow = reviewCycle(target);
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  store.writeArtifact({ id: "patch", runId: id, path: "patch.md", kind: "fixture", contentType: "text/plain", content: "diff" });
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", request => ({
+    outputs: { [request.outputs[0]!]: JSON.stringify({ status: "approved", findings: [] }) }
+  }));
+  expect((await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers)).status).toBe("paused");
+  const result = await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "reject", reason: "Revise" },
+    { sessionProviders: providers });
+  expect(result.snapshot.waiting).toMatchObject({ kind: "disagreement", stepId: "reviews" });
+  expect(fs.readFileSync(file("trace"), "utf8")).toBe("revised\n");
+});
+
+for (const outcome of ["cancel", "fail"]) test("stale recovery honors a committed parallel " + outcome, async () => {
+  const workflow = reviewCycle("revise");
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  store.writeArtifact({ id: "patch", runId: id, path: "patch.md", kind: "fixture", contentType: "text/plain", content: "diff" });
+  store.acquireRunLock(id, "run", { ttlMs: 60_000 });
+  store.transitionRunWithEvent(id, { status: "running", allowedFrom: ["pending"], event: { type: "run.started" } });
+  store.updateRun(id, { currentStepId: "reviews", context: { ...store.getRun(id)!.context,
+    executionRouting: { stepAttemptLimits: {}, visits: { reviews: 1 }, recoveryCycles: {}, recoveryInvocations: {},
+      disagreementEpisodes: {}, disagreementRounds: {}, attempts: { reviews: 2 } } } });
+  const output = { attempt: 2, outcome };
+  store.upsertStep({ runId: id, stepId: "reviews", attempt: 2, status: "completed", output });
+  store.appendRunEvent(id, { type: "step.completed", stepId: "reviews", payload: output });
+  store.close();
+  store = await openAgentFlowRunState({ cwd });
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", () => { throw new Error("unexpected review"); });
+  const result = await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers);
+  expect(result.status).toBe(outcome === "cancel" ? "cancelled" : "failed");
+  expect(store.listApprovals(id)).toHaveLength(0);
+});
+
+test("inspect resolves relative installer config from the invocation subdirectory", async () => {
+  expect((await delivery("message.md")).code).toBe(3);
+  fs.mkdirSync(file("sub"));
+  fs.renameSync(file("installer.yml"), file("sub/installer.yml"));
+  const child = Bun.spawn([process.execPath, path.resolve(import.meta.dir, "../../src/cli/index.ts"),
+    "inspect", "--port", "0", "--actions", "--config", "installer.yml"], { cwd: file("sub"), stdout: "pipe", stderr: "pipe" });
+  try {
+    let output = "";
+    for await (const chunk of child.stdout) {
+      output += Buffer.from(chunk).toString();
+      if (output.includes("#token=") && output.endsWith("\n")) break;
+    }
+    const ui = new URL(output.trim().split("\n").at(-1)!);
+    const headers = { "x-agent-flow-token": new URLSearchParams(ui.hash.slice(1)).get("token")!,
+      "x-agent-flow-run-id": id, "content-type": "application/json" };
+    const response = await fetch(ui.origin + "/api/run/actions", { method: "POST", headers,
+      body: JSON.stringify({ action: "provide_input", answer: "hello", guard: snapshot().guard }) });
+    expect(response.status, await response.text()).toBe(200);
+    expect(snapshot().waiting?.stepId).toBe("consent");
+  } finally {
+    child.kill();
+    await child.exited;
+  }
+});
+
+test("receipt recovery preserves the budget for the next approval and still limits new sends", async () => {
+  const program = `exec node -e '
+    const fs = require("node:fs");
+    const request = JSON.parse(fs.readFileSync(0, "utf8"));
+    fs.appendFileSync("trace", request.mode + "\\n");
+    if (!fs.existsSync("first")) {
+      fs.writeFileSync("first", request.idempotencyKey);
+      process.exit(1);
+    }
+    const idempotencyKey = request.mode === "reconcile" ? fs.readFileSync("first", "utf8") : undefined;
+    console.log(JSON.stringify({ id: "sent", verified: true, idempotencyKey }));
+  '`;
+  expect((await delivery("message.md", "deny", program, true, true)).code).toBe(3);
+  const runtime = { config: { configPath: file("installer.yml") } };
+  const act = (action: "approve" | "resume") => executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action }, runtime);
+  await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "provide_input", answer: "hello" }, runtime);
+  expect((await act("approve")).status).toBe("paused");
+  expect((await act("resume")).snapshot.waiting?.stepId).toBe("consent");
+  expect((await act("approve")).snapshot.waiting?.stepId).toBe("consent");
+  await act("approve");
+  expect(fs.readFileSync(file("trace"), "utf8")).toBe("execute\nreconcile\nexecute\n");
+  expect(store.listFailures(id).some(failure => failure.classification === "step_attempt_limit")).toBe(true);
+});

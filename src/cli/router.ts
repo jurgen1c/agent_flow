@@ -121,7 +121,7 @@ async function inspectRuns(args: string[], streams: AgentFlowCliStreams, options
     else if (flag === "--port" && port === undefined && /^\d+$/.test(args[i+1] ?? "") && Number(args[i+1]) <= 65535) {
       port = Number(args[++i]);
     } else if (flag === "--config" && !configPath && args[i+1] && !args[i+1].startsWith("--")) {
-      configPath = args[++i];
+      configPath = path.resolve(options.cwd ?? process.cwd(), args[++i]!);
     } else {
       streams.stderr.write(inspectionUsage + "\n");
       return 1;
@@ -572,6 +572,7 @@ async function runLifecycleCommand(
         homeDir: options.homeDir,
         ...(runArgs.configPath === undefined ? {} : { configPath: runArgs.configPath }),
         overrides: providerOverrides,
+        allIntegrations: existingRun ? existingRun.context.livePin !== undefined : runArgs.live,
         aliases: requiredProviders.filter((provider) => provider !== "fixture" && provider !== "codex")
       });
       const configuredValidations = registeredWorkflows.map((registeredWorkflow) => ({

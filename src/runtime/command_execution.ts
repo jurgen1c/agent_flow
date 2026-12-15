@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { checkBoundaries, describeAction, executeExternal, UncertainDelivery } from "./integrations";
+import { checkBoundaries, describeAction, executeExternal, externalOperation, UncertainDelivery } from "./integrations";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { isDeepStrictEqual } from "node:util";
@@ -926,7 +926,7 @@ async function runAgentFlowCommandPipeline(
         const deadline = enclosingDeadline(store, runId, parent, progress.startedAt);
         if (stepIndex >= currentSteps.length || Date.now() >= deadline) {
           const route = await advanceLoop(store, runId, workflow, completedSteps, parent, currentSteps,
-            stepLocations, routingBudget, frame.attempt, progress.iteration, progress.startedAt, deadline);
+            stepLocations, routingBudget, frame.attempt, progress.iteration, progress.startedAt, deadline, progress.wakeAt);
           if ("result" in route) return route.result;
           currentSteps = route.steps;
           stepIndex = route.nextIndex;
@@ -1108,17 +1108,22 @@ async function runAgentFlowCommandPipeline(
       }
     }
     if (stepType === "parallel" || stepType === "handoff" || stepType === "external_action") {
-      const attempt = allocateStepAttempt(routingBudget, stepId);
+      const operation = stepType === "external_action" ? externalOperation(store, runId, step) : undefined;
+      const recovering = !!operation?.existing;
+      const attempt = stepType === "external_action"
+        ? allocateExternalAttempt(store, runId, routingBudget, stepId, recovering)
+        : allocateStepAttempt(routingBudget, stepId);
       if (!attempt) return stepAttemptLimitResult(store, runId, completedSteps, stepId, routingBudget);
       const record = { runId, stepId, attempt };
       let group: Awaited<ReturnType<typeof prepareReviewGroup>> | undefined;
       try {
         store.updateRun(runId, { currentStepId: stepId, error: null });
-        store.upsertStep({ ...record, status: "running", input: { type: stepType } });
-        store.appendRunEvent(runId, { type: "step.started", stepId, payload: { attempt, type: stepType } });
+        const input = { type: stepType, ...(recovering ? { receiptRecovery: true } : {}) };
+        store.upsertStep({ ...record, status: "running", input });
+        store.appendRunEvent(runId, { type: "step.started", stepId, payload: { attempt, ...input } });
         let result: AgentFlowRunStateValue = null;
         const delivery = stepType === "external_action"
-          ? await executeExternal(store, runId, step, sessionProviders)
+          ? await executeExternal(store, runId, step, sessionProviders, operation)
           : undefined;
         if (delivery) result = delivery.result;
         if (stepType === "parallel") {
@@ -1140,9 +1145,11 @@ async function runAgentFlowCommandPipeline(
           if (stepType === "handoff") {
             const context = store.getRun(runId)!.context;
             const handoffs = mapping(context.handoffs) ?? {};
-            const to = String(step.to);
+            const from = normalizedTarget(step.from);
+            const to = normalizedTarget(step.to);
+            if (!from || !to || from === to) throw new Error("Handoffs require distinct sessions.");
             if (Object.hasOwn(handoffs, to)) throw new Error("Recipient has an unconsumed handoff.");
-            result = { from: String(step.from), to, evidence: (step.artifacts as string[]).map(path =>
+            result = { from, to, evidence: (step.artifacts as string[]).map(path =>
               ({ path, checksum: store.readArtifact(runId, path).artifact.checksum })) };
             store.updateRun(runId, { context: { ...context, handoffs: { ...handoffs, [to]: result } as AgentFlowRunStateValue } });
           }
@@ -2009,7 +2016,8 @@ function startLoopIteration(
 async function advanceLoop(
   store: AgentFlowRunStateStore, runId: string, workflow: AgentFlowWorkflow, completed: string[],
   parent: RuntimeStepLocation, body: AgentFlowWorkflowStep[], locations: Map<string, RuntimeStepLocation>,
-  budget: SuccessfulRoutingBudget, attempt: number, iteration: number, startedAt: number, deadline: number
+  budget: SuccessfulRoutingBudget, attempt: number, iteration: number, startedAt: number, deadline: number,
+  wakeAt?: unknown
 ): Promise<SuccessfulRoute> {
   const step = parent.steps[parent.index]!;
   const stepId = requiredStepId(step);
@@ -2028,10 +2036,13 @@ async function advanceLoop(
   if (stopped) return { result: stopped };
   const timeout = () => fail(`Loop ${stepId} exceeded its duration bound.`, true);
   if (Date.now() >= deadline) return timeout();
+  if (wakeAt !== undefined && (typeof wakeAt !== "number" || !Number.isFinite(wakeAt))) {
+    throw new AgentFlowRunStateError(`Invalid loop wake time for ${stepId}.`, "AGENT_FLOW_RESUME_STATE");
+  }
   const last = iteration >= Number(step.max_iterations ?? Infinity);
   let done: boolean;
   try {
-    done = step.until === undefined ? last : evaluateAgentFlowCondition(store, runId, String(step.until));
+    done = wakeAt === undefined && (step.until === undefined ? last : evaluateAgentFlowCondition(store, runId, String(step.until)));
   } catch (error) {
     return fail(redactAgentFlowSensitiveText(error instanceof Error ? error.message : String(error)), false);
   }
@@ -2046,7 +2057,16 @@ async function advanceLoop(
     return routeAfterSuccessfulStep(store, runId, completed, stepId, step, parent.steps, parent.index, locations, budget);
   }
   if (last) return fail(`Loop ${stepId} reached max_iterations without satisfying until.`, true);
-  const wake = Math.min(deadline, Date.now() + Number(step.every_seconds ?? 0) * 1000);
+  const interval = Number(step.every_seconds ?? 0) * 1000;
+  const wake = Math.min(deadline, wakeAt ?? Date.now() + interval);
+  if (wakeAt === undefined && interval > 0) {
+    // The body is consumed even when its last command failed with an allowed continuation.
+    store.withRunStateTransaction(runId, () => {
+      store.upsertStep({ runId, stepId, attempt, status: "running", input: { type: "loop" },
+        output: { attempt, iteration, startedAt, wakeAt: wake } });
+      checkpointExecutionRouting(store, runId, budget, stepId);
+    });
+  }
   while (Date.now() < wake) {
     await new Promise((resolve) => setTimeout(resolve, Math.min(200, wake - Date.now())));
     const interruption = store.runLockInterruption();
@@ -6946,7 +6966,7 @@ function routeRecoveredCompletedStep(
           ? normalizedTarget(step.on_reject) ?? "cancel"
           : approvalStatus === "cancelled" ? normalizedTarget(step.on_cancel) ?? "cancel" : undefined
       : manualGateOutcomeTarget(step, outcome);
-  } else if (stepType === "review") {
+  } else if (isReviewBoundary(step)) {
     const outcome = normalizedTarget(output?.outcome);
     selectedTarget = outcome === "fail" || outcome === "cancel" ? outcome : undefined;
   }
@@ -7121,7 +7141,9 @@ function successfulTransitionFailure(
     && budget.maxReviewCycles !== undefined
     && (budget.attempts.get(target) ?? 0) >= budget.maxReviewCycles;
   const attemptLimit = budget.stepAttemptLimits.get(target);
-  if (!entersDisagreement && attemptLimit !== undefined && (budget.attempts.get(target) ?? 0) + 1 > attemptLimit) {
+  // External dispatch budgets require the latest approval and its durable receipt at step entry.
+  if (!entersDisagreement && attemptLimit !== undefined && (budget.attempts.get(target) ?? 0) + 1 > attemptLimit
+      && !budget.terminalEffects.workflow.steps.some(step => step.id === target && step.type === "external_action")) {
     return finishRoutingFailure(store, runId, completedSteps, stepId, target, {
       exitCode: null,
       timedOut: false,
@@ -7316,6 +7338,18 @@ function collectRuntimeStepLocations(
   });
 
   return locations;
+}
+
+// Keep immutable attempt history, but only charge attempts that could dispatch a new effect.
+function allocateExternalAttempt(
+  store: AgentFlowRunStateStore, runId: string, budget: SuccessfulRoutingBudget, stepId: string, recovering: boolean
+): number | undefined {
+  const previous = budget.attempts.get(stepId) ?? 0;
+  const limit = budget.stepAttemptLimits.get(stepId);
+  if (!recovering && limit !== undefined && previous >= limit
+      && previous - store.receiptRecoveryCount(runId, stepId) >= limit) return undefined;
+  budget.attempts.set(stepId, previous + 1);
+  return previous + 1;
 }
 
 function allocateStepAttempt(budget: SuccessfulRoutingBudget, stepId: string): number | undefined {

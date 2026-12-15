@@ -1004,15 +1004,6 @@ async function prepareSessionStep(
         `${label} ${stepId} inputs`
       )
     : normalizedArtifactPaths(rawInputs, `${label} ${stepId} artifacts`));
-  if (kind === "approval") {
-    const evidenceCollision = outputPaths.find((outputPath) => inputPaths.includes(outputPath));
-    if (evidenceCollision !== undefined) {
-      throw new AgentFlowSessionRequestError(
-        `Approval output must not overwrite evidence artifact ${evidenceCollision}.`,
-        "AGENT_FLOW_SESSION_OUTPUT_COLLISION"
-      );
-    }
-  }
   if (inputPaths.length > MAX_AGENT_FLOW_SESSION_INPUTS) {
     throw new AgentFlowSessionRequestError(
       `${label} ${stepId} declares ${inputPaths.length} inputs; at most ${MAX_AGENT_FLOW_SESSION_INPUTS} are allowed.`,
@@ -1029,6 +1020,15 @@ async function prepareSessionStep(
       if (!inputPaths.includes(item.path)) inputPaths.push(item.path);
     }
     if (inputPaths.length > MAX_AGENT_FLOW_SESSION_INPUTS) throw new AgentFlowSessionRequestError("Too many handoff inputs.");
+  }
+  if (kind === "approval") {
+    const evidenceCollision = outputPaths.find((outputPath) => inputPaths.includes(outputPath));
+    if (evidenceCollision !== undefined) {
+      throw new AgentFlowSessionRequestError(
+        `Approval output must not overwrite evidence artifact ${evidenceCollision}.`,
+        "AGENT_FLOW_SESSION_OUTPUT_COLLISION"
+      );
+    }
   }
   const inputs: AgentFlowSessionRequestArtifact[] = [];
   const sourceInputEvidence: Array<{ path: string; checksum: string }> = [];
@@ -2443,7 +2443,7 @@ export async function prepareReviewGroup(
   const members = (group.steps ?? group.branches) as AgentFlowWorkflowStep[];
   const handoffs = mapping(store.getRun(runId)!.context.handoffs as AgentFlowYamlValue);
   for (const member of members) {
-    const pending = mapping(handoffs?.[String(member.reviewer)]);
+    const pending = mapping(handoffs?.[String(member.reviewer).trim()]);
     if (Array.isArray(pending?.evidence) && pending.evidence.some(entry =>
         !(member.artifacts as string[]).includes(String(mapping(entry)?.path))))
       throw new Error("Parallel reviewers must share all handed-off evidence.");
