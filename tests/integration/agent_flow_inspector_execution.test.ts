@@ -419,20 +419,19 @@ for (const lost of [true, false, "lookup"] as const) test("live integration bind
     {id:"consent",type:"approval",reviewer:"human",artifacts:["message.md"],on_approve:"send",on_reject:"cancel"},
     {id:"send",type:"external_action",integration:"post",approval:"consent",artifacts:["message.md"],output:"receipt.json"}]);
   const configPath=path.join(cwd,"config.yml");
-  const program=path.join(cwd,"fake");
-  fs.writeFileSync(program,'#!/bin/sh\ncat >> trace\necho \'{"id":"1","verified":true}\'\n',{mode:0o700});
-  if(lost) fs.writeFileSync(program, `#!/bin/sh
-read -r line
-printf '%s\\n' "$line" >> trace
-case "$line" in *reconcile*) echo '{"id":"1","verified":true}' ;; *) exit 1 ;; esac
-`);
+  const program = path.join(cwd, "fake.cjs");
   const lookup = path.join(cwd, "lookup.cjs");
-  if (lost === "lookup") fs.writeFileSync(lookup, `#!/usr/bin/env node
+  const adapter = `#!/usr/bin/env node
 const fs = require("node:fs");
 const request = JSON.parse(fs.readFileSync(0, "utf8"));
 fs.appendFileSync("trace", JSON.stringify(request) + "\\n");
-console.log(JSON.stringify({ id: "1", verified: true, idempotencyKey: request.idempotencyKey }));
-`, { mode: 0o700 });
+if (request.mode === "execute" && ${!!lost}) process.exit(1);
+if (request.mode === "reconcile" && ${lost === "lookup"} && !__filename.endsWith("lookup.cjs")) process.exit(1);
+console.log(JSON.stringify({ id: "1", verified: true,
+  idempotencyKey: request.mode === "reconcile" ? request.idempotencyKey : undefined }));
+`;
+  fs.writeFileSync(program, adapter, { mode: 0o700 });
+  if (lost === "lookup") fs.writeFileSync(lookup, adapter, { mode: 0o700 });
   const settings = { channel: "team", fields: JSON.stringify({ priority: { id: "3" } }), literal: "{{ inputs.unknown }}" };
   fs.writeFileSync(configPath,JSON.stringify({version:1,integration_targets:{fake:{
     driver:"program", program, settings, ...(lost === "lookup" ? { reconcile_program: lookup } : {})
@@ -456,7 +455,9 @@ console.log(JSON.stringify({ id: "1", verified: true, idempotencyKey: request.id
     store.close();
     store=await openAgentFlowRunState({cwd});
     result=await executeAgentFlowRunAction(store,"ticket",{action:"resume",guard:snapshot().guard},runtime);
-    expect(trace().map(line=>JSON.parse(line).mode)).toEqual(["execute","reconcile"]);
+    const requests = trace().map(line => JSON.parse(line));
+    expect(requests.map(r => r.mode)).toEqual(["execute", "reconcile"]);
+    expect(requests[1].idempotencyKey).toBe(requests[0].idempotencyKey);
   }
   expect(result).toMatchObject({status:"completed"});
   expect(JSON.parse(store.readArtifact("ticket", "receipt.json").content.toString())).toEqual({ id: "1", verified: true });

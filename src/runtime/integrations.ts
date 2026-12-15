@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import type { AgentFlowRunStateStore, AgentFlowRunStateValue } from "./run_state";
+import type { AgentFlowRunStateStore, AgentFlowRunStateValue, WriteAgentFlowArtifactInput } from "./run_state";
 import type { AgentFlowWorkflow, AgentFlowWorkflowStep } from "./workflow";
 import type { AgentFlowSessionProviderRegistry, AgentFlowSessionProviderAdapter } from "./session_request";
 import { redactAgentFlowSensitiveText } from "./failure_payload";
@@ -277,7 +277,7 @@ function proposal(
   const inputs = (step.artifacts as string[]).map((path) => {
     const { artifact, content } = store.readArtifact(runId, path, { maxBytes: 2_097_152 });
     if ((total += content.byteLength) > 4_194_304) throw new Error("External action input limit exceeded.");
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(content);
+    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(content);
     const secured = secureAgentFlowTextInput(workflow, "External action evidence", text, artifact.declaredPath, artifact.contentType);
     if (!artifact.checksum || secured.redacted || secured.value !== text || redactAgentFlowSensitiveText(text) !== text)
       throw new Error("Unsafe or unverified action evidence.");
@@ -318,12 +318,31 @@ export function describeAction(
 }
 
 export class UncertainDelivery extends Error {}
+
+function receiptDestination(
+  store: AgentFlowRunStateStore, runId: string, step: AgentFlowWorkflowStep, replayingCompleted = false
+) {
+  if (typeof step.output !== "string") return undefined;
+  const receiptId = "receipt:" + step.id;
+  const owner = store.getArtifact(runId, step.output);
+  const backing = store.getArtifactBackingSnapshot(runId, step.output);
+  const occupied = owner
+    ? owner.id !== receiptId || owner.producerStepId !== step.id || owner.kind !== "action_receipt" ||
+      (!replayingCompleted && step.overwrite !== true) || (backing.exists && owner.checksum !== backing.checksum)
+    : backing.exists || store.getArtifactById(runId, receiptId) !== null;
+  if (occupied) {
+    throw new UncertainDelivery("Receipt destination is already occupied. No receipt was written.");
+  }
+  // Pin both ownership and bytes until publication, including an initially empty destination.
+  return { artifact: owner, backingExists: backing.exists, backingChecksum: backing.checksum };
+}
+
 export async function executeExternal(
   store: AgentFlowRunStateStore,
   runId: string,
   step: AgentFlowWorkflowStep,
   registry: AgentFlowSessionProviderRegistry
-): Promise<AgentFlowRunStateValue> {
+): Promise<{ result: AgentFlowRunStateValue; destination: WriteAgentFlowArtifactInput["requiredCurrentArtifact"] }> {
   const { target, inputs, digest, summary, token } = proposal(store, runId, step, registry);
   const approvals = store.listApprovals(runId);
   if (target.driver === "github.merge") {
@@ -338,11 +357,19 @@ export async function executeExternal(
   const gate = approvals.filter((a) => a.stepId === step.approval).at(-1);
   if (gate?.status !== "approved" || gate.requestedBy !== "human" || !String(gate.context.message).endsWith(summary))
     throw new Error("No matching human approval for this exact operation.");
-  const key = "external:" + hash([step.id, gate.id]);
   if (latestStaleApprovalStepIds(store, runId).length)
     throw new Error("Refresh stale approvals before external actions.");
-  const existing = store.receipt(runId, key);
-  if (existing?.status === "completed") return JSON.parse(existing.result!);
+
+  // The proposal is shared by related gates. Only the dispatching approval identifies a send.
+  // Older in-flight deliveries used the proposal digest itself, so keep their original lookup key.
+  const approvalKey = hash([step.id, gate.id]);
+  const legacyKey = "external:" + approvalKey;
+  const legacy = store.receipt(runId, legacyKey);
+  const key = legacy ? legacyKey : "external:v2:" + approvalKey;
+  const existing = legacy ?? store.receipt(runId, key);
+  const operationKey = legacy ? digest : hash([digest, gate.id]);
+  let destination = existing ? receiptDestination(store, runId, step, existing.status === "completed") : undefined;
+  if (existing?.status === "completed") return { result: JSON.parse(existing.result!), destination };
   const controller = new AbortController();
   const stop = () => store.runLockInterruption() || store.getRun(runId)?.status !== "running";
   if (stop()) throw new Error("Executor stopped.");
@@ -355,18 +382,7 @@ export async function executeExternal(
       proposal(store, runId, step, registry).digest !== digest
     )
       throw new Error("Delivery interrupted or evidence changed.");
-    // Check at the dispatch boundary, after any network preflight and before the first write.
-    if (typeof step.output === "string") {
-      const receiptId = "receipt:" + step.id;
-      const owner = store.getArtifact(runId, step.output);
-      const registered = store.getArtifactById(runId, receiptId);
-      const backing = store.getArtifactBackingSnapshot(runId, step.output);
-      if ((registered && registered.declaredPath !== step.output)
-          || (owner && (owner.id !== receiptId || owner.producerStepId !== step.id || owner.kind !== "action_receipt"))
-          || ((owner || backing.exists) && step.overwrite !== true)) {
-        throw new Error("Receipt destination is already occupied.");
-      }
-    }
+    destination = receiptDestination(store, runId, step);
     store.beginReceipt(runId, key, String(step.id));
     dispatched = true;
   };
@@ -377,7 +393,7 @@ export async function executeExternal(
     const result = await deliver({
       target,
       inputs,
-      digest,
+      digest: operationKey,
       token,
       root: store.repoRoot,
       signal: AbortSignal.any([controller.signal, AbortSignal.timeout(600_000)]),
@@ -388,8 +404,9 @@ export async function executeExternal(
     const json = JSON.stringify(result);
     if (redactAgentFlowSensitiveText(json) !== json) throw new Error("Sensitive receipt.");
     store.finishReceipt(runId, key, "completed", json);
-    return result;
-  } catch {
+    return { result, destination };
+  } catch (error) {
+    if (error instanceof UncertainDelivery) throw error;
     if (!dispatched)
       throw new UncertainDelivery(
         "Preflight did not pass. No dispatch attempted. Recheck configuration, revision and required reviews before resuming."

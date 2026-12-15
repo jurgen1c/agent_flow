@@ -131,7 +131,7 @@ test("environment checks bind the source and report to the configured repository
         return deliver({
           target: { driver: "program", settings, program, reconcile_program: program },
           root, digest, signal: new AbortController().signal, reconcile,
-          inputs: [{ path: "release.json", text: JSON.stringify(source), checksum: "test" }]
+          inputs: [{ path: "release.json", text: (reconcile ? "\uFEFF" : "") + JSON.stringify(source), checksum: "test" }]
         });
       };
       const source = { sha, repository };

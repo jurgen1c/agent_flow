@@ -1117,7 +1117,10 @@ async function runAgentFlowCommandPipeline(
         store.upsertStep({ ...record, status: "running", input: { type: stepType } });
         store.appendRunEvent(runId, { type: "step.started", stepId, payload: { attempt, type: stepType } });
         let result: AgentFlowRunStateValue = null;
-        if (stepType === "external_action") result = await executeExternal(store,runId,step,sessionProviders);
+        const delivery = stepType === "external_action"
+          ? await executeExternal(store, runId, step, sessionProviders)
+          : undefined;
+        if (delivery) result = delivery.result;
         if (stepType === "parallel") {
           const members = (step.steps ?? step.branches) as AgentFlowWorkflowStep[];
           for (const member of members) {
@@ -1129,9 +1132,10 @@ async function runAgentFlowCommandPipeline(
         }
         store.withRunFinalizationTransaction(runId, () => {
           if (group) result = group.publish();
-          if (stepType === "external_action" && typeof step.output === "string") {
+          if (delivery && typeof step.output === "string") {
             store.writeArtifact({ id: "receipt:" + stepId, runId, stepId, path: step.output, kind: "action_receipt",
-              contentType: "application/json", content: JSON.stringify(result), requiredRunStatus: "running", overwrite: step.overwrite === true });
+              contentType: "application/json", content: JSON.stringify(result), requiredRunStatus: "running",
+              requiredCurrentArtifact: delivery.destination, overwrite: step.overwrite === true });
           }
           if (stepType === "handoff") {
             const context = store.getRun(runId)!.context;
@@ -1168,7 +1172,11 @@ async function runAgentFlowCommandPipeline(
         const message = redactAgentFlowSensitiveText(error instanceof Error ? error.message : String(error));
         store.upsertStep({ ...record, status: "failed", error: message });
         store.appendRunEvent(runId, { type: "step.failed", stepId, payload: { attempt, message } });
-        return finishFailure(store, runId, completedSteps, stepId, { exitCode: null, timedOut: false, message }, error instanceof UncertainDelivery ? "paused" : "failed", routingBudget.terminalEffects);
+        // A confirmed delivery can publish its stored result after the operator resolves a collision.
+        const receiptConflict = stepType === "external_action" && error instanceof AgentFlowRunStateError &&
+          (error.code === "AGENT_FLOW_ARTIFACT_STALE" || error.code === "AGENT_FLOW_ARTIFACT_COLLISION");
+        return finishFailure(store, runId, completedSteps, stepId, { exitCode: null, timedOut: false, message },
+          error instanceof UncertainDelivery || receiptConflict ? "paused" : "failed", routingBudget.terminalEffects);
       }
       completedSteps.push(stepId);
       const routed = routeAfterSuccessfulStep(store, runId, completedSteps, stepId, step, currentSteps, stepIndex, stepLocations, routingBudget);

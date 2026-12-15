@@ -57,7 +57,12 @@ approved bytes must match the delivered bytes.
 
 Use a separate receipt path for each action. If a workflow revisits an action,
 an existing receipt blocks another dispatch unless the same action owns the
-receipt and declares `overwrite: true`. Each dispatch still needs approval.
+receipt and declares `overwrite: true`. An unregistered file or a modified
+receipt blocks dispatch even with that setting. Each fresh approval gets a
+new operation key, including when the evidence is unchanged. Recovery uses
+the original operation key. If a file appears or changes during dispatch,
+Agent Flow pauses before overwriting it. After resolving the conflict,
+resume to publish the confirmed receipt without sending the action again.
 
 Live runs reject fixtures, pass-through native models, unrestricted command
 and MCP steps, child workflows, transforms and notification rules.
@@ -112,9 +117,11 @@ credentials, agents, sockets, registries and unintended network destinations.
   checkout must remain clean. Worktrees remain available for inspection.
   Use `git worktree list` to locate them and remove them after review.
 - **Program** receives `{mode, idempotencyKey, inputs, settings}`. Inputs
-  contain `path`, `checksum`, and UTF-8 `text`. Execute exactly one approved
-  effect in `execute` mode. In `reconcile` mode only look up its outcome.
-  Return `{"id":"remote-id","verified":true}` plus evidence. The publication
+  contain `path`, `checksum`, and UTF-8 `text`, preserving any leading byte
+  order mark. In `execute` mode, perform the approved effect once and save
+  its key with the outcome. Return `{"id":"remote-id","verified":true}`
+  plus evidence. In `reconcile` mode, only look up the saved outcome and
+  include its original `idempotencyKey` in the verified response. The publication
   adapter must push the checked commit to the configured branch without force,
   read back the remote ref and return its exact `sha`. A signoff or reviewer
   request needs its own approval and program.
@@ -137,8 +144,10 @@ For a plain resume, pass the same installer configuration used at launch,
 for example `agent-flow resume release-01 --config /path/to/config.yml`.
 Programs receive `reconcile`, and Calendar looks up the deterministic event ID.
 For other services configure a read-only `reconcile_program` before starting.
-Return a verified receipt including the original `idempotencyKey`. Agent Flow
-checks that key against the approved operation and removes it before storing
+Both the original program and a separate `reconcile_program` must return
+the `idempotencyKey` from the matched record. Simply echoing the request
+key would leave a stale receipt undetected. Agent Flow checks the returned
+key against the approved operation and removes it before storing
 the receipt. The other fields still go through sensitive-data checks. Without
 proof the run remains paused. Cancel and investigate at the destination if
 no safe lookup exists. Cancelling cannot undo an already dispatched effect.

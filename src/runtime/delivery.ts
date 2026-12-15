@@ -76,7 +76,8 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
   const { driver, settings: s, endpoint } = d.target;
   const key = (name: string) => required(s[name]);
   const text = d.inputs[0]!.text;
-  const data = () => JSON.parse(text);
+  // Ignore a BOM only for local JSON parsing. Programs receive the original input bytes.
+  const data = () => JSON.parse(text.startsWith("\uFEFF") ? text.slice(1) : text);
   const request = async (base: string, suffix: string, body?: unknown, method = body ? "POST" : "GET") => {
     if (body !== undefined && suffix !== "/graphql") d.beforeDispatch?.();
     const response = await (d.transport ?? fetch)((endpoint ?? base).replace(/\/$/, "") + suffix, {
@@ -109,7 +110,7 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
     const receipt = JSON.parse(raw);
     required(receipt.id);
     if (receipt.verified !== true) throw new Error("Unverified operation.");
-    if (lookup || Object.hasOwn(receipt, "idempotencyKey")) {
+    if (d.reconcile || Object.hasOwn(receipt, "idempotencyKey")) {
       if (receipt.idempotencyKey !== d.digest || !/^[a-f0-9]{64}$/.test(d.digest))
         throw new Error("Unverified receipt.");
       // The correlation key is proof for this lookup, not part of the persisted payload.
