@@ -178,6 +178,14 @@ export function validateAgentFlowWorkflow(
   const jumps = new Set(executableContexts.flatMap(c => directTargets(c.step)));
   for (const context of executableContexts) {
     const { step, type } = context;
+    if (type === "handoff") {
+      for (const field of ["output", "outputs"]) {
+        if (step[field] !== undefined) addStepIssue(errors, context, "workflow.handoff.outputs", field,
+          "Handoffs transfer existing evidence and cannot declare outputs.");
+      }
+      if (!supportedPauseOrFailPolicy(step)) addStepIssue(errors, context, "workflow.handoff.failure.unsupported", "on_failure",
+        "Handoffs support only on_failure.then set to pause or fail.");
+    }
     if (type === "handoff" && step.from && step.to && (!Array.isArray(step.artifacts) || !step.artifacts.length ||
         !step.artifacts.every(isNormalizedStaticAgentFlowArtifactPath) || nonEmptyString(step.from) === nonEmptyString(step.to)))
       addStepIssue(errors, context, "workflow.handoff.invalid", "artifacts", "Handoffs require distinct sessions and normalized artifact paths.");
@@ -189,6 +197,14 @@ export function validateAgentFlowWorkflow(
         addStepIssue(errors, context, "workflow.external.on_failure", "on_failure", "External actions use receipt recovery and cannot declare on_failure.");
       if (step.outputs !== undefined)
         addStepIssue(errors, context, "workflow.external.outputs", "outputs", "Use output for the single action receipt.");
+      if (step.staging_consent !== undefined) {
+        const consent = workflow.steps.find(candidate => candidate.id === step.staging_consent);
+        if (consent?.type !== "approval" || consent.reviewer !== "human" || consent.id === step.approval ||
+            consent.on_approve !== step.approval || JSON.stringify(consent.artifacts) !== JSON.stringify(step.artifacts)) {
+          addStepIssue(errors, context, "workflow.external.staging_consent", "staging_consent",
+            "Staging consent must be a separate human approval for the same evidence leading to the action approval.");
+        }
+      }
       const gate = workflow.steps.find(candidate => candidate.id === step.approval);
       if (context.depth !== 0 || gate?.type !== "approval" || gate.reviewer !== "human" || gate.on_approve !== step.id ||
           JSON.stringify(gate.artifacts) !== JSON.stringify(step.artifacts) ||
@@ -2743,7 +2759,7 @@ function validateParallelWriters(
   }
 }
 
-function supportedReviewFailurePolicy(step: AgentFlowWorkflowStep): boolean {
+function supportedPauseOrFailPolicy(step: AgentFlowWorkflowStep): boolean {
   const policy = step.on_failure;
   return policy === undefined || (isRecord(policy) && Object.keys(policy).length === 1 &&
     ["pause", "fail"].includes(nonEmptyString(policy.then) ?? ""));
@@ -2756,7 +2772,7 @@ function validateParallelContracts(
 ): void {
   for (const context of contexts) {
     if (context.type !== "parallel") continue;
-    if (isReviewBoundary(context.step) && !supportedReviewFailurePolicy(context.step)) {
+    if (isReviewBoundary(context.step) && !supportedPauseOrFailPolicy(context.step)) {
       addStepIssue(errors, context, "workflow.parallel.failure.unsupported", "on_failure",
         "Parallel reviews support only on_failure.then set to pause or fail.");
     }
@@ -3502,7 +3518,8 @@ export function executionBlockers(workflow: AgentFlowWorkflow): string[] {
     if (!context) continue;
     const { step, type } = context;
     if ((type === "parallel" && !executableReviewGroup(workflow, step)) ||
-        (type === "handoff" && (!Array.isArray(step.artifacts) || !step.artifacts.length ||
+        (type === "handoff" && (step.output !== undefined || step.outputs !== undefined ||
+          !supportedPauseOrFailPolicy(step) || !Array.isArray(step.artifacts) || !step.artifacts.length ||
           !step.artifacts.every(isNormalizedStaticAgentFlowArtifactPath) || nonEmptyString(step.from) === nonEmptyString(step.to)))) {
       blockers.push(`Workflow ${workflow.name} step ${id} (${type}) is simulation-only.`);
     }
@@ -4705,7 +4722,7 @@ function isPlainRecord(value: unknown): value is AgentFlowYamlMapping {
 
 export function executableReviewGroup(workflow: AgentFlowWorkflow, group: AgentFlowWorkflowStep) {
   const members = group.steps ?? group.branches;
-  if (!supportedReviewFailurePolicy(group) || group.strategy !== "fail_fast" || !Array.isArray(members) || !members.length ||
+  if (!supportedPauseOrFailPolicy(group) || group.strategy !== "fail_fast" || !Array.isArray(members) || !members.length ||
       group.body || (group.steps && group.branches)) return false;
   const reviewers = new Set<string>();
   const outputs = new Set<string>();

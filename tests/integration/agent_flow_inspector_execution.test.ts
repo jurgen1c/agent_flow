@@ -273,6 +273,8 @@ for (const target of ["later", "complete"]) test("expired enclosing loop blocks 
   expect(result.status).toBe("paused");
   await Bun.sleep(200);
   expect((await act("approve")).status).toBe("failed");
+  expect(store.listApprovals("ticket").at(-1)?.status).toBe("cancelled");
+  expect(store.latestStepRecoveryState("ticket", "gate")?.status).toBe("cancelled");
   expect(store.listFailures("ticket").some(failure => failure.classification === "loop_limit")).toBe(true);
   expect(fs.existsSync(path.join(cwd, "trace"))).toBe(false);
 });

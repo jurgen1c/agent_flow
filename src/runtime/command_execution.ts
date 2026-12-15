@@ -240,12 +240,15 @@ export async function executeAgentFlowCommandPipeline(
   beforeSuccessfulFinalization?: (resultStatus?: string) => void
 ): Promise<AgentFlowCommandPipelineResult> {
   return store.withRunLock(runId, "run", (lock) => {
-    let run = assertPersistedWorkflowIdentity(store, runId, workflow);
-    assertAncestorLoopDeadlines(store, run);
+    // Check enclosing timers before a plain resume callback can mark the run
+    // pending. The callback checks the inspector guard before identity checks.
     if (beforeRecovery) {
+      const current = store.getRun(runId);
+      if (current) assertAncestorLoopDeadlines(store, current);
       beforeRecovery();
-      run = assertPersistedWorkflowIdentity(store, runId, workflow);
     }
+    let run = assertPersistedWorkflowIdentity(store, runId, workflow);
+    if (!beforeRecovery) assertAncestorLoopDeadlines(store, run);
     ({ run, workflow, workflows } = pinnedWorkflowRegistry(store, run, workflow, workflows, sessionProviders));
     assertOrPersistConfiguredProviderBindings(store, run, workflow, sessionProviders, workflows);
     const recoveredExecution = recoverInterruptedExecution(store, lock);
@@ -1224,7 +1227,7 @@ async function runAgentFlowCommandPipeline(
             (operation && store.receipt(runId, operation.key)?.status === "completed" &&
               (error.code === "AGENT_FLOW_ARTIFACT_PATH" || error.code === "AGENT_FLOW_ARTIFACT_WRITE")));
         return finishFailure(store, runId, completedSteps, stepId, { exitCode: null, timedOut: false, message },
-          error instanceof UncertainDelivery || receiptConflict || (stepType === "parallel" && failureThen(step) === "pause")
+          error instanceof UncertainDelivery || receiptConflict || ((stepType === "parallel" || stepType === "handoff") && failureThen(step) === "pause")
             ? "paused" : "failed", routingBudget.terminalEffects);
       }
       completedSteps.push(stepId);
@@ -3163,6 +3166,33 @@ function resumeWaitingStep(
   return { ...routed, completedSteps, routingBudget: decision.routingBudget };
 }
 
+// Called inside the decision transaction. Retire the interaction without
+// accepting its response, then let the normal loop boundary record the timeout.
+function expireWaitingStep(
+  store: AgentFlowRunStateStore, runId: string, waiting: AgentFlowPipelineWaitingState,
+  location: RuntimeStepLocation, routingBudget: SuccessfulRoutingBudget,
+  notifications: AgentFlowNotificationRegistry
+): ResumedWaitingStep {
+  store.transitionRunWithEvent(runId, {
+    status: "running", allowedFrom: ["paused"],
+    event: { type: "run.resume", stepId: waiting.stepId, payload: { reason: "loop_timeout" } }
+  });
+  if (waiting.kind === "workflow" && waiting.childRunId && store.getRun(waiting.childRunId)?.status === "paused") {
+    transitionAgentFlowLifecycleRun(store, waiting.childRunId, "cancel", notifications);
+  }
+  if (waiting.approvalId) {
+    store.upsertApproval({ id: waiting.approvalId, runId, stepId: waiting.stepId, status: "cancelled", decision: "cancel" });
+  }
+  const { waiting: _waiting, ...resumedContext } = store.getRun(runId)!.context;
+  store.updateRun(runId, { context: resumedContext, error: null });
+  const output = { attempt: waiting.attempt, reason: "loop_timeout", ...(waiting.childRunId ? { childRunId: waiting.childRunId } : {}) };
+  store.upsertStep({ runId, stepId: waiting.stepId, attempt: waiting.attempt, status: "cancelled", output });
+  store.appendRunEvent(runId, { type: "step.interrupted", stepId: waiting.stepId, payload: output });
+  const parent = location.parentLoop!;
+  checkpointExecutionRouting(store, runId, routingBudget, requiredStepId(parent.steps[parent.index]!));
+  return { steps: location.steps, nextIndex: location.steps.length, completedSteps: waiting.completedSteps, routingBudget };
+}
+
 function persistWaitingStepResume(
   store: AgentFlowRunStateStore,
   runId: string,
@@ -3236,6 +3266,9 @@ function persistWaitingStepResume(
   const routingBudget = deserializeRoutingBudget(
     waiting.routing, workflow, notifications, beforeSuccessfulFinalization
   );
+  if (Date.now() >= activeLoopDeadline(store, runId, location.parentLoop)) {
+    return expireWaitingStep(store, runId, waiting, location, routingBudget, notifications);
+  }
   const completedSteps = [...waiting.completedSteps];
   let selectedTarget: string | undefined;
   let output: Record<string, AgentFlowRunStateValue>;
@@ -9473,21 +9506,10 @@ async function resumeNestedWorkflowWaitingStep(
   }
   if (Date.now() >= activeLoopDeadline(store, runId, location.parentLoop)) {
     const routingBudget = deserializeRoutingBudget(waiting.routing, workflow, notifications, beforeSuccessfulFinalization);
-    // Discard the late response and return to the expired loop's timeout path.
-    store.withRunStateTransaction(runId, () => {
+    return store.withRunStateTransaction(runId, () => {
       prepareResume?.();
-      store.transitionRunWithEvent(runId, {
-        status: "running", allowedFrom: ["paused"],
-        event: { type: "run.resume", stepId: waiting.stepId, payload: { reason: "loop_timeout" } }
-      });
-      if (persistedChild.status === "paused") transitionAgentFlowLifecycleRun(store, persistedChild.id, "cancel", notifications);
-      const { waiting: _waiting, ...resumedContext } = store.getRun(runId)!.context;
-      store.updateRun(runId, { context: resumedContext, error: null });
-      const output = { attempt: waiting.attempt, reason: "loop_timeout", childRunId: persistedChild.id };
-      store.upsertStep({ runId, stepId: waiting.stepId, attempt: waiting.attempt, status: "cancelled", output });
-      store.appendRunEvent(runId, { type: "step.cancelled", stepId: waiting.stepId, payload: output });
+      return expireWaitingStep(store, runId, waiting, location, routingBudget, notifications);
     });
-    return { steps: location.steps, nextIndex: location.steps.length, completedSteps: waiting.completedSteps, routingBudget };
   }
   let promotedOutputs: string[] | undefined;
   const promoteOutputs = (): void => {

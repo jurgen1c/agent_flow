@@ -164,6 +164,10 @@
         {
           "if": { "properties": { "type": { "const": "handoff" } }, "required": ["type"] },
           "then": { "required": ["from", "to", "artifacts"], "properties": {
+            "output": false,
+            "outputs": false,
+            "on_failure": { "type": "object", "required": ["then"], "additionalProperties": false,
+              "properties": { "then": { "enum": ["pause", "fail"] } } },
             "artifacts": { "type": "array", "minItems": 1, "items": { "type": "string" } }
           } }
         },

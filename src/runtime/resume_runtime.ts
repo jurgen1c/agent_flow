@@ -19,13 +19,23 @@ export interface ResumeOptions {
   configPath?: string;
 }
 
+// Keep one source of truth for a CLI fixture. A later explicit override
+// belongs to that run and its descendants, including existing paused children.
+function inheritedFixturePath(run: AgentFlowRunRecord, store: AgentFlowRunStateStore): string | undefined {
+  const visited = new Set<string>();
+  let current: AgentFlowRunRecord | null = run;
+  while (current && !visited.has(current.id)) {
+    if (typeof current.context.cliFixturePath === "string") return current.context.cliFixturePath;
+    visited.add(current.id);
+    current = current.parentRunId ? store.getRun(current.parentRunId) : null;
+  }
+  return undefined;
+}
+
 export function resolveResumeRuntime(run: AgentFlowRunRecord, options: ResumeOptions, store: AgentFlowRunStateStore) {
   const runId = run.id;
   const workflow = run.context.workflow;
-  const persistedFixturePath = typeof run.context.cliFixturePath === "string"
-    ? run.context.cliFixturePath
-    : undefined;
-  const fixturePath = options.fixturePath ?? persistedFixturePath;
+  const fixturePath = options.fixturePath ?? inheritedFixturePath(run, store);
   if (run.context.livePin !== undefined && fixturePath !== undefined) return { exitCode: 2, stderr: "Live runs cannot use fixtures." };
   const fixture = fixturePath === undefined ? null : readRunFixture(fixturePath, options.cwd);
   if (fixture !== null && "exitCode" in fixture) return fixture;

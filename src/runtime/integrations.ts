@@ -255,7 +255,7 @@ export function checkBoundaries(
               verifier.settings.environment === t.settings.from_environment;
           })) throw new Error("Deployment requires a configured environment verifier receipt.");
         }
-        if (t.driver === "github.merge") {
+        if (t.driver === "github.merge" || step.staging_consent !== undefined) {
           const consent = steps.find((s) => s.id === step.staging_consent);
           if (
             consent?.type !== "approval" ||
@@ -418,10 +418,10 @@ export async function executeExternal(
   const { target, inputs, digest, summary, publication, token } = proposal(store, runId, step, registry);
   if (!operation) throw new Error("No matching human approval for this operation.");
   const { approvals, gate, key, existing, legacy } = operation;
-  if (target.driver === "github.merge") {
+  if (target.driver === "github.merge" || step.staging_consent !== undefined) {
     const staging = approvals.filter((a) => a.stepId === step.staging_consent).at(-1);
     if (
-      staging?.status !== "approved" ||
+      staging?.status !== "approved" || staging.id === gate.id ||
       staging.requestedBy !== "human" ||
       !String(staging.context.message).endsWith(summary)
     )

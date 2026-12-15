@@ -1384,14 +1384,18 @@ test("reordered integration keys preserve both the live pin and an approved prop
   expect(store.recentReceipts(id)).toHaveLength(1);
 });
 
-test("merge simulation enforces the declared staging approval", () => {
-  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+function stagingWorkflow() {
+  return parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
     { id: "ask", type: "input_request", question: "PR?", save_as: "pr.json", then: "merge_gate" },
     { id: "stage", type: "approval", reviewer: "human", artifacts: ["pr.json"], on_approve: "merge_gate" },
     { id: "merge_gate", type: "approval", reviewer: "human", artifacts: ["pr.json"], on_approve: "merge" },
     { id: "merge", type: "external_action", integration: "merge", approval: "merge_gate", staging_consent: "stage",
       artifacts: ["pr.json"], output: "merged.json" }, done
   ])));
+}
+
+test("merge simulation enforces the declared staging approval", () => {
+  const workflow = stagingWorkflow();
   const simulate = () => simulateAgentFlowWorkflow(workflow, { steps: { ask: { input: "{}" }, stage: { input: "approve" },
     merge_gate: { input: "approve" }, merge: { outputs: { "merged.json": "ok" } } } });
   expect(simulate().status).toBe("unresolved");
@@ -1602,4 +1606,81 @@ test("until conditions reject ambiguous artifact aliases before running a loop",
   expect(validateAgentFlowWorkflow(workflow).errors).toContainEqual(expect.objectContaining({
     code: "workflow.condition.artifact.ambiguous", path: "steps[0].until"
   }));
+});
+
+for (const staged of [false, true]) test("program-backed merges enforce staging consent, approved=" + staged, async () => {
+  const workflow = stagingWorkflow();
+  if (staged) workflow.steps[0]!.then = "stage";
+  write("flow.yml", workflow);
+  fs.writeFileSync(file("post"), "#!/bin/sh\ncat >> trace; echo '{\"verified\":true,\"id\":\"merged\"}'\n", { mode: 0o700 });
+  write(".agent-flow.yml", { version: 1, integrations: { merge: "adapter" } });
+  write("installer.yml", { version: 1, integration_targets: { adapter: { driver: "program", program: file("post") } } });
+  const runtime = { config: { configPath: file("installer.yml") } };
+  const start = await cli("run", "flow.yml", "--id", id, "--live", "--config", file("installer.yml"));
+  expect(start.code, start.output).toBe(3);
+  await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "provide_input", answer: "{}" }, runtime);
+  const approve = () => executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "approve" }, runtime);
+  if (staged) expect((await approve()).status).toBe("paused");
+  const result = await approve();
+  expect(fs.existsSync(file("trace"))).toBe(staged);
+  expect(result.status).toBe(staged ? "completed" : "failed");
+});
+
+test("a late loop answer is discarded before artifact publication", async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "timer", type: "loop", max_duration_seconds: 60, max_iterations: 1, body: [
+      { id: "ask", type: "input_request", question: "Text?", save_as: "answer.md" }
+    ] }
+  ])));
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  await executeAgentFlowCommandPipeline(store, id, workflow);
+  store.upsertStep({ runId: id, stepId: "timer", attempt: 1, status: "running",
+    input: { type: "loop" }, output: { iteration: 1, startedAt: Date.now() - 90_000 } });
+  const result = await executeAgentFlowRunAction(store, id, { action: "provide_input", answer: "late", guard: snapshot().guard });
+  expect(result.status).toBe("failed");
+  expect(store.getArtifact(id, "answer.md")).toBeNull();
+  expect(store.latestStepRecoveryState(id, "ask")?.status).toBe("cancelled");
+});
+
+test("handoff failure policies allow repair without publishing outputs", async () => {
+  const handoff = { id: "pass", type: "handoff", from: "author", to: "reader", artifacts: ["audit.json"], on_failure: { then: "pause" } };
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([handoff, done],
+    { sessions: { author, reader: reviewer } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  expect((await executeAgentFlowCommandPipeline(store, id, workflow)).status).toBe("paused");
+  expect(simulateAgentFlowWorkflow(workflow, {}).status).toBe("paused");
+  store.writeArtifact({ id: "audit", runId: id, path: "audit.json", kind: "fixture", contentType: "application/json", content: "{}" });
+  expect((await executeAgentFlowRunAction(store, id, { action: "resume", guard: snapshot().guard })).status).toBe("completed");
+  workflow.steps[0]!.on_failure = { then: "continue", allowed: true };
+  expect(validateAgentFlowWorkflow(workflow).errors.map(e => e.code)).toContain("workflow.handoff.failure.unsupported");
+});
+
+for (const field of ["output", "outputs"]) test("handoffs cannot create a fixture " + field, () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "pass", type: "handoff", from: "author", to: "reader", artifacts: ["audit.json"],
+      [field]: field === "output" ? "made.md" : ["made.md"] }
+  ], { sessions: { author, reader: reviewer } })));
+  const simulation = simulateAgentFlowWorkflow(workflow, { artifacts: { "audit.json": "{}" }, steps: { pass: { outputs: { "made.md": "fake" } } } });
+  expect(simulation.availableArtifacts).not.toContain("made.md");
+  expect(validateAgentFlowWorkflow(workflow).errors.map(e => e.code)).toContain("workflow.handoff.outputs");
+});
+
+test("direct child actions inherit the parent's fixture path", async () => {
+  const child = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([gate("a"),
+    { id: "write", type: "session_request", session: "writer", prompt: "prompt.md", inputs: [], context: { task: "write" }, outputs: ["x.md"] }
+  ], { name: "child", sessions: { writer: { provider: "fixture" } } })));
+  const parent = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "call", type: "workflow", workflow: "child", inputs: {}, outputs: ["x.md"] }
+  ])));
+  const workflows = createAgentFlowWorkflowRegistry().register(parent.name, parent).register(child.name, child);
+  write("fixture.json", { steps: { write: { outputs: { "x.md": "inherited" } } } });
+  fs.writeFileSync(file("prompt.md"), "Write.");
+  createAgentFlowLifecycleRun(store, { id, workflow: parent, context: { cliFixturePath: file("fixture.json") } });
+  await executeAgentFlowCommandPipeline(store, id, parent, undefined, undefined, undefined, undefined, workflows);
+  const childId = snapshot().waiting!.childRunId!;
+  const direct = buildAgentFlowRunActionSnapshot(store, childId);
+  const result = await executeAgentFlowRunAction(store, childId, { action: "approve", guard: direct.guard });
+  expect(result.status).toBe("completed");
+  expect(store.readArtifact(id, "x.md").content.toString().trim()).toBe("inherited");
 });

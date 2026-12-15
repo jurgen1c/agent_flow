@@ -599,6 +599,27 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
     }
   }
 
+  if (type === "handoff") {
+    if (step.output !== undefined || step.outputs !== undefined) {
+      addUnresolved(state, id, "Handoffs cannot declare outputs.");
+      return { kind: "terminal", status: "unresolved" };
+    }
+    const recipient = nonEmptyString(step.to);
+    if (!recipient || !Array.isArray(step.artifacts) || !step.artifacts.length) {
+      addUnresolved(state, id, "Handoff requires a recipient and evidence.");
+      return { kind: "terminal", status: "unresolved" };
+    }
+    if (outcome === "failed" || missingStepInputs.length || state.handoffs.has(recipient)) {
+      missingStepInputs.forEach(entry => state.handledMissingArtifacts.add(missingArtifactKey(entry)));
+      state.visitedSteps.at(-1)!.outcome = "failed";
+      const status = isRecord(step.on_failure) && nonEmptyString(step.on_failure.then) === "pause" ? "paused" : "failed";
+      state.terminalStates.push({ stepId: id, status });
+      return { kind: "terminal", status };
+    }
+    const paths = step.artifacts.flatMap(item => artifactName(item, state));
+    state.handoffs.set(recipient, new Map(paths.map(path => [path, state.artifactValues.get(path)])));
+  }
+
   if (outcome === "failed") {
     state.failureAttempts.set(id, Math.max(state.failureAttempts.get(id) ?? 0, visit + 1));
     if (type === "external_action") {
@@ -630,20 +651,6 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
     return failureControl(step, stepFixture, id, state);
   }
 
-  if (type === "handoff") {
-    const recipient = nonEmptyString(step.to);
-    if (!recipient || !Array.isArray(step.artifacts) || missingStepInputs.length) {
-      addUnresolved(state, id, "Handoff requires a recipient and available evidence.");
-      return { kind: "terminal", status: "unresolved" };
-    }
-    if (state.handoffs.has(recipient)) {
-      state.visitedSteps.at(-1)!.outcome = "failed";
-      state.terminalStates.push({ stepId: id, status: "failed" });
-      return { kind: "terminal", status: "failed" };
-    }
-    const paths = step.artifacts.flatMap(item => artifactName(item, state));
-    state.handoffs.set(recipient, new Map(paths.map(path => [path, state.artifactValues.get(path)])));
-  }
   if (type === "artifact_transform") {
     const transformControl = simulateTransformStep(step, stepFixture, id, state);
     if (transformControl.kind !== "done") return transformControl;
@@ -686,7 +693,7 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
     }
     state.retryAttempts.delete(id);
     recordOutputs(step, stepFixture, id, state);
-  } else if (type !== "condition" && type !== "decision_record"
+  } else if (type !== "condition" && type !== "decision_record" && type !== "handoff"
       && !(type === "approval" && nonEmptyString(step.reviewer) === "human")) {
     state.retryAttempts.delete(id);
     recordOutputs(step, stepFixture, id, state);
