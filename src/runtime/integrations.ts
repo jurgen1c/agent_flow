@@ -196,9 +196,17 @@ export function isolatedAdapter(target: Target, config: AgentFlowConfiguredTarge
   return adapter;
 }
 
-const runtimes = new WeakMap<AgentFlowSessionProviderRegistry, { targets: Targets; env: Environment }>();
-export function bindIntegrations(registry: AgentFlowSessionProviderRegistry, targets: Targets, env: Environment) {
-  runtimes.set(registry, { targets, env });
+interface IntegrationRuntime {
+  targets: Targets;
+  env: Environment;
+  apiKeys: Map<string, string>;
+}
+
+const runtimes = new WeakMap<AgentFlowSessionProviderRegistry, IntegrationRuntime>();
+export function bindIntegrations(
+  registry: AgentFlowSessionProviderRegistry, targets: Targets, env: Environment, apiKeys: Map<string, string>
+) {
+  runtimes.set(registry, { targets, env, apiKeys });
 }
 
 export function checkBoundaries(
@@ -281,11 +289,15 @@ export function checkBoundaries(
     }
     if (!live && !groups.has(name)) continue;
     const descriptor = registry.describe(alias);
-    if (
-      (!live && descriptor?.kind === "fixture") ||
-      ["openai-compatible", "openai-responses", "anthropic-messages"].includes(descriptor?.driver ?? "")
-    )
+    if (!live && descriptor?.kind === "fixture") continue;
+    if (["openai-compatible", "openai-responses", "anthropic-messages"].includes(descriptor?.driver ?? "")) {
+      const key = runtime?.apiKeys.get(alias);
+      if (key && (!runtime || !Object.hasOwn(runtime.env, key) || !runtime.env[key]?.trim()))
+        throw new Error(`Credential environment variable ${key} is not set for ${alias}.`);
+      if (session.resume === true || (record(session.authority) && session.authority.can_modify_files === true))
+        throw new Error(`HTTP model session ${name} cannot resume conversations or modify files.`);
       continue;
+    }
     throw new Error("Guarded models need an artifact-only HTTP provider or installer isolation program: " + alias);
   }
 }

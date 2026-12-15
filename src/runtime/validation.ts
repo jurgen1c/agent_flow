@@ -36,6 +36,7 @@ import { defaultAgentFlowDecisionRecordPath } from "./decision_record";
 import {
   AgentFlowDisagreementError,
   approvalCanFallThrough,
+  conditionHasExplicitRoutes,
   implicitInteractionTargets,
   isReviewBoundary,
   reviewMembers,
@@ -3581,12 +3582,7 @@ function controlFlowDominators(contexts: StepContext[]): Map<string, Set<string>
 
 function hasPrimaryControlTarget(step: AgentFlowWorkflowStep, ids: ReadonlySet<string>): boolean {
   if (nonEmptyString(step.type) === "condition") {
-    const hasElse = hasStaticControlTarget(step.else, ids);
-    const hasThen = hasStaticControlTarget(step.then, ids);
-    const hasBranches = Array.isArray(step.branches) && step.branches.length > 0 && step.branches.every((branch) =>
-      isRecord(branch) && hasStaticControlTarget(branch.then, ids)
-    );
-    return hasElse && (hasThen || hasBranches);
+    return conditionHasExplicitRoutes(step, ids);
   }
 
   if (nonEmptyString(step.type) === "approval") return !approvalCanFallThrough(step, ids);

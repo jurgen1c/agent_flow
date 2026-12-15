@@ -666,7 +666,7 @@ async function runLifecycleCommand(
       if (fixture !== null) providers.register("fixture", createAgentFlowFixtureSessionProvider(
         fixture.responses,
         fixture.outcomes,
-        fixture.disagreements
+        fixture.disagreements, store
       ));
       const terminalNotifications: string[] = [];
       const notifications = createAgentFlowNotificationRegistry({
@@ -771,7 +771,7 @@ async function runLifecycleCommand(
         : resumeArgs.responseKind === "answer"
           ? { answer: parseCliAnswer(resumeArgs.responseValue) }
           : { resetSession: resumeArgs.responseValue };
-      const resolved = resolveResumeRuntime(run, { ...options, ...resumeArgs });
+      const resolved = resolveResumeRuntime(run, { ...options, ...resumeArgs }, store);
       if ("exitCode" in resolved) return resolved;
       const { providers, workflows, persistedWorkflow, usesFixtureProvider } = resolved;
       const terminalNotifications: string[] = [];

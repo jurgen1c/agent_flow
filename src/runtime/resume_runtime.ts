@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { AgentFlowRunStateError, normalizeAgentFlowArtifactPath, type AgentFlowRunRecord, type AgentFlowRunStateValue } from "./run_state";
+import { AgentFlowRunStateError, normalizeAgentFlowArtifactPath, type AgentFlowRunRecord, type AgentFlowRunStateStore, type AgentFlowRunStateValue } from "./run_state";
 import { parseAgentFlowSimulationFixture } from "./simulation";
 import type { AgentFlowWorkflow, AgentFlowWorkflowStep } from "./workflow";
 import { createAgentFlowFixtureSessionProvider, type AgentFlowSessionProviderResponse } from "./session_request";
@@ -19,7 +19,7 @@ export interface ResumeOptions {
   configPath?: string;
 }
 
-export function resolveResumeRuntime(run: AgentFlowRunRecord, options: ResumeOptions) {
+export function resolveResumeRuntime(run: AgentFlowRunRecord, options: ResumeOptions, store: AgentFlowRunStateStore) {
   const runId = run.id;
   const workflow = run.context.workflow;
   const persistedFixturePath = typeof run.context.cliFixturePath === "string"
@@ -93,7 +93,7 @@ export function resolveResumeRuntime(run: AgentFlowRunRecord, options: ResumeOpt
     providers.register("fixture", createAgentFlowFixtureSessionProvider(
       fixture.responses,
       fixture.outcomes,
-      fixture.disagreements
+      fixture.disagreements, store
     ));
   }
   return { providers, workflows, persistedWorkflow, usesFixtureProvider };

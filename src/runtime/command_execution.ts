@@ -154,6 +154,7 @@ import {
   canReplaceReviewOutput,
   collectAgentFlowReviewCyclePathReviewIds,
   workflowReviewCycleStepIds,
+  disagreementEpisodeLimit,
   defaultAgentFlowDisagreementOutputPath,
   parseAgentFlowDisagreementPolicy,
   parseAgentFlowDisagreementResult,
@@ -2329,6 +2330,12 @@ async function resolveReviewDisagreement(
       `Review ${stepId} cannot recover an invalid persisted disagreement round.`,
       "AGENT_FLOW_RUN_LOCK_RECOVERY"
     );
+  }
+  if (!resumingRound && persistedEpisode >= disagreementEpisodeLimit(routingBudget.maxRecoveryCycles)) {
+    return { result: finishRoutingFailure(store, runId, completedSteps, stepId, stepId, {
+      exitCode: null, timedOut: false,
+      message: `Review ${stepId} exhausted the follow-up resolution budget (limits.max_recovery_cycles: ${routingBudget.maxRecoveryCycles ?? 1}).`
+    }, routingBudget, "max_recovery_cycles") };
   }
   const episode = resumingRound ? persistedEpisode : persistedEpisode + 1;
   if (!resumingRound) {
@@ -7329,11 +7336,13 @@ function finishSuccessfulTerminalRoute(
 ): AgentFlowCommandPipelineResult {
   const target = status === "failed" ? "fail" : status === "paused" ? "pause" : "cancel";
   const message = `Step ${stepId} routed the pipeline to ${target}.`;
+  const retry = status === "paused" && store.latestStepRecoveryState(runId, stepId)?.status === "failed";
   const finalized = finalizePipelineRun(store, runId, terminalEffects, {
     intendedStatus: status,
     completedSteps,
-    currentStepId: null,
-    output: { completedSteps, terminalRoute: { status, stepId }, ...(status === "paused" ? { continuation: { status, stepId, mode: "after" } } : {}) },
+    currentStepId: retry ? stepId : null,
+    output: { completedSteps, terminalRoute: { status, stepId },
+      ...(status === "paused" ? { continuation: { status, stepId, mode: retry ? "retry" : "after" } } : {}) },
     message,
     eventPayload: { routedByStepId: stepId, completedSteps, message }
   });

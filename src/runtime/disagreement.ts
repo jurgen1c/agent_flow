@@ -276,6 +276,18 @@ export function implicitInteractionTargets(step: AgentFlowWorkflowStep): string[
   return targets;
 }
 
+export function conditionHasExplicitRoutes(step: AgentFlowWorkflowStep, ids: { has(id: string): boolean }): boolean {
+  if (!hasStaticSuccessTarget(step.else, ids)) return false;
+  if (!Array.isArray(step.branches) || !step.branches.length) return hasStaticSuccessTarget(step.then, ids);
+  return step.branches.every(branch => isRecord(branch) && hasStaticSuccessTarget(branch.then, ids));
+}
+
+// The initial arbitration is part of the review policy. Preserve one follow-up
+// for workflows without a standalone recovery limit.
+export function disagreementEpisodeLimit(maxRecoveryCycles?: number): number {
+  return 1 + (maxRecoveryCycles ?? 1);
+}
+
 function collectReviewCycleGraph(steps: AgentFlowWorkflowStep[]): {
   graph: Map<string, Set<string>>;
   reviewIds: string[];
@@ -298,7 +310,7 @@ function collectReviewCycleGraph(steps: AgentFlowWorkflowStep[]): {
     }
     const type = nonEmptyString(step.type);
     const hasExplicitSuccess = type === "condition"
-      ? hasStaticSuccessTarget(step.else, locations)
+      ? conditionHasExplicitRoutes(step, locations)
       : type === "approval"
         ? !approvalCanFallThrough(step, locations)
         : hasStaticSuccessTarget(step.then, locations) || hasStaticSuccessTarget(step.goto, locations);

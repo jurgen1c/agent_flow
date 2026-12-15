@@ -69,6 +69,7 @@ import {
   isReviewBoundary,
   collectAgentFlowReviewCyclePathReviewIds,
   workflowReviewCycleStepIds,
+  disagreementEpisodeLimit,
   defaultAgentFlowDisagreementOutputPath,
   parseAgentFlowDisagreementPolicy,
   type AgentFlowDisagreementDecision
@@ -152,6 +153,7 @@ interface SimulationState {
   artifactValues: Map<string, AgentFlowYamlValue>;
   producedArtifacts: Map<string, number>;
   artifactProducers: Map<string, string>;
+  handoffs: Map<string, Map<string, AgentFlowYamlValue | undefined>>;
   approvalStatuses: Map<string, "approved" | "stale">;
   approvalInvalidations: Map<string, number>;
   transforms: AgentFlowArtifactTransformRegistry;
@@ -280,6 +282,7 @@ export function simulateAgentFlowWorkflow(
     artifactValues: fixtureArtifacts.values,
     producedArtifacts: new Map(),
     artifactProducers: new Map(),
+    handoffs: new Map(),
     approvalStatuses: new Map(),
     approvalInvalidations: new Map(),
     transforms,
@@ -590,6 +593,20 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
     return failureControl(step, stepFixture, id, state);
   }
 
+  if (type === "handoff") {
+    const recipient = nonEmptyString(step.to);
+    if (!recipient || !Array.isArray(step.artifacts) || missingStepInputs.length) {
+      addUnresolved(state, id, "Handoff requires a recipient and available evidence.");
+      return { kind: "terminal", status: "unresolved" };
+    }
+    if (state.handoffs.has(recipient)) {
+      state.visitedSteps.at(-1)!.outcome = "failed";
+      state.terminalStates.push({ stepId: id, status: "failed" });
+      return { kind: "terminal", status: "failed" };
+    }
+    const paths = step.artifacts.flatMap(item => artifactName(item, state));
+    state.handoffs.set(recipient, new Map(paths.map(path => [path, state.artifactValues.get(path)])));
+  }
   if (type === "artifact_transform") {
     const transformControl = simulateTransformStep(step, stepFixture, id, state);
     if (transformControl.kind !== "done") return transformControl;
@@ -765,6 +782,11 @@ function simulateReviewDisagreement(
     : policy.arbiter!;
   const maxRounds = policy.strategy === "owner_decides" ? 1 : policy.maxRounds!;
   const episode = (state.disagreementEpisodes.get(stepId) ?? 0) + 1;
+  if (episode > disagreementEpisodeLimit(state.maxRecoveryCycles)) {
+    const status = simulationRecoveryLimitStatus(state);
+    state.terminalStates.push({ stepId, status });
+    return { kind: "terminal", status };
+  }
   state.disagreementEpisodes.set(stepId, episode);
   let round = state.disagreementRounds.get(stepId) ?? 0;
   while (round < maxRounds) {
@@ -778,7 +800,7 @@ function simulateReviewDisagreement(
     });
     try {
       preflightSimulationSessionAdapterIdentity(state, disagreementStepId, resolver);
-      preflightSimulationDisagreementInputs(step, disagreementStepId, state);
+      preflightSimulationDisagreementInputs(step, disagreementStepId, state, resolver);
     } catch {
       state.visitedSteps.at(-1)!.outcome = "failed";
       continue;
@@ -795,6 +817,7 @@ function simulateReviewDisagreement(
       state.visitedSteps.at(-1)!.outcome = "failed";
       continue;
     }
+    state.handoffs.delete(resolver);
     const rationale = decision === "unresolved"
       ? `${resolver} left round ${round} unresolved.`
       : `${resolver} resolved round ${round}.`;
@@ -836,7 +859,8 @@ function simulateReviewDisagreement(
 function preflightSimulationDisagreementInputs(
   step: AgentFlowWorkflowStep,
   disagreementStepId: string,
-  state: SimulationState
+  state: SimulationState,
+  resolver: string
 ): void {
   const inputs = new Set<string>();
   const artifacts = Array.isArray(step.artifacts) ? step.artifacts : [];
@@ -847,7 +871,9 @@ function preflightSimulationDisagreementInputs(
   }
   let totalSourceInputBytes = 0;
   let totalProviderInputBytes = 0;
-  for (const artifact of inputs) {
+  const evidence = [...inputs];
+  addHandoffInputs(state, resolver, evidence);
+  for (const artifact of evidence) {
     const sizes = preflightSimulationSessionInput(state, disagreementStepId, artifact);
     totalSourceInputBytes += sizes.sourceBytes;
     if (totalSourceInputBytes > MAX_AGENT_FLOW_SESSION_TOTAL_INPUT_BYTES) {
@@ -1215,6 +1241,17 @@ function simulatedMcpContractFailure(
   return control;
 }
 
+function addHandoffInputs(state: SimulationState, sessionId: string, inputs: string[]): void {
+  const handoff = state.handoffs.get(sessionId);
+  if (!handoff) return;
+  for (const [path, value] of handoff) {
+    if (!state.artifacts.has(path) || !isDeepStrictEqual(state.artifactValues.get(path), value))
+      throw new Error(`Handoff evidence changed: ${path}.`);
+    if (!inputs.includes(path)) inputs.push(path);
+  }
+  if (inputs.length > MAX_AGENT_FLOW_SESSION_INPUTS) throw new Error("Too many handoff inputs.");
+}
+
 function simulateSessionRequestStep(
   step: AgentFlowWorkflowStep,
   fixture: AgentFlowSimulationStepFixture,
@@ -1306,6 +1343,11 @@ function simulateSessionRequestStep(
     resolvedInputs.push(normalized);
     if (agentFlowInputKeyLooksSensitive(reference[1]!)) sensitiveInputPaths.add(normalized);
   }
+  try {
+    if (sessionId) addHandoffInputs(state, sessionId, resolvedInputs);
+  } catch (error) {
+    return simulatedSessionFailure(step, fixture, stepId, state, error instanceof Error ? error.message : String(error));
+  }
   const missingInputs = resolvedInputs.filter((artifact) => !state.artifacts.has(artifact));
   if (missingInputs.length > 0) {
     for (const artifact of missingInputs) {
@@ -1374,6 +1416,9 @@ function simulateSessionRequestStep(
     const name = nonEmptyString(output);
     if (name === undefined) continue;
     const artifact = canonicalArtifactName(name);
+    if (isApproval && resolvedInputs.includes(artifact)) {
+      return simulatedSessionFailure(step, fixture, stepId, state, `Approval must not overwrite evidence artifact ${artifact}.`);
+    }
     if (state.artifacts.has(artifact) && state.artifactProducers.get(artifact) !== stepId && step.overwrite !== true) {
       return simulatedSessionFailure(
         step,
@@ -1470,6 +1515,7 @@ function simulateSessionRequestStep(
       return simulatedSessionFailure(step, fixture, stepId, state, error instanceof Error ? error.message : String(error));
     }
   }
+  if (sessionId) state.handoffs.delete(sessionId);
   if (isApproval) state.approvalStatuses.delete(stepId);
   recordOutputs(step, fixture, stepId, state);
   if (isApproval) {
@@ -1791,6 +1837,14 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
       state.approvalStatuses = new Map(initialApprovalStatuses);
       state.approvalInvalidations = new Map(initialApprovalInvalidations);
       const branchId = nonEmptyString(entry.id) ?? "(unnamed)";
+      if (entry.type === "review") {
+        const pending = state.handoffs.get(nonEmptyString(entry.reviewer) ?? "");
+        const evidence = Array.isArray(entry.artifacts) ? entry.artifacts : [];
+        if (pending && [...pending.keys()].some(path => !evidence.includes(path))) {
+          state.terminalStates.push({ stepId: parallelId, status: "failed" });
+          return { kind: "terminal", status: "failed" };
+        }
+      }
       if (!takeTransition(state, branchId)) {
         finalControl = { kind: "terminal", status: "unresolved" };
         break;

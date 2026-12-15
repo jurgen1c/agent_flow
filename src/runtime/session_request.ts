@@ -547,13 +547,26 @@ export function createAgentFlowFixtureSessionProvider(
     string,
     AgentFlowDisagreementDecision | "unresolved" | "failed"
       | Array<AgentFlowDisagreementDecision | "unresolved" | "failed">
-  > = {}
+  > = {},
+  store?: AgentFlowRunStateStore
 ): AgentFlowSessionProviderAdapter {
   const fixtures = new Map(Object.entries(responses));
   const attempts = new Map<string, number>();
+  const restored = new Set<string>();
+  const key = (run: string, step: string, kind: string) => `${run}\0${step}\0${kind}`;
   return (request) => {
-    const attemptKey = `${request.runId}\0${request.stepId}\0${request.kind ?? "session_request"}`;
+    const { runId, stepId, kind = "session_request" } = request;
+    if (store && !restored.has(runId)) {
+      for (const prior of store.fixtureInvocationCounts(runId)) {
+        attempts.set(key(runId, prior.stepId, prior.kind), prior.count);
+      }
+      restored.add(runId);
+    }
+    // Count invocations, including failures, independently of step attempts
+    // that can stop before making a call.
+    const attemptKey = key(runId, stepId, kind);
     const attempt = attempts.get(attemptKey) ?? 0;
+    store?.appendRunEvent(runId, { type: "fixture.invoked", stepId, payload: { kind, attempt: attempt + 1 } });
     attempts.set(attemptKey, attempt + 1);
     if (request.kind === "disagreement") {
       const declaredDecision = disagreements[request.stepId];

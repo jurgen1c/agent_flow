@@ -2243,6 +2243,16 @@ export class AgentFlowRunStateStore {
     }
   }
 
+  fixtureInvocationCounts(runId: string) {
+    this.assertOpen();
+    return this.database.all<{ stepId: string; kind: string; count: number }>(
+      `SELECT step_id AS stepId, json_extract(payload_json, '$.kind') AS kind, COUNT(*) AS count
+       FROM events WHERE run_id = ? AND type = 'fixture.invoked' AND step_id IS NOT NULL
+         AND json_type(payload_json, '$.kind') = 'text'
+       GROUP BY step_id, kind`, [runId]
+    );
+  }
+
   listEvents(runId: string, page?: AgentFlowRecordPage): AgentFlowEventRecord[] {
     this.assertOpen();
     const normalizedRunId = requiredString(runId, "Run ID");

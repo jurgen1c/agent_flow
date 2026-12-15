@@ -218,6 +218,11 @@ arbiter, fall back from an arbiter to the user, let the reviewed owner decide,
 or fail. Resolution rounds are persisted under unique per-episode paths below
 `disagreements/`, and the run event log records the selected resolution path.
 
+After the first automated resolution, `limits.max_recovery_cycles` limits the
+number of follow-up resolutions for that review or group. If omitted, one
+follow-up is allowed. Each episode has its own round limit. Resuming an
+interrupted round stays within the same episode.
+
 When both settings are present, completed reviews count toward the limit
 even inside a bounded polling loop. An interrupted group keeps its attempt
 history and consumes a review cycle only after publishing all results.

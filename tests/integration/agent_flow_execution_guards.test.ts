@@ -1136,3 +1136,127 @@ for (const issue of ["missing", "modified"]) test("stale approval survives " + i
   else fs.writeFileSync(backing, "updated");
   expect((await refresh()).snapshot.waiting?.approvalId).toEndWith("attempt-2");
 });
+
+for (const branches of [false, true]) test("review cycles include condition fallthrough, branches=" + branches, async () => {
+  const workflow = reviewCycle("cancel");
+  const check = { if: 'artifacts.left.status == "approved"', then: branches ? "ignore" : "continue" };
+  workflow.steps = [workflow.steps[0]!, { id: "route", type: "condition", ...(branches ? { branches: [check] } : check), else: "complete" },
+    { id: "again", type: "command", command: "true", then: "reviews" }];
+  workflow.limits = { max_recovery_cycles: 2 };
+  Object.assign(workflow.collaboration!, { on_disagreement: { strategy: "fail" } });
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  store.writeArtifact({ id: "patch", runId: id, path: "patch.md", kind: "fixture", contentType: "text/plain", content: "diff" });
+  let calls = 0;
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", request => {
+    calls++;
+    return { outputs: { [request.outputs[0]!]: JSON.stringify({ status: "approved", findings: [] }) } };
+  });
+  const result = await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers);
+  expect(calls).toBe(2);
+  expect(result.status).toBe("failed");
+});
+
+test("repeated arbiter episodes stop at the recovery budget", async () => {
+  const workflow = reviewCycle("cancel");
+  workflow.steps = [workflow.steps[0]!, { id: "route", type: "condition", if: 'artifacts.left.status == "changes_requested"', then: "reviews", else: "complete" }];
+  workflow.limits = { max_recovery_cycles: 1, max_model_calls: 6 };
+  Object.assign(workflow.sessions!, { arbiter: { ...reviewer, role: "arbiter" } });
+  Object.assign(workflow.collaboration!, { on_disagreement: { strategy: "arbiter", arbiter: "arbiter", max_rounds: 1 } });
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  store.writeArtifact({ id: "patch", runId: id, path: "patch.md", kind: "fixture", contentType: "text/plain", content: "diff" });
+  let episodes = 0;
+  const review = { status: "changes_requested", findings: [{ summary: "Try again." }] };
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", request => {
+    if (request.kind === "disagreement") episodes++;
+    return { outputs: { [request.outputs[0]!]: JSON.stringify(request.kind === "disagreement"
+      ? { status: "resolved", decision: "changes_requested", rationale: "Please revise." } : review) } };
+  });
+  const result = await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers);
+  expect(episodes).toBe(2);
+  expect(result.message).toContain("max_recovery_cycles");
+  const sim = simulateAgentFlowWorkflow(workflow, { artifacts: { "patch.md": "diff" }, steps: {
+    left: { outputs: { "left.json": review } }, right: { outputs: { "right.json": review } },
+    reviews: { disagreement: "changes_requested" } } });
+  expect(sim.visitedSteps.filter(step => step.type === "disagreement")).toHaveLength(2);
+});
+
+test("live HTTP providers require credentials before gates and after an inspector restart", async () => {
+  const configPath = file("installer.yml");
+  write(".agent-flow.yml", { version: 1, providers: { writer: { target: "model", kind: "frontier" } } });
+  write("installer.yml", { version: 1, targets: {
+    model: { driver: "openai-responses", kind: "frontier", model: "remote", api_key_env: "AF_EXAMPLE_MODEL", enabled: true }
+  } });
+  fs.writeFileSync(file("prompt.md"), "Draft");
+  const flow = (resume = false, edit = false) => write("flow.yml", definition([gate("start"), gate("confirm"),
+    { id: "draft", type: "session_request", session: "writer", prompt: "prompt.md", context: { task: "sample" }, inputs: [], outputs: ["plan.md"] }
+  ], { sessions: { writer: { provider: "writer", resume, authority: { can_modify_files: edit }, ...(edit ? { file_scope: { include: ["src/**"] } } : {}) } }, limits: { max_frontier_calls: 2 } }));
+  let output = "";
+  const start = (env: Record<string, string>) => {
+    output = "";
+    const out = { write(message: string) { output += message; return true; } };
+    return runCli(["run", "flow.yml", "--id", id, "--config", configPath, "--live"], { stdout: out, stderr: out }, { cwd, env });
+  };
+  flow();
+  expect(await start({})).toBe(1);
+  expect(output).toContain("AF_EXAMPLE_MODEL");
+  const env = { AF_EXAMPLE_MODEL: "fixture-only" };
+  flow(true);
+  expect(await start(env)).toBe(1);
+  expect(output).toContain("cannot resume");
+  flow(false, true);
+  expect(await start(env), output).toBe(1);
+  expect(output).toContain("modify files");
+  expect(store.getRun(id)).toBeNull();
+  flow();
+  expect(await start(env)).toBe(3);
+  const approve = (env: Record<string, string>) => executeAgentFlowRunAction(store, id, { action: "approve", guard: snapshot().guard },
+    { config: { configPath, env } });
+  await expect(approve({})).rejects.toThrow("AF_EXAMPLE_MODEL");
+  expect(snapshot().waiting?.stepId).toBe("start");
+  expect((await approve(env)).snapshot.waiting?.stepId).toBe("confirm");
+});
+
+test("CLI fixture outcomes advance across plain resume", async () => {
+  write("flow.yml", definition([{ id: "draft", type: "session_request", session: "author", prompt: "prompt.md",
+    inputs: ["notes.md"], outputs: ["plan.md"], on_failure: { then: "pause" } }, done], { sessions: { author } }));
+  fs.writeFileSync(file("prompt.md"), "Draft.");
+  write("fixture.json", { artifacts: { "notes.md": "notes" },
+    steps: { draft: { outcome: ["failed", "succeeded"], outputs: { "plan.md": "ready" } } } });
+  const start = await cli("run", "flow.yml", "--id", id, "--fixture", "fixture.json");
+  expect(start.code, start.output).toBe(3);
+  const resumed = await cli("resume", id);
+  expect(resumed.code, resumed.output).toBe(0);
+  expect(store.readArtifact(id, "plan.md").content.toString()).toContain("ready");
+});
+
+test("unresolved recovery pauses retry the failed command after manual repair", async () => {
+  fs.writeFileSync(file("prompt.md"), "Try repair.");
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([{
+    id: "check", type: "command", command: "test -f fixed", on_failure: {
+      route_to: { session: "fixer", prompt: "prompt.md" },
+      on_remediated: { then: "complete" }, on_unresolved: { then: "pause" } }
+  }, done], { style: "recovery_pipeline", limits: { max_recovery_cycles: 1 }, sessions: { fixer: { provider: "fixture" } } })));
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", () => ({ outputs: {}, metadata: { recovery_status: "unresolved" } }));
+  const result = await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers);
+  expect(result.status).toBe("paused");
+  expect(snapshot().actions.find(item => item.action === "resume")?.enabled).toBe(true);
+  fs.writeFileSync(file("fixed"), "yes");
+  const next = await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "resume" }, { sessionProviders: providers });
+  expect(next.status).toBe("completed");
+  expect(store.latestStepRecoveryState(id, "check")).toMatchObject({ status: "completed", attempt: 2 });
+});
+
+for (const consume of [false, true]) test("simulation tracks pending handoffs, consumed=" + consume, () => {
+  const handoff = { id: "pass", type: "handoff", from: "author", to: " reader ", artifacts: ["audit.json"] };
+  const read = { id: "read", type: "review", reviewer: "reader", subject: "author", artifacts: ["plan.md"], outputs: ["review.json"] };
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    handoff, ...(consume ? [read] : []), { ...handoff, id: "next", to: "reader" }, done
+  ], { style: "collaborative", collaboration: { enabled: true }, sessions: { author, reader: reviewer } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const result = simulateAgentFlowWorkflow(workflow, { artifacts: { "audit.json": "{}", "plan.md": "plan" },
+    steps: consume ? { read: { outputs: { "review.json": { status: "approved", findings: [] } } } } : {} });
+  expect(result.status).toBe(consume ? "completed" : "failed");
+});
