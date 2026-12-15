@@ -3504,7 +3504,8 @@ export function executionBlockers(workflow: AgentFlowWorkflow): string[] {
     if (directTargets(step).includes("pause") || type === "manual_gate"
         || handlers.some(handler => {
           const target = nonEmptyString(isRecord(handler) ? handler.then : handler);
-          return target !== undefined && ["continue", "ignore"].includes(target) && !byId.has(target);
+          return target !== undefined && ["continue", "ignore"].includes(target)
+            && (handler === failure || !byId.has(target));
         })) {
       const next = context.path.replace(/\[(\d+)\]$/, (_, index) => `[${Number(index) + 1}]`);
       pending.push(contexts.find((candidate) => candidate.path === next)?.id);

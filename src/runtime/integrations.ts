@@ -222,18 +222,15 @@ export function checkBoundaries(
         if (!runtime || !t || t.driver === "isolated" || !ready(t, runtime.env))
           throw new Error("Integration unavailable: " + step.integration);
         if (t.driver === "github.deploy") {
-          const producer = steps.find(
+          const producers = steps.filter(
             (s) => s.type === "external_action" && Array.isArray(step.artifacts) && s.output === step.artifacts[0]
           );
-          const verifier = runtime.targets[String(producer?.integration)];
-          if (
-            !producer ||
-            verifier?.driver !== "program" ||
-            !verifier.settings.environment ||
-            verifier.settings.repository !== t.settings.repository ||
-            verifier.settings.environment !== t.settings.from_environment
-          )
-            throw new Error("Deployment requires a configured environment verifier receipt.");
+          if (!producers.length || !producers.every(producer => {
+            const verifier = runtime.targets[String(producer.integration)];
+            return verifier?.driver === "program" && verifier.settings.environment &&
+              verifier.settings.repository === t.settings.repository &&
+              verifier.settings.environment === t.settings.from_environment;
+          })) throw new Error("Deployment requires a configured environment verifier receipt.");
         }
         if (t.driver === "github.merge") {
           const consent = steps.find((s) => s.id === step.staging_consent);
@@ -303,9 +300,7 @@ function proposal(
   const target = runtime.targets[String(step.integration)]!;
   const workflow = store.getRun(runId)!.context.workflow as unknown as AgentFlowWorkflow;
   let total = 0;
-  const producer = workflow.steps.find(s => s.type === "external_action" && s.output === (step.artifacts as string[])[0]);
-  const publication = target.driver === "program" && producer !== undefined &&
-    runtime.targets[String(producer.integration)]?.driver === "workspace";
+  let publication = false;
   const inputs = (step.artifacts as string[]).map((path, index) => {
     const { artifact, content } = store.readArtifact(runId, path, { maxBytes: 2_097_152 });
     if ((total += content.byteLength) > 4_194_304) throw new Error("External action input limit exceeded.");
@@ -313,9 +308,15 @@ function proposal(
     const secured = secureAgentFlowTextInput(workflow, "External action evidence", text, artifact.declaredPath, artifact.contentType);
     if (!artifact.checksum || secured.redacted || secured.value !== text || redactAgentFlowSensitiveText(text) !== text)
       throw new Error("Unsafe or unverified action evidence.");
-    if (index === 0 && (publication || target.driver === "github.deploy") &&
-        (artifact.kind !== "action_receipt" || artifact.producerStepId !== producer?.id))
-      throw new Error("Expected the original verification receipt.");
+    if (index === 0 && (target.driver === "program" || target.driver === "github.deploy")) {
+      const producers = workflow.steps.filter(s => s.type === "external_action" && s.output === path);
+      const producer = producers.find(s => s.id === artifact.producerStepId);
+      const workspace = (s: AgentFlowWorkflowStep) => runtime.targets[String(s.integration)]?.driver === "workspace";
+      if ((target.driver === "github.deploy" || producers.some(workspace)) &&
+          (!producer || artifact.kind !== "action_receipt" || artifact.id !== "receipt:" + producer.id))
+        throw new Error("Expected the original verification receipt.");
+      publication = target.driver === "program" && !!producer && workspace(producer);
+    }
     return { path, checksum: artifact.checksum, text };
   });
   const digest = hash([store.repoRoot, runId, step.id, target, inputs]);

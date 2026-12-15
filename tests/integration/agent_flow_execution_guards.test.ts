@@ -1072,3 +1072,67 @@ for (const scenario of ["doctor", "encoding"]) test("isolated wrapper checks eff
   expect(store.listFailures(id)[0]?.message).toContain("UTF-8");
   expect(store.getBudget(id, "model:model_calls")?.used ?? 0).toBe(0);
 });
+
+test("a paused loop exit retries the route without replaying the body", async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([gate("once"),
+    { id: "repeat", type: "loop", max_iterations: 1, then: "once",
+      body: [{ id: "effect", type: "command", command: "echo ran >> trace" }] }
+  ], { style: "recovery_pipeline", limits: { max_step_attempts: { once: 1 }, max_recovery_cycles: 2 } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  await executeAgentFlowCommandPipeline(store, id, workflow);
+  for (const action of ["approve", "resume", "resume"] as const) {
+    const result = await executeAgentFlowRunAction(store, id, { action, guard: snapshot().guard });
+    expect(result.status).toBe("paused");
+    expect(store.getRun(id)?.currentStepId).toBe("repeat");
+    expect(fs.readFileSync(file("trace"), "utf8")).toBe("ran\n");
+    expect(store.latestStepRecoveryState(id, "repeat")?.attempt).toBe(1);
+  }
+});
+
+for (const policy of ["continue", "ignore"]) test("allowed failure reaches its sibling even with a step named " + policy, () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "before", type: "command", command: "exit 1", then: "complete", on_failure: { then: policy, allowed: true } },
+    { id: "split", type: "parallel", strategy: "fail_fast", steps: [{ id: "worker", type: "command", command: "true" }] },
+    { ...done, id: policy }
+  ])));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  expect(simulateAgentFlowWorkflow(workflow, {}).executionBlockers?.[0]).toContain("split");
+});
+
+for (const overwrite of [true, false]) test("simulation refuses unrelated receipts with overwrite=" + overwrite, () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "approve", type: "approval", reviewer: "human", artifacts: ["message.md"], on_approve: "send" },
+    { id: "send", type: "external_action", integration: "post", artifacts: ["message.md"], approval: "approve", output: "sent.json", overwrite },
+    done
+  ])));
+  const result = simulateAgentFlowWorkflow(workflow, { artifacts: { "message.md": "hello", "sent.json": "original" },
+    steps: { approve: { input: "approve" }, send: { outputs: { "sent.json": "new" } } } });
+  expect(result.status).toBe("unresolved");
+  expect(result.unresolvedBranches[0]?.reason).toContain("sent.json");
+  expect(result.visitedSteps.map(step => step.id)).not.toContain("done");
+});
+
+for (const issue of ["missing", "modified"]) test("stale approval survives " + issue + " replacement evidence", async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "approve", type: "approval", reviewer: "human", artifacts: ["plan.md"] }
+  ])));
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  const write = (content: string) => store.writeArtifact({ id: "plan", runId: id, path: "plan.md", kind: "fixture",
+    contentType: "text/plain", content, overwrite: true });
+  write("original");
+  await executeAgentFlowCommandPipeline(store, id, workflow);
+  const original = snapshot().waiting!.approvalId;
+  const backing = file(write("updated").storagePath);
+  if (issue === "missing") fs.renameSync(backing, file("saved"));
+  else fs.writeFileSync(backing, "unregistered");
+  const refresh = () => executeAgentFlowRunAction(store, id, { action: "refresh_approval", guard: snapshot().guard });
+  expect(snapshot().actions.some(item => item.action === "refresh_approval" && item.enabled)).toBe(false);
+  await expect(refresh()).rejects.toMatchObject({ status: 409 });
+  expect(store.getRun(id)?.status).toBe("paused");
+  expect(snapshot().waiting?.approvalId).toBe(original);
+  expect(store.listApprovals(id)).toHaveLength(1);
+  if (issue === "missing") fs.renameSync(file("saved"), backing);
+  else fs.writeFileSync(backing, "updated");
+  expect((await refresh()).snapshot.waiting?.approvalId).toEndWith("attempt-2");
+});

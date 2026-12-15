@@ -350,10 +350,18 @@ export function buildAgentFlowRunActionSnapshot(
       severity: "danger"
     });
   }
-  const refreshable = interactionKind === "approval" && activeApproval !== null
+  const staleRequest = interactionKind === "approval" && activeApproval !== null
     && ["requested", "stale"].includes(activeApproval.status)
     && staleApprovals.some((item) => item.id === activeApproval.id)
     && detectStaleApprovals(store, activeApproval.runId, [activeApproval], activeApproval.id).length > 0;
+  const refreshable = staleRequest && approvalEvidenceValid && !!waiting?.evidence?.every(({ path }) => {
+    const metadata = store.getArtifactMetadataForInspection(waitingRun.id, path);
+    return metadata && ["available", "overwritten"].includes(store.inspectArtifactRecordForActionGuard(metadata).status);
+  });
+  if (staleRequest && !refreshable) warnings.push({
+    code: "action.approval.evidence_unavailable", severity: "danger",
+    message: "Restore the registered evidence or provide a verified replacement before requesting fresh approval."
+  });
   const actions = actionAvailability(
     run,
     waiting,

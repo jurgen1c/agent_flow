@@ -530,6 +530,14 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
     addUnresolved(state, id, "External action requires a successful human decision in this fixture.");
     return { kind: "terminal", status: "unresolved" };
   }
+  if (type === "external_action" && typeof step.output === "string") {
+    const receipt = canonicalArtifactName(step.output);
+    if (state.artifacts.has(receipt) && (state.artifactProducers.get(receipt) !== id || step.overwrite !== true)) {
+      state.visitedSteps.at(-1)!.outcome = "failed";
+      addUnresolved(state, id, `Receipt ${receipt} already exists. Only its producer can replace it with overwrite: true.`);
+      return { kind: "terminal", status: "unresolved" };
+    }
+  }
   const unresolvedBeforeInputs = state.unresolvedBranches.length;
   const missingStepInputs = checkInputs(step, id, state);
   if (type === "workflow"

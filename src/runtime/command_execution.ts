@@ -2079,7 +2079,9 @@ async function advanceLoop(
   if (done) {
     const output = { attempt, iteration, termination: step.until === undefined ? "count" : "condition_met" };
     store.withRunStateTransaction(runId, () => {
-      store.updateRun(runId, { currentStepId: stepId });
+      // The checkpoint describes attempts completed before this visit. A
+      // paused exit must retry the route, not enter a new loop iteration.
+      checkpointExecutionRouting(store, runId, budget, stepId, attempt - 1);
       store.upsertStep({ runId, stepId, attempt, status: "completed", output });
       store.appendRunEvent(runId, { type: "step.completed", stepId, payload: output });
     });
@@ -3416,21 +3418,18 @@ function persistWaitingStepResume(
     if (waiting.kind === "approval" && (approvalStatus === "approved" || approvalStatus === "rejected")) {
       const persistedApproval = store.listApprovals(runId)
         .find((approval) => approval.id === waiting.approvalId);
-      let currentEvidence: AgentFlowWaitingEvidence[] = [];
-      let evidenceChange = response.refreshEvidence === true || persistedApproval?.status === "stale"
+      const evidenceChange = response.refreshEvidence === true || persistedApproval?.status === "stale"
         ? "a configured approval dependency changed while the run was paused"
         : undefined;
-      if (evidenceChange === undefined) {
-        try {
-          currentEvidence = waiting.evidence!.map(({ path }) => {
-            const artifact = store.readArtifact(runId, path).artifact;
-            if (artifact.checksum === null) throw new Error(`Artifact ${path} does not have a persisted checksum.`);
-            return { path: artifact.declaredPath, checksum: artifact.checksum };
-          });
-        } catch (error) {
-          evidenceChange = `evidence is no longer available: ${error instanceof Error ? error.message : String(error)}`;
-        }
-      }
+      // Verify the replacement before retiring a stale request, including
+      // direct CLI resumes and evidence changes since the inspector snapshot.
+      const currentEvidence = waiting.evidence!.map(({ path }) => {
+        const artifact = store.readArtifactForInspection(runId, path).artifact;
+        if (artifact.checksum === null) throw new AgentFlowRunStateError(
+          `Artifact ${path} does not have a persisted checksum.`, "AGENT_FLOW_ARTIFACT_UNAVAILABLE"
+        );
+        return { path: artifact.declaredPath, checksum: artifact.checksum };
+      });
       if (evidenceChange !== undefined || !isDeepStrictEqual(currentEvidence, waiting.evidence)) {
         const message = evidenceChange ?? "evidence changed while the run was paused";
         store.withRunFinalizationTransaction(runId, () => {
@@ -3847,7 +3846,8 @@ function checkpointExecutionRouting(
   store: AgentFlowRunStateStore,
   runId: string,
   budget: SuccessfulRoutingBudget,
-  currentStepId?: string
+  currentStepId?: string,
+  completedAttempts?: number
 ): void {
   const persist = (): void => {
     const run = store.getRun(runId)!;
@@ -3860,7 +3860,7 @@ function checkpointExecutionRouting(
           executionCheckpoint: {
             stepId: currentStepId,
             visit: budget.visits.get(currentStepId) ?? 0,
-            completedAttempts: budget.attempts.get(currentStepId) ?? 0
+            completedAttempts: completedAttempts ?? budget.attempts.get(currentStepId) ?? 0
           }
         })
       }

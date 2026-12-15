@@ -480,6 +480,15 @@ test("runs the live template through isolated models, real Git worktree and appr
     fs.mkdirSync(path.dirname(path.join(cwd,file)),{recursive:true});
     fs.copyFileSync(file,path.join(cwd,file));
   }
+  // The skipped alternative must not disable SHA verification of the actual workspace producer.
+  const livePath = path.join(cwd, "examples/dev-flow/live.yml");
+  fs.writeFileSync(livePath, fs.readFileSync(livePath, "utf8")
+    .replace("id: implement, type:", "id: implement, then: check_consent, type:")
+    .replace("  - { id: check_consent,", [
+      "  - { id: alt_gate, type: approval, reviewer: human, artifacts: [change.diff], on_approve: alt }",
+      "  - { id: alt, type: external_action, integration: ticket, approval: alt_gate, artifacts: [change.diff], output: checked.json }",
+      "  - { id: check_consent,"
+    ].join("\n")));
   const program=path.join(cwd,"adapter.cjs");
   fs.writeFileSync(program,`#!/usr/bin/env node
 const req=JSON.parse(require("node:fs").readFileSync(0,"utf8"));
