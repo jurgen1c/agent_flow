@@ -374,8 +374,11 @@ export function collectWorkflowSteps(
 ): AgentFlowWorkflowStep[] {
   const collected: AgentFlowWorkflowStep[] = [];
   const visit = (step: AgentFlowWorkflowStep): void => {
-    collected.push(step);
+    const type = String(step.type ?? "").trim();
+    if (type) collected.push(step);
     for (const field of ["body", "steps", "branches"] as const) {
+      // Only parallel branches are steps. Condition branches describe routes.
+      if (field === "branches" && type !== "parallel") continue;
       const nested = step[field];
       if (!Array.isArray(nested)) continue;
       for (const candidate of nested) {

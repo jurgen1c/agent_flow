@@ -4927,3 +4927,39 @@ test("cancellation summary includes steps after a consumed pause", async () => {
   await executeAgentFlowRunAction(store, id, { action: "cancel", guard: snapshot().guard });
   expect(store.readArtifact(id, "final-summary.md").content.toString()).toContain("- first\n- next\n");
 });
+
+test("condition branch IDs cannot shadow inspector approval requirements or routes", async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "decide", type: "condition", branches: [{ id: "review", if: "inputs.ready == true", then: "review" }], else: "fail" },
+    { id: "review", type: "approval", reviewer: "human", artifacts: ["patch.md"],
+      on_approve: "complete", on_reject: "done", require_change_reason: true }, done
+  ], { inputs: { ready: { type: "boolean" } } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow, inputs: { ready: true } });
+  store.writeArtifact({ id: "patch", runId: id, path: "patch.md", kind: "fixture", contentType: "text/plain", content: "diff" });
+  await executeAgentFlowCommandPipeline(store, id, workflow);
+  expect(snapshot().waiting).toMatchObject({
+    stepId: "review", requireChangeReason: true, routes: { approve: "complete", reject: "done" }
+  });
+});
+
+for (const abandoned of [true, false]) test("cancellation retires unconfirmed deliveries, abandoned=" + abandoned, async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([done])));
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  const key = "external:send";
+  store.acquireRunLock(id, "run", { ttlMs: 60_000 });
+  store.updateRun(id, { status: "running" });
+  store.claimExternalReceipt(id, key, "send");
+  if (abandoned) {
+    store.close();
+    store = await openAgentFlowRunState({ cwd });
+  }
+  await executeAgentFlowRunAction(store, id, { action: "cancel", guard: snapshot().guard });
+  expect(store.getRun(id)?.status).toBe("cancelled");
+  if (abandoned) {
+    expect(store.receipt(id, key)?.status).toBe("uncertain");
+  } else {
+    await store.settleExternalReceipt(id, key, "completed", "{}");
+    expect(store.receipt(id, key)?.status).toBe("completed");
+  }
+});

@@ -792,6 +792,13 @@ export class AgentFlowRunStateStore {
       );
   }
 
+  private markUnconfirmedDeliveries(runId: string, timestamp: string) {
+    this.database.run(
+      "UPDATE action_receipts SET status='uncertain', updated_at=? WHERE run_id=? AND status='running' AND id GLOB 'external:*'",
+      [timestamp, runId]
+    );
+  }
+
   recoverInterruptedRun(
     lock: AgentFlowRunLockRecord,
     reattaching?: { stepId: string; attempt: number }
@@ -808,10 +815,7 @@ export class AgentFlowRunStateStore {
       this.database.exec("BEGIN IMMEDIATE");
       // Lock acquisition already retired abandoned inspector requests.
       // The current resume may have recorded its own acceptance since then.
-      this.database.run(
-        "UPDATE action_receipts SET status='uncertain', updated_at=? WHERE run_id=? AND status='running' AND id GLOB 'external:*'",
-        [timestamp, lock.runId]
-      );
+      this.markUnconfirmedDeliveries(lock.runId, timestamp);
       const currentLock = this.database.get<Pick<RunLockRow, "owner_token" | "acquisition_id" | "owner_executor_id">>(
         "SELECT owner_token, acquisition_id, owner_executor_id FROM run_locks WHERE run_id = ?",
         [lock.runId]
@@ -1352,6 +1356,9 @@ export class AgentFlowRunStateStore {
       // A terminal result or cancellation can leave a body without passing
       // through the loop boundary. Never leave an active frame in a settled run.
       if (finishedAt !== null) {
+        // Terminal runs cannot be resumed for stale-lock recovery. A worker
+        // still holding the lease can settle an uncertain claim on confirmation.
+        this.markUnconfirmedDeliveries(runId, timestamp);
         this.database.run(
           `UPDATE run_steps SET status = ?, updated_at = ?, finished_at = ?
            WHERE run_id = ? AND status = 'running' AND json_extract(input_json, '$.type') = 'loop'`,
