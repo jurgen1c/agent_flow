@@ -3569,3 +3569,60 @@ test("overview prefers the current resolver over the declared reviewer", () => {
   store.claimSession({ runId: id, id: "arbiter", stepId: "review", provider: "decider", status: "running" });
   expect(buildAgentFlowRunInspectionOverview(store, id).provider).toBe("decider");
 });
+
+test("corrected reviewer guards leave the first provider attempt available", async () => {
+  const workflow = reviewCycle("cancel");
+  workflow.style = "recovery_pipeline";
+  workflow.steps = [workflow.steps[0]!];
+  Object.assign((workflow.steps[0]!.steps as object[])[1]!, {
+    short_circuit_if: ["risk.high == true", "failures.right.attempts >= 1"]
+  });
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  store.writeArtifact({ id: "patch", runId: id, path: "patch.md", kind: "fixture", contentType: "text/plain", content: "diff" });
+  const risk = (high: boolean) => store.writeArtifact({ id: "risk", runId: id, path: "risk.json",
+    kind: "fixture", contentType: "application/json", content: JSON.stringify({ high }), overwrite: true });
+  const calls: string[] = [];
+  const sessionProviders = createAgentFlowSessionProviderRegistry().register("fixture", request => {
+    calls.push(request.sessionId);
+    return { outputs: { [request.outputs[0]!]: JSON.stringify({ status: "approved", findings: [] }) } };
+  });
+  risk(true);
+  expect((await executeAgentFlowCommandPipeline(store, id, workflow, undefined, sessionProviders)).status).toBe("paused");
+  expect(calls).toEqual([]);
+  risk(false);
+  const result = await executeAgentFlowRunAction(store, id, { action: "resume", guard: snapshot().guard }, { sessionProviders });
+  expect(result.status).toBe("completed");
+  expect(calls.sort()).toEqual(["left", "right"]);
+  expect(store.latestStepRecoveryState(id, "right")?.attempt).toBe(1);
+});
+
+test("isolated native wrappers receive recovery requests and return a structured decision", async () => {
+  const program = file("wrapper");
+  write(".agent-flow.yml", { version: 1, providers: { fixer: { target: "model", kind: "frontier" } }, integrations: { fixer: "wrapper" } });
+  write("installer.yml", { version: 1, targets: { model: { driver: "codex-cli", kind: "frontier", model: "base", enabled: true } },
+    integration_targets: { wrapper: { driver: "isolated", program } } });
+  fs.writeFileSync(program, '#!/usr/bin/env node\nconst req=JSON.parse(require("node:fs").readFileSync(0,"utf8"));\n' +
+    'console.log(JSON.stringify({outputs:{},recovery_status:req.kind==="recovery"?"remediated":"unresolved"}));', { mode: 0o700 });
+  fs.writeFileSync(file("repair.md"), "Review the failure.");
+  write("flow.yml", definition([{ id: "work", type: "command", command: "false", on_failure: {
+    route_to: { session: "helper", prompt: "repair.md" },
+    on_remediated: { then: "complete" }, on_unresolved: { then: "fail" } } }
+  ], { style: "recovery_pipeline", sessions: { helper: { provider: "fixer", resume: false } },
+    limits: { max_frontier_calls: 1, max_recovery_cycles: 1 } }));
+  const run = await cli("run", "flow.yml", "--id", id, "--config", file("installer.yml"));
+  expect(run.code, run.output).toBe(0);
+  expect(store.getRun(id)?.status).toBe("completed");
+});
+
+test("parallel overview lists distinct running providers in member order", () => {
+  const workflow = reviewCycle("cancel");
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  store.transitionRunWithEvent(id, { status: "running", allowedFrom: ["pending"], event: { type: "run.started" } });
+  store.updateRun(id, { currentStepId: "reviews" });
+  for (const [name, provider] of [["right", "local"], ["left", "frontier"]] as const)
+    store.claimSession({ runId: id, id: name, stepId: name, provider, status: "running" });
+  expect(buildAgentFlowRunInspectionOverview(store, id).provider).toBe("frontier, local");
+  store.upsertSession({ runId: id, id: "left", stepId: "left", provider: "frontier", status: "waiting" });
+  expect(buildAgentFlowRunInspectionOverview(store, id).provider).toBe("local");
+});

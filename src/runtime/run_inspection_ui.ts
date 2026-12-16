@@ -449,8 +449,7 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
       var overview = await api("/api/run?section=overview", headers);
       if (request !== state.detailRequestId || current !== state.model) return;
       var changed = overview.lastSequence !== current.lastSequence || overview.run.updatedAt !== current.run.updatedAt ||
-        overview.run.status !== current.run.status || overview.run.currentStepId !== current.run.currentStepId ||
-        overview.provider !== current.provider;
+        overview.run.status !== current.run.status || overview.run.currentStepId !== current.run.currentStepId;
       // Evidence files and nested workflows can change without a parent event.
       var recheck = (current.run.status === "paused" || (current.actionSnapshot.receipts || []).some(function(r) { return r.status === "running"; })) && Date.now() - (current.checkedAt || 0) >= 5000;
       if (changed || recheck || current.actionSnapshot.pendingRefresh) {
@@ -482,6 +481,11 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
           view.stale = true;
           if (!view.panel.hidden && !view.loading) void loadSection(id);
         });
+      } else if (overview.provider !== current.provider || overview.attempt !== current.attempt ||
+          JSON.stringify(overview.children) !== JSON.stringify(current.children) ||
+          JSON.stringify(overview.budgets) !== JSON.stringify(current.budgets)) {
+        Object.assign(current, overview);
+        elements.workspace.querySelector(".run-header").replaceWith(runHeader(current.run));
       } else if (current.run.startedAt && !current.run.finishedAt) {
         elements.workspace.querySelector(".summary-grid").replaceWith(summaryGrid(current.run));
       }

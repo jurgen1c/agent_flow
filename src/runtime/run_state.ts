@@ -2445,12 +2445,13 @@ export class AgentFlowRunStateStore {
     }
   }
 
-  runningStepProvider(runId: string, stepId: string): string | null {
+  runningStepProviders(runId: string): Map<string, string> {
     this.assertOpen();
-    return this.database.get<Pick<SessionRow, "provider">>(
-      `SELECT provider FROM sessions WHERE run_id = ? AND step_id = ? AND status = 'running'
-       ORDER BY updated_at DESC, id LIMIT 1`, [runId, stepId]
-    )?.provider ?? null;
+    const rows = this.database.all<{ step_id: string; provider: string }>(
+      `SELECT step_id, provider FROM sessions WHERE run_id = ? AND step_id IS NOT NULL AND status = 'running'
+       ORDER BY updated_at, id`, [runId]
+    );
+    return new Map(rows.map(row => [row.step_id, row.provider]));
   }
 
   getSession(runId: string, id: string): AgentFlowSessionRecord | null {

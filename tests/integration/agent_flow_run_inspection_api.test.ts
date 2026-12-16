@@ -2353,3 +2353,23 @@ test("reopening a failed evidence preview retries once and replaces the error", 
   expect(rows).toHaveLength(3);
   expect(rows.at(-1)?.textContent).toBe("checked");
 });
+
+test("live child links and budget usage refresh without parent events", async () => {
+  const { AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT: js } = await import("../../src/runtime/run_inspection_ui");
+  const run = { id: "parent", status: "running" };
+  const overview = { run, lastSequence: 8, children: ["worker"], budgets: [{ kind: "model_calls", used: 2, limit: 3 }] };
+  const state = { token: "token", lastList: Date.now(), selectedRunId: run.id, sectionViews: {}, runs: [run],
+    model: { ...overview, children: [], budgets: [], actionSnapshot: { receipts: [] } } };
+  let headers = 0;
+  const poll = vm.runInNewContext(`(function () {
+    ${js.slice(js.indexOf("async function poll()"), js.indexOf("  if (state.token) {"))}
+    return poll;
+  })()`, {
+    state, document: {}, elements: { tokenPanel: { hidden: true }, workspace: { querySelector: () => ({ replaceWith() {} }) } },
+    RUN_ID_HEADER: "run", api: async () => overview, runHeader() { headers++; }, setConnection() {}
+  });
+  await poll();
+  expect(headers).toBe(1);
+  expect(state.model.children).toEqual(overview.children);
+  expect(state.model.budgets).toEqual(overview.budgets);
+});

@@ -5245,8 +5245,10 @@ function recoveryFailureReference(
 ): AgentFlowRunStateValue | undefined {
   if (segments.length < 2 || segments.at(-1) !== "attempts") return undefined;
   const stepId = segments.slice(0, -1).join(".");
-  const attempts = store.listFailures(runId)
-    .filter((failure) => failure.stepId === stepId)
+  // Guard decisions have their own ordinals and never consumed a step attempt.
+  const attempts = store.listFailureMetadata(runId)
+    .filter(failure => failure.stepId === stepId && failure.classification !== "step_attempt_limit"
+      && !/^recovery:.*:attempt-/.test(failure.id))
     .map((failure) => failure.attempt ?? 1);
   return attempts.length === 0 ? undefined : Math.max(...attempts);
 }

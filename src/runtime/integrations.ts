@@ -257,6 +257,7 @@ export function isolatedAdapter(target: Target, config: AgentFlowConfiguredTarge
     const raw = await program(
       target.program!,
       {
+        kind: request.kind ?? "session_request",
         model: options?.model ?? config.model,
         profile: options?.profile ?? config.profile,
         reasoningEffort: options?.reasoningEffort ?? config.reasoning_effort,
@@ -269,7 +270,16 @@ export function isolatedAdapter(target: Target, config: AgentFlowConfiguredTarge
       "/",
       request.signal
     );
-    return JSON.parse(raw);
+    const response = JSON.parse(raw);
+    if (request.kind === "recovery" && record(response) && Object.hasOwn(response, "recovery_status")) {
+      const status = response.recovery_status;
+      const metadata = response.metadata ?? {};
+      if ((status !== "remediated" && status !== "unresolved") || !record(metadata) ||
+          (Object.hasOwn(metadata, "recovery_status") && metadata.recovery_status !== status))
+        throw new Error("Invalid isolated recovery status.");
+      return { ...response, metadata: { ...metadata, recovery_status: status } };
+    }
+    return response;
   };
   isolated.set(adapter, target);
   return adapter;

@@ -118,9 +118,21 @@ export function buildAgentFlowRunInspectionOverview(
   const step = run.currentStepId ? store.latestStepRecoveryState(run.id, run.currentStepId) : null;
   const workflow = run.context.workflow;
   const steps = isMapping(workflow) && Array.isArray(workflow.steps) ? workflow.steps : [];
-  const executing = run.currentStepId && run.status === "running" ? store.runningStepProvider(runId, run.currentStepId) : null;
   const active = collectWorkflowSteps(steps.filter(isMapping) as AgentFlowWorkflow["steps"])
     .find(item => typeof item.id === "string" && item.id.trim() === run.currentStepId);
+  let executing: string | undefined;
+  if (run.currentStepId && run.status === "running") {
+    const providers = store.runningStepProviders(runId);
+    executing = providers.get(run.currentStepId);
+    const members = active?.steps ?? active?.branches;
+    if (!executing && Array.isArray(members)) {
+      const names = members.flatMap(member => {
+        const provider = isMapping(member) && typeof member.id === "string" ? providers.get(member.id.trim()) : undefined;
+        return provider ? [provider] : [];
+      });
+      if (names.length) executing = [...new Set(names)].join(", ");
+    }
+  }
   const sessionId = isMapping(active) ? active.session ?? active.reviewer ?? active.to : null;
   const session = typeof sessionId === "string" && isMapping(workflow) && isMapping(workflow.sessions)
     ? workflow.sessions[sessionId.trim()] : null;
