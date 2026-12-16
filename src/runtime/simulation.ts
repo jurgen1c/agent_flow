@@ -184,6 +184,7 @@ interface SimulationState {
   failureAttempts: Map<string, number>;
   modelBudgetUsage: Map<string, number>;
   recoveryCycles: Map<string, number>;
+  recoveryInvocations: Map<string, number>;
   maxRecoveryCycles?: number;
   maxReviewCycles?: number;
   reviewCyclePathReviewIds: Map<string, Set<string>>;
@@ -320,6 +321,7 @@ export function simulateAgentFlowWorkflow(
     failureAttempts: new Map(),
     modelBudgetUsage: new Map(),
     recoveryCycles: new Map(),
+    recoveryInvocations: new Map(),
     maxRecoveryCycles: workflowRecoveryLimit(workflow),
     maxReviewCycles: workflowReviewLimit(workflow),
     reviewCyclePathReviewIds: collectAgentFlowReviewCyclePathReviewIds(workflow.steps),
@@ -2282,6 +2284,19 @@ function failureControl(
     if (guardControl !== undefined) return guardControl;
     const route = isRecord(onFailure.route_to) ? onFailure.route_to : undefined;
     const routeSession = nonEmptyString(route?.session);
+    if (routeSession !== undefined && simulationSessionCanMerge(state, routeSession) && staleSimulationApprovalIds(state).length > 0) {
+      state.terminalStates.push({ stepId: id, status: "failed" });
+      return { kind: "terminal", status: "failed" };
+    }
+    // Recovery calls accumulate across iterations, even on fallthrough
+    // routes that never revisit a target within an iteration.
+    const invocations = state.recoveryInvocations.get(id) ?? 0;
+    if (state.maxRecoveryCycles !== undefined && invocations >= state.maxRecoveryCycles) {
+      const status = simulationRecoveryLimitStatus(state);
+      state.terminalStates.push({ stepId: id, status });
+      return { kind: "terminal", status };
+    }
+    state.recoveryInvocations.set(id, invocations + 1);
     try {
       preflightSimulationRecoveryInputs(state, id, route, routeSession !== undefined);
       if (routeSession !== undefined) {
@@ -2300,10 +2315,6 @@ function failureControl(
       return { kind: "terminal", status: "unresolved" };
     }
     if (routeSession !== undefined) {
-      if (simulationSessionCanMerge(state, routeSession) && staleSimulationApprovalIds(state).length > 0) {
-        state.terminalStates.push({ stepId: id, status: "failed" });
-        return { kind: "terminal", status: "failed" };
-      }
       const budgetControl = simulationSessionBudgetControl(routeSession, id, state);
       if (budgetControl !== undefined) return budgetControl;
     }

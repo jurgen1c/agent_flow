@@ -773,6 +773,23 @@ function verifiedPreview(store: AgentFlowRunStateStore, artifact: AgentFlowArtif
     if (!preview) preview = { text, redacted: text !== raw };
     else if (text !== raw && (transformed || text !== preview.text)) return null;
     const meta = artifact.metadata;
+    // Promotion can preserve a replaced artifact's kind and metadata.
+    // Follow the current copy before considering any transform. Multiple
+    // retained copy sources cannot safely identify the current producer.
+    const copies = [
+      { run: meta.parentRunId, id: meta.sourceArtifactId, path: meta.sourcePath ?? path },
+      { run: meta.childRunId, id: meta.childArtifactId, path },
+      { run: meta.recoveryRunId, id: meta.recoveryArtifactId, path }
+    ].filter(copy => copy.run !== undefined || copy.id !== undefined);
+    if (copies.length > 1) return null;
+    const copy = copies[0];
+    if (copy) {
+      if (typeof copy.run !== "string" || typeof copy.id !== "string" || typeof copy.path !== "string") return null;
+      const source = store.getArtifactMetadataForInspection(copy.run, copy.path);
+      if (!source || source.id !== copy.id || source.checksum !== artifact.checksum) return null;
+      artifact = source;
+      continue;
+    }
     if (artifact.kind === "artifact_transform") {
       if (typeof meta.input !== "string" || typeof meta.inputChecksum !== "string") return null;
       const source = store.getArtifactMetadataForInspection(artifact.runId, meta.input);
@@ -781,14 +798,9 @@ function verifiedPreview(store: AgentFlowRunStateStore, artifact: AgentFlowArtif
       artifact = source;
       continue;
     }
-    const attachment = artifact.kind === "failure_attachment" && typeof meta.sourcePath === "string";
-    const run = attachment ? artifact.runId : meta.parentRunId ?? meta.childRunId ?? meta.recoveryRunId;
-    const sourceId = meta.sourceArtifactId ?? meta.childArtifactId ?? meta.recoveryArtifactId;
-    if (run === undefined && sourceId === undefined) return preview;
-    const sourcePath = meta.sourcePath ?? path;
-    if (typeof run !== "string" || typeof sourcePath !== "string") return null;
-    const source = store.getArtifactMetadataForInspection(run, sourcePath);
-    if (!source || (!attachment && source.id !== sourceId) || source.checksum !== artifact.checksum) return null;
+    if (artifact.kind !== "failure_attachment" || typeof meta.sourcePath !== "string") return preview;
+    const source = store.getArtifactMetadataForInspection(artifact.runId, meta.sourcePath);
+    if (!source || source.checksum !== artifact.checksum) return null;
     artifact = source;
   }
 }

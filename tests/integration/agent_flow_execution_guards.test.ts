@@ -4657,3 +4657,79 @@ test("plain resume reclaims paused parallel reviewers after executor loss", asyn
   }
   expect(store.getRun(id)?.context.executionRouting).toMatchObject({ visits: { reviews: 1 } });
 });
+
+test("preview checks the child answer promoted over a transform", async () => {
+  const { inspectionPreview } = await import("../../src/runtime/run_inspection");
+  const child = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "ask", type: "input_request", question: "Text?", save_as: "x.md" }
+  ], { name: "child" })));
+  const parent = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "render", type: "artifact_transform", input: "ticket.json", output: "x.md", transform: "jira_ticket_to_markdown" },
+    { id: "call", type: "workflow", workflow: "child", inputs: {}, outputs: ["x.md"], overwrite: true }
+  ])));
+  expect(validateAgentFlowWorkflow(parent)).toEqual({ valid: true, errors: [] });
+  const workflows = createAgentFlowWorkflowRegistry().register(parent.name, parent).register(child.name, child);
+  createAgentFlowLifecycleRun(store, { id, workflow: parent });
+  store.writeArtifact({ id: "fixture", runId: id, path: "ticket.json", kind: "fixture", contentType: "application/json",
+    content: JSON.stringify({ summary: "Public" }) });
+  await executeAgentFlowCommandPipeline(store, id, parent, undefined, undefined, undefined, undefined, workflows);
+  const preview = () => inspectionPreview(store, id, "x.md", store.getArtifact(id, "x.md")!.checksum!);
+  expect(preview()?.text).toContain("Public");
+  const action = await executeAgentFlowRunAction(store, id, {
+    action: "provide_input", guard: snapshot().guard, answer: "personal note"
+  }, { workflows });
+  expect(action.status).toBe("completed");
+  expect(store.readArtifact(id, "x.md").content.toString()).toContain("personal note");
+  expect(preview()).toBeNull();
+});
+
+test("async resume keeps the new receipt running when reclaiming a stale lease", async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "before", type: "command", command: "true", then: "pause" },
+    { id: "slow", type: "command", command: "sleep 0.4" }, done
+  ])));
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  expect((await executeAgentFlowCommandPipeline(store, id, workflow)).status).toBe("paused");
+  store.acquireRunLock(id, "run", { ttlMs: 60_000 });
+  store.beginReceipt(id, "abandoned", "resume", id);
+  store.beginReceipt(id, "external:abandoned", "post");
+  store.close();
+  store = await openAgentFlowRunState({ cwd });
+  const server = await startAgentFlowRunInspectionApi({ cwd, port: 0 });
+  try {
+    const response = await fetch(server.url + "/api/run/actions", { method: "POST",
+      headers: { "x-agent-flow-token": server.token, "x-agent-flow-run-id": id, "content-type": "application/json", prefer: "respond-async" },
+      body: JSON.stringify({ action: "resume", guard: snapshot().guard }) });
+    expect(response.status).toBe(202);
+    const { receiptId } = await response.json();
+    expect(store.receipt(id, receiptId)?.status).toBe("running");
+    expect(store.receipt(id, "abandoned")?.status).toBe("uncertain");
+    expect(store.receipt(id, "external:abandoned")?.status).toBe("uncertain");
+    for (let i = 0; i < 100 && store.receipt(id, receiptId)?.status === "running"; i++) await Bun.sleep(20);
+    expect(store.receipt(id, receiptId)?.status).toBe("completed");
+  } finally {
+    await server.close();
+  }
+});
+
+for (const limit of [1, 2]) test("simulated recovery invocations span loop iterations, limit=" + limit, async () => {
+  fs.writeFileSync(file("fix.md"), "Try repair.");
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "repeat", type: "loop", max_iterations: 2, body: [
+      { id: "check", type: "command", command: "false", on_failure: {
+        route_to: { session: "fixer", prompt: "fix.md" }, on_remediated: { then: "continue" }, on_unresolved: { then: "pause" }
+      } }
+    ] }, done
+  ], { style: "recovery_pipeline", limits: { max_recovery_cycles: limit }, sessions: { fixer: { provider: "fixture" } } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", () => ({
+    outputs: {}, metadata: { recovery_status: "remediated" }
+  }));
+  const run = await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers);
+  expect(run.status).toBe(limit === 1 ? "paused" : "completed");
+  expect(store.listEvents(id).filter(event => event.type === "recovery.completed")).toHaveLength(limit);
+  const sim = simulateAgentFlowWorkflow(workflow, { steps: { check: { outcome: "failed", recovery: "remediated" } } });
+  expect(sim.status).toBe(run.status);
+  expect(sim.visitedSteps.filter(visit => visit.id === "check")).toHaveLength(2);
+});

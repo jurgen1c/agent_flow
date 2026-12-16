@@ -806,7 +806,12 @@ export class AgentFlowRunStateStore {
     const timestamp = currentTimestamp(this.now);
     try {
       this.database.exec("BEGIN IMMEDIATE");
-      this.database.run("UPDATE action_receipts SET status='uncertain' WHERE run_id=? AND status='running'", [lock.runId]);
+      // Lock acquisition already retired abandoned inspector requests.
+      // The current resume may have recorded its own acceptance since then.
+      this.database.run(
+        "UPDATE action_receipts SET status='uncertain', updated_at=? WHERE run_id=? AND status='running' AND id GLOB 'external:*'",
+        [timestamp, lock.runId]
+      );
       const currentLock = this.database.get<Pick<RunLockRow, "owner_token" | "acquisition_id" | "owner_executor_id">>(
         "SELECT owner_token, acquisition_id, owner_executor_id FROM run_locks WHERE run_id = ?",
         [lock.runId]
