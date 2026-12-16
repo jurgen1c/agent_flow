@@ -354,8 +354,7 @@ export function loopCanCompleteNormally(loop: AgentFlowWorkflowStep): boolean {
 }
 
 export function executionReachability(steps: AgentFlowWorkflowStep[]) {
-  const { reachable, untypedFallthrough } = executionGraph(steps, collectStepLocations(steps));
-  return { reachable, untypedFallthrough };
+  return executionGraph(steps, collectStepLocations(steps));
 }
 
 export function stepControlRoutes(step: AgentFlowWorkflowStep, locations: { has(id: string): boolean }) {
@@ -530,7 +529,7 @@ function collectStepLocations(
   return locations;
 }
 
-function reachableFrom(start: string, graph: Map<string, Set<string>>): Set<string> {
+export function reachableFrom(start: string, graph: Map<string, Set<string>>): Set<string> {
   const reached = new Set<string>();
   const pending = [start];
   while (pending.length > 0) {

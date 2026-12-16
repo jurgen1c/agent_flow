@@ -5084,3 +5084,18 @@ for (const style of ["pipeline", "recovery_pipeline"]) test("distinct actions ca
   workflow.steps[4]!.output = "other.json";
   expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
 });
+
+test("mutually exclusive receipt producers are allowed until a route connects them", () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "ask", type: "input_request", question: "Message?", save_as: "message.md" },
+    { id: "route", type: "condition", if: "inputs.primary == true", then: "first_gate", else: "second_gate" },
+    ...["first", "second"].flatMap(name => [
+      { id: name + "_gate", type: "approval", reviewer: "human", on_approve: name, artifacts: ["message.md"] },
+      { id: name, type: "external_action", approval: name + "_gate", integration: "send", artifacts: ["message.md"],
+        output: "sent.json", overwrite: true, then: "complete" }
+    ])
+  ], { inputs: { primary: { type: "boolean" } } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  workflow.steps[5]!.then = "first_gate";
+  expect(validateAgentFlowWorkflow(workflow).errors.map(issue => issue.code)).toContain("workflow.external.receipt_collision");
+});

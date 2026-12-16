@@ -40,6 +40,7 @@ import {
   stepControlRoutes,
   successRoutes,
   executionReachability,
+  reachableFrom,
   isReviewBoundary,
   reviewMembers,
   workflowReviewCycleStepIds,
@@ -177,7 +178,7 @@ export function validateAgentFlowWorkflow(
   validateApprovalInvalidation(workflow, executableContexts, errors);
   validateParallelContracts(workflow, executableContexts, errors);
   const jumps = new Set(executableContexts.flatMap(c => directTargets(c.step)));
-  const receiptOwners = new Map<string, string>();
+  const receiptOwners = new Map<string, StepContext[]>();
   for (const context of executableContexts) {
     const { step, type } = context;
     if (type === "loop" || (type === "parallel" && executableReviewGroup(workflow, step))) {
@@ -216,14 +217,10 @@ export function validateAgentFlowWorkflow(
       }
       const gate = workflow.steps.find(candidate => nonEmptyString(candidate.id) === nonEmptyString(step.approval));
       const receipt = nonEmptyString(step.output);
-      if (receipt) {
-        const owner = receiptOwners.get(receipt);
-        if (owner !== undefined) {
-          addStepIssue(errors, context, "workflow.external.receipt_collision", "output",
-            `Action "${owner}" already owns receipt "${receipt}". Each action needs a distinct receipt path.`);
-        } else {
-          receiptOwners.set(receipt, context.id ?? context.path);
-        }
+      if (receipt && context.id) {
+        const owners = receiptOwners.get(receipt) ?? [];
+        owners.push(context);
+        receiptOwners.set(receipt, owners);
       }
       if (receipt && [gate, consent].some(approval => approval && stepOutputs(approval).includes(receipt)))
         addStepIssue(errors, context, "workflow.external.receipt_collision", "output",
@@ -243,6 +240,22 @@ export function validateAgentFlowWorkflow(
     if (type === "external_action" && (!nonEmptyString(step.integration) || !nonEmptyString(step.approval)
         || !Array.isArray(step.artifacts) || !step.artifacts.length || !step.artifacts.every(isNormalizedStaticAgentFlowArtifactPath)))
       addStepIssue(errors, context, "workflow.external.invalid", "integration", "External actions require an integration, approval and static artifacts.");
+  }
+  // Alternative producers are valid if no run can reach both. A jump may
+  // also visit the producers in the opposite order to their declarations.
+  let routes: ReturnType<typeof executionReachability> | undefined;
+  for (const [receipt, owners] of receiptOwners) {
+    if (owners.length < 2) continue;
+    routes ??= executionReachability(workflow.steps);
+    for (const owner of owners) {
+      if (!owner.id || !routes.reachable.has(owner.id)) continue;
+      const after = reachableFrom(owner.id, routes.graph);
+      const conflict = owners.find(other => other !== owner && other.id && after.has(other.id));
+      if (!conflict) continue;
+      addStepIssue(errors, conflict, "workflow.external.receipt_collision", "output",
+        `Action "${owner.id}" can already own receipt "${receipt}". Use a distinct receipt path.`);
+      break;
+    }
   }
   validateParallelWriters(workflow, executableContexts, errors);
   const reviewContexts = [
