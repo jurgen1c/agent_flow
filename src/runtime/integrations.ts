@@ -1,3 +1,4 @@
+import { executionReachability, reachableFrom } from "./disagreement";
 import { nestedExecutionFields } from "./step_traversal";
 import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
@@ -360,6 +361,19 @@ export function bindIntegrations(
   runtimes.set(registry, { targets, env, apiKeys });
 }
 
+function feedsDeployment(
+  routes: ReturnType<typeof executionReachability>, producer: AgentFlowWorkflowStep, deployment: AgentFlowWorkflowStep
+) {
+  const source = stepRef(producer.id);
+  return routes.reachable.has(source) && reachableFrom(source, routes.graph).has(stepRef(deployment.id));
+}
+
+function matchesDeploymentVerifier(verifier: Target | undefined, deployment: Target) {
+  return verifier?.driver === "program" && !!verifier.settings.environment &&
+    verifier.settings.repository === deployment.settings.repository &&
+    verifier.settings.environment === deployment.settings.from_environment;
+}
+
 export function checkBoundaries(
   workflow: AgentFlowWorkflow,
   registry: AgentFlowSessionProviderRegistry,
@@ -369,6 +383,7 @@ export function checkBoundaries(
   const runtime = runtimes.get(registry);
   const live = pin !== undefined;
   const groups = new Set<string>();
+  let routes: ReturnType<typeof executionReachability> | undefined;
   function scan(steps: AgentFlowWorkflowStep[], nested = false) {
     for (const step of steps) {
       if (!record(step)) continue;
@@ -384,15 +399,13 @@ export function checkBoundaries(
           throw new Error("Integration unavailable: " + step.integration);
         validateDeliverySettings(t);
         if (t.driver === "github.deploy") {
-          const producers = steps.filter(
-            (s) => stepRef(s.type) === "external_action" && Array.isArray(step.artifacts) && s.output === step.artifacts[0]
-          );
-          if (!producers.length || !producers.every(producer => {
-            const verifier = runtime.targets[String(producer.integration)];
-            return verifier?.driver === "program" && verifier.settings.environment &&
-              verifier.settings.repository === t.settings.repository &&
-              verifier.settings.environment === t.settings.from_environment;
-          })) throw new Error("Deployment requires a configured environment verifier receipt.");
+          const paths = routes ??= executionReachability(workflow.steps);
+          if (paths.reachable.has(stepRef(step.id))) {
+            const producers = steps.filter(s => stepRef(s.type) === "external_action" && Array.isArray(step.artifacts) &&
+              s.output === step.artifacts[0] && feedsDeployment(paths, s, step));
+            if (!producers.length || !producers.every(s => matchesDeploymentVerifier(runtime.targets[String(s.integration)], t)))
+              throw new Error("Deployment requires a configured environment verifier receipt.");
+          }
         }
         if (t.driver === "github.merge" || step.staging_consent !== undefined) {
           const consent = steps.find((s) => stepRef(s.id) === stepRef(step.staging_consent));
@@ -482,6 +495,10 @@ function proposal(
       if ((target.driver === "github.deploy" || producers.some(workspace)) &&
           (!producer || artifact.kind !== "action_receipt" || artifact.id !== "receipt:" + stepRef(producer.id)))
         throw new Error("Expected the original verification receipt.");
+      if (target.driver === "github.deploy" && (!producer ||
+          !matchesDeploymentVerifier(runtime.targets[String(producer.integration)], target) ||
+          !feedsDeployment(executionReachability(workflow.steps), producer, step)))
+        throw new Error("Expected a receipt from the configured environment verifier for this deployment.");
       publication = target.driver === "program" && !!producer && workspace(producer);
     }
     return { path, checksum: artifact.checksum, text };

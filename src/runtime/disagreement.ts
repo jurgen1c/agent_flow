@@ -354,7 +354,7 @@ export function loopCanCompleteNormally(loop: AgentFlowWorkflowStep): boolean {
 }
 
 export function executionReachability(steps: AgentFlowWorkflowStep[]) {
-  return executionGraph(steps, collectStepLocations(steps));
+  return executionGraph(steps, collectStepLocations(steps), true);
 }
 
 export function stepControlRoutes(step: AgentFlowWorkflowStep, locations: { has(id: string): boolean }) {
@@ -391,7 +391,7 @@ export function stepControlRoutes(step: AgentFlowWorkflowStep, locations: { has(
   return { targets, canAdvance };
 }
 
-function executionGraph(steps: AgentFlowWorkflowStep[], locations: Map<string, StepLocation>) {
+function executionGraph(steps: AgentFlowWorkflowStep[], locations: Map<string, StepLocation>, includeIterations = false) {
   const routes = new Map<string, Set<string>>([...locations.keys()].map((id) => [id, new Set()]));
   const fallsThrough = new Set<string>();
   const untypedFallthrough = new Set<string>();
@@ -479,6 +479,9 @@ function executionGraph(steps: AgentFlowWorkflowStep[], locations: Map<string, S
     if (frame !== null && (fallsThrough.has(id) || (type === "result" && nonEmptyString(step.status) === "continue"))) {
       const header = locations.get(frame)!;
       const loop = header.steps[header.index]!;
+      // Artifacts can survive into later iterations. Only the execution
+      // graph needs this edge, since review cycles have separate limits.
+      if (includeIterations && loop.max_iterations !== 1) edges.add(frame);
       // Duration alone can only time out. Explicit body jumps were followed above.
       if (loopCanCompleteNormally(loop)) exit(frame, { id: frame, from: from ?? id });
     }

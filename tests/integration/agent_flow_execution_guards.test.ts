@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { collectSessionRequestSteps, duplicateFixtureSessionStep } from "../../src/runtime/resume_runtime";
-import { bindIntegrations, checkBoundaries, externalOperation, integrationPin } from "../../src/runtime/integrations";
+import { bindIntegrations, checkBoundaries, describeAction, externalOperation, integrationPin, type Targets } from "../../src/runtime/integrations";
 import { executableReviewGroup } from "../../src/runtime/validation";
 import { runCli } from "../../src/cli/router";
 import {
@@ -5128,4 +5128,67 @@ for (const wait of [0, 1]) test("parallel simulation keeps a failed branch when 
   const simulation = simulateAgentFlowWorkflow(workflow, { steps: { check: { outcome: ["succeeded", "failed"] } } });
   expect(simulation.visitedSteps.map(step => step.id)).toContain("last");
   expect(simulation.status).toBe("failed");
+});
+
+for (const passes of [1, 2]) test("receipt ownership considers previous loop passes, bound=" + passes, () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "message", type: "input_request", question: "Message?", save_as: "message.md" },
+    { id: "loop", type: "loop", max_iterations: passes, then: "complete", body: [
+      { id: "ask", type: "input_request", question: "Ready?", save_as: "choice.json", overwrite: true },
+      { id: "pick", type: "condition", if: "artifacts.choice.ready == true", then: "approval", else: "save" },
+      { id: "save", type: "input_request", question: "Notes?", save_as: "sent.json" }
+    ] },
+    { id: "approval", type: "approval", reviewer: "human", on_approve: "send", artifacts: ["message.md"] },
+    { id: "send", type: "external_action", approval: "approval", integration: "post", artifacts: ["message.md"],
+      output: "sent.json", overwrite: true }
+  ])));
+  expect(validateAgentFlowWorkflow(workflow).errors.map(issue => issue.code))
+    .toEqual(passes === 1 ? [] : ["workflow.external.receipt_collision"]);
+});
+
+function deploymentBranches() {
+  const targets: Targets = {};
+  const repository = "team/app";
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "source", type: "input_request", question: "Source?", save_as: "source.json" },
+    { id: "choose", type: "condition", if: "inputs.primary == true", then: "check_a", else: "check_b" },
+    ...["a", "b"].flatMap(name => {
+      targets["check_" + name] = { driver: "program", program: process.execPath, settings: { repository, environment: name } };
+      targets["deploy_" + name] = { driver: "github.deploy", token_env: "TOKEN", settings: { repository,
+        from_environment: name, environment: "prod", revision_input: "sha", ref: "main", workflow: "deploy.yml" } };
+      return [
+        { id: "check_" + name, type: "approval", reviewer: "human", on_approve: "stage_" + name, artifacts: ["source.json"] },
+        { id: "stage_" + name, type: "external_action", integration: "check_" + name, approval: "check_" + name,
+          artifacts: ["source.json"], output: "stage.json", overwrite: true },
+        { id: "release_" + name, type: "approval", reviewer: "human", on_approve: "deploy_" + name, artifacts: ["stage.json"] },
+        { id: "deploy_" + name, type: "external_action", integration: "deploy_" + name, approval: "release_" + name,
+          artifacts: ["stage.json"], then: "complete" }
+      ];
+    })
+  ], { inputs: { primary: { type: "boolean" } } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const providers = createAgentFlowSessionProviderRegistry();
+  bindIntegrations(providers, targets, { TOKEN: "test" }, new Map());
+  return { workflow, providers, targets };
+}
+
+test("deployment preflight only considers verifier paths reaching that deployment", () => {
+  const { workflow, providers, targets } = deploymentBranches();
+  const check = () => checkBoundaries(workflow, providers, integrationPin(targets));
+  expect(check).not.toThrow();
+  workflow.steps[7]!.then = "release_a";
+  expect(check).toThrow(/environment verifier/);
+});
+
+test("deployment proposals verify the actual staging receipt producer", () => {
+  const { workflow, providers, targets } = deploymentBranches();
+  createAgentFlowLifecycleRun(store, { id, workflow, inputs: { primary: true } });
+  store.writeArtifact({ runId: id, stepId: "stage_b", id: "receipt:stage_b", path: "stage.json",
+    kind: "action_receipt", contentType: "application/json", content: "{}" });
+  expect(() => describeAction(store, id, workflow, workflow.steps[4]!, providers)).toThrow(/verifier/);
+  expect(describeAction(store, id, workflow, workflow.steps[8]!, providers)).toContain("deploy_b");
+  targets.check_b!.settings.repository = "team/other";
+  expect(() => describeAction(store, id, workflow, workflow.steps[8]!, providers)).toThrow(/verifier/);
+  targets.check_b!.settings = targets.check_a!.settings;
+  expect(() => describeAction(store, id, workflow, workflow.steps[4]!, providers)).toThrow(/verifier/);
 });
