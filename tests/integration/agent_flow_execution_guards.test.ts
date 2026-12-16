@@ -4155,3 +4155,30 @@ test("duration-only loop continuations need an explicit body exit", async () => 
   workflow.steps[0]!.body = [{ ...loop.body[0]!, then: "split" }];
   expect(executionBlockers(workflow).join(" ")).toContain("split (parallel) is simulation-only");
 });
+
+test("legacy unreachable child bindings still verify on resume", async () => {
+  const { loadAgentFlowProviderCatalog, serializeAgentFlowProviderBindings } = await import("../../src/runtime");
+  const configPath = file("installer.yml");
+  const configure = (model: string) => write("installer.yml", { version: 1, targets: {
+    localModel: { kind: "local", driver: "openai-compatible", model, base_url: "http://127.0.0.1:11434/v1", enabled: true }
+  } });
+  write(".agent-flow.yml", { version: 1, providers: { writer: { target: "localModel", kind: "local" } } });
+  configure("pinned");
+  const catalog = loadAgentFlowProviderCatalog({ cwd, configPath });
+  const providerBindings = serializeAgentFlowProviderBindings([catalog.bindings.writer!]);
+  write("child.yml", definition([{ id: "write", type: "session_request", session: "author",
+    prompt: "prompt.md", inputs: [], outputs: ["report.md"], context: { task: "write" } }, done],
+  { name: "child", sessions: { author: { provider: "writer" } } }));
+  write("flow.yml", definition([{ ...gate("approve"), on_approve: "complete" },
+    { id: "call", type: "workflow", workflow: "child", inputs: {}, outputs: ["report.md"] }, done]));
+  const start = await cli("run", "flow.yml", "--id", id, "--config", configPath);
+  expect(start.code, start.output).toBe(3);
+  const context = store.getRun(id)!.context;
+  expect(context.providerBindings).toBeUndefined();
+  store.updateRun(id, { context: { ...context, providerBindings } });
+  const approve = () => executeAgentFlowRunAction(store, id, { action: "approve", guard: snapshot().guard }, { config: { configPath } });
+  configure("changed");
+  await expect(approve()).rejects.toMatchObject({ code: "AGENT_FLOW_PROVIDER_CONFIG_DRIFT" });
+  configure("pinned");
+  expect((await approve()).status).toBe("completed");
+});

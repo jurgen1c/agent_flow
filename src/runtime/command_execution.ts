@@ -494,30 +494,34 @@ export function preflightExecutionBindings(
     groups.set(candidate, reachableGroups);
     if (blockers.length) throw new AgentFlowRunStateError(blockers.join(" "), "AGENT_FLOW_EXECUTION_UNSUPPORTED");
   }
+  // Older snapshots also pinned aliases from unreachable children. Check every
+  // saved fingerprint without adding those workflows to execution preflight.
+  const persisted = run.context.providerBindings;
+  const aliases = new Set(Object.keys(mapping(persisted) ?? {}));
   for (const bindingWorkflow of bindingWorkflows) {
     for (const session of Object.values(bindingWorkflow.sessions ?? {})) {
-      if (session === null || typeof session !== "object" || Array.isArray(session)) continue;
-      const provider = normalizedTarget((session as AgentFlowYamlMapping).provider);
-      if (provider === undefined || Object.hasOwn(bindings, provider)) continue;
-      if (provider === "codex") continue;
-      const descriptor = providers.describe(provider);
-      if (descriptor?.target === undefined || descriptor.driver === undefined
-          || descriptor.fingerprint === undefined) continue;
-      bindings[provider] = {
-        target: descriptor.target,
-        kind: descriptor.kind,
-        driver: descriptor.driver,
-        ...(descriptor.model === undefined ? {} : { modelHash: hashAgentFlowProviderModel(descriptor.model) }),
-        ...(descriptor.profile === undefined ? {} : { profile: descriptor.profile }),
-        ...(descriptor.reasoningEffort === undefined
-          ? {}
-          : { reasoningEffort: descriptor.reasoningEffort }),
-        fingerprint: descriptor.fingerprint
-      };
+      const provider = normalizedTarget(mapping(session)?.provider);
+      if (provider) aliases.add(provider);
     }
   }
+  for (const provider of aliases) {
+    if (provider === "codex") continue;
+    const descriptor = providers.describe(provider);
+    if (descriptor?.target === undefined || descriptor.driver === undefined
+        || descriptor.fingerprint === undefined) continue;
+    bindings[provider] = {
+      target: descriptor.target,
+      kind: descriptor.kind,
+      driver: descriptor.driver,
+      ...(descriptor.model === undefined ? {} : { modelHash: hashAgentFlowProviderModel(descriptor.model) }),
+      ...(descriptor.profile === undefined ? {} : { profile: descriptor.profile }),
+      ...(descriptor.reasoningEffort === undefined
+        ? {}
+        : { reasoningEffort: descriptor.reasoningEffort }),
+      fingerprint: descriptor.fingerprint
+    };
+  }
 
-  const persisted = run.context.providerBindings;
   if (persisted !== undefined && !isDeepStrictEqual(persisted, bindings)) {
     throw new AgentFlowRunStateError(
       `Agent Flow run ${run.id} provider configuration changed after the run was created. Restore the pinned targets or start a new run ID.`,

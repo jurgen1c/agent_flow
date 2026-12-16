@@ -56,8 +56,9 @@ export function hash(value: unknown): string {
 export const integrationPin = (targets: Targets) => "v2:" + hash(targets);
 const versionedPin = (pin: unknown) => typeof pin === "string" && pin.startsWith("v2:");
 
-function calendarInstant(value: string | undefined) {
-  const match = /^(\d{4}-\d\d-\d\d)(T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)(?:\.(\d+))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/i.exec(value ?? "");
+function calendarInstant(value: unknown) {
+  if (typeof value !== "string") throw new Error("Calendar timestamps must be strings.");
+  const match = /^(\d{4}-\d\d-\d\d)(T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)(?:\.(\d+))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/i.exec(value);
   // Parse only whole seconds. Date.parse truncates longer fractions to milliseconds.
   const time = match ? Date.parse(match[1] + match[2] + match[4]) : NaN;
   if (!match || !Number.isFinite(time) || new Date(match[1]!).toISOString().slice(0, 10) !== match[1])
@@ -65,7 +66,7 @@ function calendarInstant(value: string | undefined) {
   return { time, fraction: match[3] ?? "" };
 }
 
-export function compareCalendarInstants(left: string | undefined, right: string | undefined): number {
+export function compareCalendarInstants(left: unknown, right: unknown): number {
   const a = calendarInstant(left);
   const b = calendarInstant(right);
   if (a.time !== b.time) return a.time - b.time;

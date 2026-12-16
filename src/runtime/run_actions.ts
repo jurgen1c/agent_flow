@@ -439,7 +439,8 @@ function restoreActionProviders(
   );
   const required = new Set(workflows.flatMap(candidate => collectRequiredWorkflowProviders(candidate)));
   let providers = runtime.sessionProviders;
-  if (!providers && !required.size && !runtime.config && run.context.livePin === undefined) providers = createAgentFlowSessionProviderRegistry();
+  if (!providers && !required.size && !runtime.config && run.context.livePin === undefined && run.context.providerBindings === undefined)
+    providers = createAgentFlowSessionProviderRegistry();
   if (!providers) {
     const resolved = resolveResumeRuntime(run, { cwd: store.repoRoot, ...runtime.config }, store, runtime.mcpCalls);
     if ("exitCode" in resolved) {

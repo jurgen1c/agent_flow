@@ -431,6 +431,8 @@ test("Calendar binds confirmation and reconciliation to the approved invitation"
     }]).send(reconcile);
     expect(await response("123400")).toMatchObject({ id: sha });
     await expect(response("1235")).rejects.toThrow("Event unconfirmed");
+    await expect(mock("calendar", settings, [{ ...event, start: { dateTime: [settings.start] } }])
+      .send(reconcile)).rejects.toThrow(/Calendar/);
     for (const edit of [{ recurrence: ["RRULE:FREQ=WEEKLY"] }, { recurringEventId: "series" },
       { conferenceData: { conferenceSolution: { key: { type: "hangoutsMeet" } } } },
       { hangoutLink: "https://meet.google.com/abc-defg-hij" }]) {
