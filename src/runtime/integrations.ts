@@ -1,4 +1,5 @@
 import { executionReachability, reachableFrom } from "./disagreement";
+import { reachableProviderSessions } from "./provider_sessions";
 import { nestedExecutionFields } from "./step_traversal";
 import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
@@ -451,11 +452,17 @@ export function checkBoundaries(
   const pinFor = versionedPin(pin) ? integrationPin : legacyHash;
   if (live && (!runtime || pin !== pinFor(runtime.targets) || workflow.notify?.length))
     throw new Error("Integration bindings changed or workflow enables unguarded notifications.");
+  let offlineSessions: Set<string> | undefined;
   for (const [name, session] of Object.entries(workflow.sessions ?? {})) {
     if (!record(session)) continue;
     const alias = String(session.provider).trim();
     const target = isolated.get(registry.get(alias)!);
     if (target) {
+      // Several sessions may share this alias, including unused ones.
+      if (!live && !groups.has(name)) {
+        offlineSessions ??= reachableProviderSessions(workflow);
+        if (!offlineSessions.has(name)) continue;
+      }
       if (session.resume === true) throw new Error("An isolated model requires a fresh session: " + name);
       if (!runtime || !ready(target, runtime.env)) throw new Error("Unavailable isolated model program: " + alias);
       continue;

@@ -5503,3 +5503,26 @@ for (const terminal of [true, false]) test("cycle validation follows only possib
   const result = validateAgentFlowWorkflow(workflow);
   expect(result.errors.map(error => error.code)).toEqual(terminal ? [] : ["workflow.control_flow.cycle.unbounded"]);
 });
+
+for (const mode of ["unreachable", "reachable", "live"]) test("isolated sessions sharing an alias respect offline reachability, " + mode, async () => {
+  const program = file("wrapper");
+  fs.writeFileSync(program, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+  write(".agent-flow.yml", { version: 1, providers: { writer: { target: "model", kind: "frontier" } },
+    integrations: { writer: "wrapper" } });
+  write("installer.yml", { version: 1, targets: { model: { driver: "codex-cli", kind: "frontier", model: "test", enabled: true } },
+    integration_targets: { wrapper: { driver: "isolated", program } } });
+  const draft = (session: string) => ({ id: session, type: "session_request", session,
+    prompt: "prompt.md", inputs: [], context: { task: "write" }, outputs: [session + ".md"] });
+  write("flow.yml", definition([
+    gate("start"), draft("fresh"), ...(mode === "reachable" ? [] : [done]), draft("continued")
+  ], { sessions: { fresh: { provider: "writer" }, continued: { provider: "writer", resume: true } },
+    limits: { max_frontier_calls: 3 } }));
+  const result = await cli("run", "flow.yml", "--id", id, "--config", "installer.yml", ...(mode === "live" ? ["--live"] : []));
+  if (mode === "unreachable") {
+    expect(result.code, result.output).toBe(3);
+    expect(snapshot().waiting?.stepId).toBe("start");
+  } else {
+    expect(result.output).toContain("An isolated model requires a fresh session: continued");
+    expect(store.getRun(id)).toBeNull();
+  }
+});
