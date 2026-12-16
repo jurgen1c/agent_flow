@@ -5469,3 +5469,18 @@ for (const stage of ["gate", "plain", "interrupted", "run"]) test("resume pins t
   }
   expect(store.readArtifact(id, "x.md").content.toString()).toBe("replacement");
 });
+
+for (const variant of ["simple", "nested", "skip", "continue"]) test("handoff lint follows loop body exits, " + variant, async () => {
+  const { lintAgentFlowWorkflow } = await import("../../src/runtime");
+  const write = { id: "write", type: "command", command: "echo draft > temp.md", outputs: ["temp.md"] };
+  const body = variant === "nested" ? [{ id: "inner", type: "loop", max_iterations: 1, body: [write] }]
+    : variant === "skip" ? [{ id: "choose", type: "condition", if: "inputs.ok == true", then: "write", else: "pass" }, write]
+    : variant === "continue" ? [write, { id: "end", type: "result", status: "continue" }] : [write];
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "repeat", type: "loop", max_iterations: 1, body },
+    { id: "pass", type: "handoff", from: "author", to: "reader", artifacts: ["temp.md"] }
+  ], { inputs: { ok: { type: "boolean" } }, sessions: { author, reader: reviewer } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const warnings = lintAgentFlowWorkflow(workflow).warnings.filter(warning => warning.code === "workflow.lint.artifact.read_before_write");
+  expect(warnings.map(warning => warning.stepId)).toEqual(variant === "skip" ? ["pass"] : []);
+});

@@ -153,6 +153,21 @@ test("restores a CLI fixture on approval and refuses missing providers before ac
   expect(store.readArtifact("ticket", "plan.md").content.toString()).toBe("plan");
 });
 
+test("run searches preserve question marks and trailing review filters", async () => {
+  await start([gate], { name: "why?not" });
+  await start([gate], { name: "why" }, "other");
+  await start([command("done", "true")], { name: "why?not" }, "finished");
+  const server = await startAgentFlowRunInspectionApi({ cwd, port: 0, readOnly: true });
+  try {
+    const response = await fetch(server.url + "/api/runs?q=why?not&review=1", {
+      headers: { "x-agent-flow-token": server.token }
+    });
+    expect((await response.json()).runs.map((row: { id: string }) => row.id)).toEqual(["ticket"]);
+  } finally {
+    await server.close();
+  }
+});
+
 test("pages runs and events and bounds checksum-pinned previews with controls disabled", async () => {
   await start([gate]);
   await start([command("done", "true")], {}, "second");

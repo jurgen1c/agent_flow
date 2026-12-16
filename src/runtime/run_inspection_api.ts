@@ -257,7 +257,8 @@ async function handleInspectionRequest(
       databasePath: context.databasePath
     });
     try {
-      const parameters = new URLSearchParams((request.url ?? "").split("?")[1] ?? "");
+      const target = request.url ?? "/";
+      const parameters = new URLSearchParams(target.slice(requestPath.length + 1));
       if (route.kind === "list") {
         const limit = integerQueryParameter(parameters, "limit", 100, 1, 200);
         let before: [string, string] | undefined;
@@ -301,7 +302,7 @@ async function handleInspectionRequest(
         sendJson(response, 200, { items, more: events.length > limit, lastSequence: items.at(-1)?.sequence ?? sortValue });
         return;
       }
-      const query = inspectionQuery(request.url ?? "/");
+      const query = inspectionQuery(parameters);
       if (query.section === "overview") {
         sendJson(response, 200, store.withRunStateReadTransaction(() => buildAgentFlowRunInspectionOverview(store, route.runId)));
         return;
@@ -523,14 +524,11 @@ function rawRequestPath(requestTarget: string): string {
   return queryIndex === -1 ? requestTarget : requestTarget.slice(0, queryIndex);
 }
 
-function inspectionQuery(requestTarget: string): {
+function inspectionQuery(parameters: URLSearchParams): {
   section: "overview" | "state" | AgentFlowRunInspectionSection | null;
   offset: number;
   limit: number;
 } {
-  const queryIndex = requestTarget.indexOf("?");
-  if (queryIndex === -1) return { section: null, offset: 0, limit: 100 };
-  const parameters = new URLSearchParams(requestTarget.slice(queryIndex + 1));
   const rawSection = parameters.get("section");
   if (rawSection === null) return { section: null, offset: 0, limit: 100 };
   const sections = new Set([

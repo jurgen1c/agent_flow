@@ -472,7 +472,7 @@ export function lintAgentFlowWorkflow(
   lintReviewCycles(workflow, warnings);
   lintCommands(contexts, warnings);
   lintComplexity(contexts, warnings);
-  lintArtifactOverwrites(contexts, warnings);
+  lintArtifactOverwrites(workflow.steps, contexts, warnings);
 
   return { warnings };
 }
@@ -3199,12 +3199,13 @@ function lintComplexity(contexts: StepContext[], warnings: AgentFlowWorkflowIssu
 }
 
 function lintArtifactOverwrites(
+  steps: AgentFlowWorkflowStep[],
   contexts: StepContext[],
   warnings: AgentFlowWorkflowIssue[]
 ): void {
   const producers = new Map<string, StepContext[]>();
   const seenOutputs = new Map<string, StepContext>();
-  const dominators = controlFlowDominators(contexts);
+  const dominators = controlFlowDominators(steps, contexts);
 
   for (const context of contexts) {
     for (const { output, outputContext } of stepOutputContexts(context)) {
@@ -3519,7 +3520,10 @@ function directTargets(step: AgentFlowWorkflowStep): string[] {
   return targets;
 }
 
-function buildControlFlowGraph(contexts: StepContext[]): Map<string, string[]> {
+function buildControlFlowGraph(
+  contexts: StepContext[],
+  execution?: ReturnType<typeof executionReachability>
+): Map<string, string[]> {
   const idCounts = new Map<string, number>();
   contexts.forEach((context) => {
     if (context.id !== undefined) {
@@ -3555,6 +3559,12 @@ function buildControlFlowGraph(contexts: StepContext[]): Map<string, string[]> {
       const id = first === undefined ? undefined : nonEmptyString(first.id);
       return id !== undefined && ids.has(id) ? [id] : [];
     });
+    // For linting, use actual loop body exits. Keep the structural entries
+    // for parallel branches without their own independent execution route.
+    if (execution?.reachable.has(context.id)) {
+      const edges = execution.graph.get(context.id)!;
+      return [[context.id, [...new Set([...edges, ...nestedEntries])]] as const];
+    }
     const { targets, canAdvance } = stepControlRoutes(context.step, ids);
     const explicit = [...targets.filter(target => ids.has(target)), ...nestedEntries];
     const next = canAdvance ? fallthrough.get(context.id) : undefined;
@@ -3599,8 +3609,9 @@ export function executionPreflight(workflow: AgentFlowWorkflow) {
   return { blockers: [...new Set(blockers)], reachableGroups };
 }
 
-function controlFlowDominators(contexts: StepContext[]): Map<string, Set<string>> {
-  const graph = buildControlFlowGraph(contexts);
+function controlFlowDominators(steps: AgentFlowWorkflowStep[], contexts: StepContext[]): Map<string, Set<string>> {
+  const graph = buildControlFlowGraph(contexts,
+    contexts.some(context => context.type === "loop") ? executionReachability(steps) : undefined);
   const entry = contexts.find((context) => context.depth === 0 && context.id !== undefined && graph.has(context.id))?.id;
 
   if (entry === undefined) {
