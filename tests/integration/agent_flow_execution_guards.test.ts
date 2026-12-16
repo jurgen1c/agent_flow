@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { collectSessionRequestSteps, duplicateFixtureSessionStep } from "../../src/runtime/resume_runtime";
-import { externalOperation } from "../../src/runtime/integrations";
+import { bindIntegrations, checkBoundaries, externalOperation, integrationPin } from "../../src/runtime/integrations";
 import { runCli } from "../../src/cli/router";
 import {
   buildAgentFlowRunActionSnapshot, buildAgentFlowRunInspectionOverview, buildAgentFlowWorkflowGraph, createAgentFlowLifecycleRun, createAgentFlowSessionProviderRegistry,
@@ -4941,6 +4941,9 @@ test("condition branch IDs cannot shadow inspector approval requirements or rout
   expect(snapshot().waiting).toMatchObject({
     stepId: "review", requireChangeReason: true, routes: { approve: "complete", reject: "done" }
   });
+  expect(snapshot().actions.find(item => item.action === "reject")).toMatchObject({
+    label: "Reject", confirmation: 'Reject this gate and route to step "done"?'
+  });
 });
 
 for (const abandoned of [true, false]) test("cancellation retires unconfirmed deliveries, abandoned=" + abandoned, async () => {
@@ -4962,4 +4965,62 @@ for (const abandoned of [true, false]) test("cancellation retires unconfirmed de
     await store.settleExternalReceipt(id, key, "completed", "{}");
     expect(store.receipt(id, key)?.status).toBe("completed");
   }
+});
+
+test("parallel reviewer lookup ignores condition metadata with the reviewer ID", async () => {
+  const workflow = reviewCycle("cancel");
+  workflow.inputs = { ready: { type: "boolean" } };
+  workflow.steps = [{ id: "route", type: "condition",
+    branches: [{ id: "left", if: "inputs.ready == true", then: "reviews" }], else: "fail" }, workflow.steps[0]!];
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow, inputs: { ready: true } });
+  store.writeArtifact({ id: "patch", runId: id, path: "patch.md", kind: "fixture", contentType: "text/plain", content: "diff" });
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", request => ({
+    outputs: { [request.outputs[0]!]: JSON.stringify({ status: "approved", findings: [] }) }
+  }));
+  expect((await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers)).status).toBe("completed");
+  expect(store.getArtifact(id, "left.json")).not.toBeNull();
+});
+
+test("live preflight distinguishes condition metadata from executable commands", () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "route", type: "condition", branches: [{ type: "command", if: "inputs.ready == true", then: "done" }], else: "fail" }, done
+  ], { inputs: { ready: { type: "boolean" } } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const providers = createAgentFlowSessionProviderRegistry();
+  bindIntegrations(providers, {}, {}, new Map());
+  const check = () => checkBoundaries(workflow, providers, integrationPin({}));
+  expect(check).not.toThrow();
+  workflow.steps.push({ id: "shell", type: "loop", body: [{ id: "work", type: "command", command: "true" }] });
+  expect(check).toThrow(/unrestricted command/);
+});
+
+test("rejection confirmation explains default cancellation even with mandatory feedback", async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "gate", type: "approval", reviewer: "human", artifacts: ["patch.md"], require_change_reason: true, on_approve: "complete" }
+  ])));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  store.writeArtifact({ id: "patch", runId: id, path: "patch.md", kind: "fixture", contentType: "text/plain", content: "diff" });
+  await executeAgentFlowCommandPipeline(store, id, workflow);
+  const reject = snapshot().actions.find(item => item.action === "reject")!;
+  expect(reject.confirmation).toContain("cancel");
+  expect(reject.label).toBe("Reject");
+  expect((await executeAgentFlowRunAction(store, id, { action: "reject", reason: "Stop", guard: snapshot().guard })).status).toBe("cancelled");
+});
+
+test("cancellation retires an abandoned inspector request while confirming the cancellation", async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([done])));
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  store.acquireRunLock(id, "run", { ttlMs: 60_000 });
+  store.actionRequest = { id: "pending", action: "resume", runId: id };
+  store.transitionRunWithEvent(id, { status: "running", allowedFrom: ["pending"], event: { type: "run.resume" } });
+  store.close();
+  store = await openAgentFlowRunState({ cwd });
+  store.actionRequest = { id: "stop", action: "cancel", runId: id };
+  await executeAgentFlowRunAction(store, id, { action: "cancel", guard: snapshot().guard });
+  expect(store.receipt(id, "stop")?.status).toBe("completed");
+  expect(store.receipt(id, "pending")?.status).toBe("uncertain");
+  store.finishReceipt(id, "pending", "completed");
+  expect(store.receipt(id, "pending")?.status).toBe("completed");
 });

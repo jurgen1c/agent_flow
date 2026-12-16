@@ -573,12 +573,7 @@ export class AgentFlowRunStateStore {
       }
       recoveredStaleLock = existing !== null;
       if (recoveredStaleLock) {
-        // A child can be the only active executor for a parent-owned inspector action.
-        this.database.run(
-          `UPDATE action_receipts SET status='uncertain', result=NULL, updated_at=?
-           WHERE status='running' AND id NOT LIKE 'external:%' AND (run_id=? OR result=?)`,
-          [acquiredAt, runId, `executor:${runId}`]
-        );
+        this.markUnconfirmedInspectorRequests(runId, acquiredAt);
       }
       this.database.run(
         `INSERT INTO run_locks (run_id, owner_token, acquisition_id, owner_executor_id, owner_process_id, operation, acquired_at, expires_at)
@@ -790,6 +785,15 @@ export class AgentFlowRunStateStore {
         "AGENT_FLOW_RUN_LOCK_LOST",
         { cause: signal.reason }
       );
+  }
+
+  private markUnconfirmedInspectorRequests(runId: string, timestamp: string) {
+    // A child can be the only active executor for a parent-owned inspector action.
+    this.database.run(
+      `UPDATE action_receipts SET status='uncertain', result=NULL, updated_at=?
+       WHERE status='running' AND id NOT LIKE 'external:%' AND (run_id=? OR result=?)`,
+      [timestamp, runId, `executor:${runId}`]
+    );
   }
 
   private markUnconfirmedDeliveries(runId: string, timestamp: string) {
@@ -1366,6 +1370,7 @@ export class AgentFlowRunStateStore {
         );
       }
       this.recordActionTransition(runId, input.status);
+      if (input.status === "cancelled") this.markUnconfirmedInspectorRequests(runId, timestamp);
       this.appendNextEvent(runId, input.event);
       const run = this.requireRun(runId);
       if (manageTransaction) this.database.exec("COMMIT");

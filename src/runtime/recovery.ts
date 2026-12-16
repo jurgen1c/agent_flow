@@ -1,3 +1,4 @@
+import { collectWorkflowSteps, referencedWorkflowNames } from "./step_traversal";
 import {
   AgentFlowRunStateError,
   MAX_AGENT_FLOW_RECOVERY_CONTEXT_BYTES,
@@ -202,7 +203,7 @@ function assertAcyclicWorkflowRegistry(
 }
 
 function referencedNestedWorkflowNames(steps: AgentFlowWorkflowStep[]): string[] {
-  return [...new Set(workflowSteps(steps).flatMap((step) =>
+  return [...new Set(collectWorkflowSteps(steps).flatMap((step) =>
     typeof step.type === "string" && step.type.trim() === "workflow"
       && typeof step.workflow === "string" && step.workflow.trim().length > 0
       ? [step.workflow.trim()]
@@ -225,7 +226,7 @@ function assertWorkflowStepInputContracts(
   roots.forEach(visit);
   for (const parentName of [...reachable].sort()) {
     const parent = registry.get(parentName)!;
-    for (const step of workflowSteps(parent.steps)) {
+    for (const step of collectWorkflowSteps(parent.steps)) {
       if (typeof step.type !== "string" || step.type.trim() !== "workflow") continue;
       if (typeof step.workflow !== "string" || step.workflow.trim().length === 0) continue;
       const childName = step.workflow.trim();
@@ -282,7 +283,7 @@ function assertWorkflowStepInputContracts(
 
 function workflowDeclaredOutputPaths(workflow: AgentFlowWorkflow): Set<string> {
   const outputs = new Set<string>();
-  for (const step of workflowSteps(workflow.steps)) {
+  for (const step of collectWorkflowSteps(workflow.steps)) {
     const stepId = typeof step.id === "string" ? step.id.trim() : "";
     const type = typeof step.type === "string" ? step.type.trim() : "";
     const candidates: unknown[] = [
@@ -338,49 +339,6 @@ export function validateAgentFlowWorkflowStepInputExpressions(
     }
   }
   return undefined;
-}
-
-function workflowSteps(steps: AgentFlowWorkflowStep[]): AgentFlowWorkflowStep[] {
-  const collected: AgentFlowWorkflowStep[] = [];
-  const visit = (step: AgentFlowWorkflowStep): void => {
-    collected.push(step);
-    for (const field of ["body", "steps", "branches"] as const) {
-      const nested = step[field];
-      if (Array.isArray(nested)) nested.forEach((candidate) => {
-        if (candidate !== null && typeof candidate === "object" && !Array.isArray(candidate)) {
-          visit(candidate as AgentFlowWorkflowStep);
-        }
-      });
-    }
-  };
-  steps.forEach(visit);
-  return collected;
-}
-
-function referencedWorkflowNames(steps: AgentFlowWorkflowStep[]): string[] {
-  const names = new Set<string>();
-  const visit = (step: AgentFlowWorkflowStep): void => {
-    if (typeof step.type === "string" && step.type.trim() === "workflow"
-        && typeof step.workflow === "string" && step.workflow.trim().length > 0) {
-      names.add(step.workflow.trim());
-    }
-    const onFailure = step.on_failure;
-    if (onFailure !== null && typeof onFailure === "object" && !Array.isArray(onFailure)) {
-      const route = onFailure.route_to;
-      if (route !== null && typeof route === "object" && !Array.isArray(route)
-          && typeof route.workflow === "string" && route.workflow.trim().length > 0) {
-        names.add(route.workflow.trim());
-      }
-    }
-    for (const field of ["body", "steps", "branches"] as const) {
-      const nested = step[field];
-      if (Array.isArray(nested)) nested.forEach((candidate) => {
-        if (candidate !== null && typeof candidate === "object" && !Array.isArray(candidate)) visit(candidate as AgentFlowWorkflowStep);
-      });
-    }
-  };
-  steps.forEach(visit);
-  return [...names].sort();
 }
 
 export function injectAgentFlowRecoveryContext(

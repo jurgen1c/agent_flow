@@ -1,3 +1,4 @@
+import { nestedExecutionFields } from "./step_traversal";
 import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
@@ -418,7 +419,7 @@ export function checkBoundaries(
       }
       if (live && ["workflow", "command", "mcp_call", "artifact_transform"].includes(type))
         throw new Error("Guarded runs cannot execute unrestricted command, MCP, transform or child workflow steps.");
-      for (const field of ["body", "steps", "branches"]) {
+      for (const field of nestedExecutionFields(step)) {
         const children = step[field];
         if (!Array.isArray(children)) continue;
         if (type === "parallel" && (live || !reachableGroups || reachableGroups.has(String(step.id).trim())))

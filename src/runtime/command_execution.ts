@@ -1,3 +1,4 @@
+import { nestedExecutionFields } from "./step_traversal";
 import fs from "node:fs";
 import path from "node:path";
 import { checkBoundaries, describeAction, executeExternal, externalOperation, UncertainDelivery } from "./integrations";
@@ -576,7 +577,7 @@ function referencedRuntimeWorkflowReferences(
     if (recoveryWorkflow !== undefined && !references.has(recoveryWorkflow) && canCall(step)) {
       references.set(recoveryWorkflow, true);
     }
-    for (const field of ["body", "steps", "branches"] as const) {
+    for (const field of nestedExecutionFields(step)) {
       const nested = step[field];
       if (Array.isArray(nested)) nested.filter(isWorkflowStep).forEach(visit);
     }
@@ -3702,7 +3703,7 @@ function persistWaitingStepResume(
     }
     if (outcome === "reject" && !response.refreshEvidence && step.require_change_reason === true
         && !response.reason?.trim()) {
-      throw new AgentFlowRunStateError("Describe the requested changes before submitting.", "AGENT_FLOW_GATE_OUTCOME_REQUIRED");
+      throw new AgentFlowRunStateError("Give a reason for rejecting this gate.", "AGENT_FLOW_GATE_OUTCOME_REQUIRED");
     }
     const approvalStatus = outcome === "cancel" || outcome === "cancelled"
       ? "cancelled"
@@ -5289,7 +5290,7 @@ function runtimeRecoveryLimitSteps(
   steps.forEach((step, index) => {
     const path = `${basePath}[${index}]`;
     result.push({ step, path });
-    for (const field of ["body", "steps", "branches"] as const) {
+    for (const field of nestedExecutionFields(step)) {
       const nested = step[field];
       if (Array.isArray(nested)) {
         result.push(...runtimeRecoveryLimitSteps(nested.filter(isWorkflowStep), `${path}.${field}`));
@@ -5770,7 +5771,7 @@ function nestedWorkflowOutputPaths(steps: AgentFlowWorkflowStep[]): string[] {
       if (typeof value === "string" && value.trim().length > 0) outputs.add(value.trim());
     }
     for (const value of normalizedStringList(step.outputs)) outputs.add(value);
-    for (const field of ["body", "steps", "branches"]) {
+    for (const field of nestedExecutionFields(step)) {
       const nested = step[field];
       if (Array.isArray(nested)) nested.filter(isWorkflowStep).forEach(visit);
     }
@@ -6894,7 +6895,7 @@ function nestedWorkflowCommandLogPrefixes(steps: AgentFlowWorkflowStep[]): strin
     if (normalizedTarget(step.type) === "command" && typeof step.id === "string") {
       prefixes.push(`logs/${safeId(step.id.trim())}/`);
     }
-    for (const field of ["body", "steps", "branches"]) {
+    for (const field of nestedExecutionFields(step)) {
       const nested = step[field];
       if (Array.isArray(nested)) nested.filter(isWorkflowStep).forEach(visit);
     }

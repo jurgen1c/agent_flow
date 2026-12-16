@@ -1,3 +1,4 @@
+import { findWorkflowStep, nestedExecutionFields } from "./step_traversal";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -2377,32 +2378,13 @@ function operationFileScopes(
     const ownScope = mapping(step.file_scope);
     const scopes = ownScope === undefined ? inherited : [...inherited, ownScope];
     if (typeof step.id === "string" && step.id.trim() === targetStepId) return scopes;
-    for (const field of ["body", "steps", "branches"] as const) {
+    for (const field of nestedExecutionFields(step)) {
       const nested = Array.isArray(step[field])
         ? (step[field] as unknown[]).filter((entry): entry is AgentFlowWorkflowStep => mapping(entry) !== undefined)
         : [];
       const found = operationFileScopes(nested, targetStepId, scopes);
       if (found !== undefined) return found;
     }
-  }
-  return undefined;
-}
-
-function findWorkflowStep(steps: AgentFlowWorkflowStep[], stepId: string): AgentFlowWorkflowStep | undefined {
-  for (const step of steps) {
-    if (typeof step.id === "string" && step.id.trim() === stepId) return step;
-    for (const field of ["body", "steps"] as const) {
-      const nested = Array.isArray(step[field])
-        ? (step[field] as unknown[]).filter((entry): entry is AgentFlowWorkflowStep => mapping(entry) !== undefined)
-        : [];
-      const found = findWorkflowStep(nested, stepId);
-      if (found !== undefined) return found;
-    }
-    const branches = Array.isArray(step.branches)
-      ? (step.branches as unknown[]).filter((entry): entry is AgentFlowWorkflowStep => mapping(entry) !== undefined)
-      : [];
-    const found = findWorkflowStep(branches, stepId);
-    if (found !== undefined) return found;
   }
   return undefined;
 }

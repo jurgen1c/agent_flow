@@ -1,3 +1,4 @@
+import { nestedExecutionFields } from "./step_traversal";
 import path from "node:path";
 import type {
   AgentFlowWorkflow,
@@ -3443,10 +3444,6 @@ function nestedStepOutputs(step: AgentFlowWorkflowStep): string[] {
     ? entries.filter(isRecord).flatMap((entry) => nestedStepOutputs(entry as AgentFlowWorkflowStep))
     : []);
   return [...stepOutputs(step), ...nested];
-}
-
-function nestedExecutionFields(step: AgentFlowWorkflowStep): string[] {
-  return step.type === "parallel" ? ["branches", "body", "steps"] : ["body", "steps"];
 }
 
 function inputField(step: AgentFlowWorkflowStep): string {

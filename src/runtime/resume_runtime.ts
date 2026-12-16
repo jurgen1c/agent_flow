@@ -1,3 +1,5 @@
+import { collectWorkflowSteps, referencedWorkflowNames } from "./step_traversal";
+export { collectWorkflowSteps } from "./step_traversal";
 import fs from "node:fs";
 import { hasInterruptedExecution, interruptedWorkflowChild, reachableProviderBindingWorkflows } from "./command_execution";
 import type { AgentFlowMcpCallRegistry } from "./mcp_call";
@@ -369,29 +371,6 @@ function fixtureProviderHandlesSessionStep(
     && String((session as Record<string, unknown>).provider ?? "").trim() === "fixture";
 }
 
-export function collectWorkflowSteps(
-  steps: AgentFlowWorkflowStep[]
-): AgentFlowWorkflowStep[] {
-  const collected: AgentFlowWorkflowStep[] = [];
-  const visit = (step: AgentFlowWorkflowStep): void => {
-    const type = String(step.type ?? "").trim();
-    if (type) collected.push(step);
-    for (const field of ["body", "steps", "branches"] as const) {
-      // Only parallel branches are steps. Condition branches describe routes.
-      if (field === "branches" && type !== "parallel") continue;
-      const nested = step[field];
-      if (!Array.isArray(nested)) continue;
-      for (const candidate of nested) {
-        if (candidate !== null && typeof candidate === "object" && !Array.isArray(candidate)) {
-          visit(candidate as AgentFlowWorkflowStep);
-        }
-      }
-    }
-  };
-  steps.forEach(visit);
-  return collected;
-}
-
 export function reachableWorkflowRegistry(
   available: AgentFlowWorkflowRegistry,
   entryName: string
@@ -406,26 +385,6 @@ export function reachableWorkflowRegistry(
   };
   visit(entryName);
   return reachable;
-}
-
-function referencedWorkflowNames(
-  steps: AgentFlowWorkflowStep[]
-): string[] {
-  const names = new Set<string>();
-  for (const step of collectWorkflowSteps(steps)) {
-    if (String(step.type ?? "").trim() === "workflow" && typeof step.workflow === "string"
-        && step.workflow.trim().length > 0) {
-      names.add(step.workflow.trim());
-    }
-    const onFailure = step.on_failure;
-    if (onFailure === null || typeof onFailure !== "object" || Array.isArray(onFailure)) continue;
-    const route = onFailure.route_to;
-    if (route === null || typeof route !== "object" || Array.isArray(route)) continue;
-    if (typeof route.workflow === "string" && route.workflow.trim().length > 0) {
-      names.add(route.workflow.trim());
-    }
-  }
-  return [...names].sort();
 }
 
 export function providerForSessionRequestStep(

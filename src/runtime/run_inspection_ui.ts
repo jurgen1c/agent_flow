@@ -827,7 +827,7 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
       controls.append(answerControl);
     }
     if (snapshot.actions.some(function (a) { return a.enabled && ["choose", "approve", "reject"].includes(a.action); })) {
-      var note = textNode("label", snapshot.waiting.requireChangeReason ? "Decision note (required for changes)" : "Decision note", "review-note");
+      var note = textNode("label", snapshot.waiting.requireChangeReason ? "Decision note (required to reject)" : "Decision note", "review-note");
       var reason = node("textarea");
       reason.rows = 2;
       if (draft && draft.note) reason.value = draft.note;
@@ -861,7 +861,7 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
   async function performAction(snapshot, availability, answerInput, panel, controls) {
     if (availability.action === "reject" && snapshot.waiting && snapshot.waiting.requireChangeReason) {
       var feedback = controls.querySelector(".review-note textarea");
-      feedback.setCustomValidity(feedback.value.trim() ? "" : "Describe the requested changes.");
+      feedback.setCustomValidity(feedback.value.trim() ? "" : "Give a reason for rejecting this gate.");
       if (!feedback.reportValidity()) return;
     }
     if (availability.confirmation && !window.confirm(availability.confirmation)) return;

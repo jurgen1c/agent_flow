@@ -1,3 +1,4 @@
+import { findWorkflowStep } from "./step_traversal";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -181,23 +182,4 @@ function mapping(value: unknown): AgentFlowYamlMapping | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? value as AgentFlowYamlMapping
     : undefined;
-}
-
-function findWorkflowStep(steps: AgentFlowWorkflowStep[], stepId: string): AgentFlowWorkflowStep | undefined {
-  for (const step of steps) {
-    if (typeof step.id === "string" && step.id.trim() === stepId) return step;
-    for (const field of ["body", "steps"] as const) {
-      const nested = Array.isArray(step[field])
-        ? (step[field] as unknown[]).filter((entry): entry is AgentFlowWorkflowStep => mapping(entry) !== undefined)
-        : [];
-      const found = findWorkflowStep(nested, stepId);
-      if (found !== undefined) return found;
-    }
-    const branches = Array.isArray(step.branches)
-      ? (step.branches as unknown[]).filter((entry): entry is AgentFlowWorkflowStep => mapping(entry) !== undefined)
-      : [];
-    const found = findWorkflowStep(branches, stepId);
-    if (found !== undefined) return found;
-  }
-  return undefined;
 }

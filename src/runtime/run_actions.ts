@@ -1,7 +1,8 @@
+import { findWorkflowStep } from "./step_traversal";
 import { normalizedTarget } from "./success_routing";
 import { manualGateOutcomeTarget } from "./disagreement";
 import { approvalAttempt, compareApprovalRecency } from "./approval_state";
-import { missingDirectMcp, collectWorkflowSteps, collectRequiredWorkflowProviders, resolveResumeRuntime, type ResumeOptions } from "./resume_runtime";
+import { missingDirectMcp, collectRequiredWorkflowProviders, resolveResumeRuntime, type ResumeOptions } from "./resume_runtime";
 import crypto from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { lintAgentFlowWorkflow, validateAgentFlowWorkflow } from "./validation";
@@ -304,8 +305,7 @@ export function buildAgentFlowRunActionSnapshot(
   const interactionKind = effectiveWaitingKind(waiting);
   if (waiting && (interactionKind === "approval" || interactionKind === "manual_gate")) {
     const definition = persistedWorkflow(waitingRun);
-    const step = definition && Array.isArray(definition.steps) && collectWorkflowSteps(definition.steps).find((candidate) =>
-      String(candidate.id).trim() === waiting.stepId);
+    const step = definition && Array.isArray(definition.steps) && findWorkflowStep(definition.steps, waiting.stepId);
     if (step && workflowValid) {
       if (step.require_change_reason === true) waiting.requireChangeReason = true;
       const next = normalizedTarget(step.then) ?? normalizedTarget(step.goto) ?? "next step";
@@ -514,7 +514,7 @@ export async function executeAgentFlowRunAction(
   };
   const initialSnapshot = assertCurrent();
   if (input.action === "reject" && initialSnapshot.waiting?.requireChangeReason && !input.reason?.trim()) {
-    throw new AgentFlowRunActionError("Describe the requested changes before submitting.", "AGENT_FLOW_ACTION_REASON_REQUIRED", 400);
+    throw new AgentFlowRunActionError("Give a reason for rejecting this gate.", "AGENT_FLOW_ACTION_REASON_REQUIRED", 400);
   }
   const run = store.getRun(runId)!;
   const workflow = persistedWorkflow(run);
@@ -808,9 +808,22 @@ function actionAvailability(
     && (waiting === null || canContinueWorkflow);
   const canPause = actionStateValid && ["pending", "running", "waiting"].includes(run.status);
   const canCancel = actionStateValid && ["pending", "running", "waiting", "paused"].includes(run.status);
+  const rejectTarget = waiting?.routes?.reject;
+  const definition = persistedWorkflow(waitingRun);
+  const destination = rejectTarget && Array.isArray(definition?.steps) && findWorkflowStep(definition.steps, rejectTarget);
+  const requestChanges = waiting?.requireChangeReason && destination && normalizedTarget(destination.type) !== "result";
+  const rejectConfirmation = destination
+    ? `Reject this gate and route to step "${rejectTarget}"?`
+    : rejectTarget === "cancel" ? "Reject this gate and cancel the run?"
+    : rejectTarget === "fail" ? "Reject this gate and fail the run?"
+    : rejectTarget === "complete" || rejectTarget === "completed" ? "Reject this gate and complete the run?"
+    : rejectTarget === "pause" ? "Reject this gate and pause the run?"
+    : rejectTarget === "continue" || rejectTarget === "ignore" ? "Reject this gate and continue to the next step?"
+    : "Reject this gate and continue along its configured rejection path?";
   return [
     action("approve", "Approve", canApprove, unavailable ?? activeApprovalBlockReason ?? outcomeReason ?? "Approve is not a valid outcome for this gate.", "Confirm approval after reviewing the warnings and evidence shown above."),
-    action("reject", waiting?.requireChangeReason ? "Request changes" : "Reject", canReject, unavailable ?? activeApprovalBlockReason ?? outcomeReason ?? "Reject is not a valid outcome for this gate.", waiting?.requireChangeReason ? "Send this feedback and start a revision?" : "Reject this gate and continue along its configured rejection path?"),
+    action("reject", requestChanges ? "Request changes" : "Reject", canReject,
+      unavailable ?? activeApprovalBlockReason ?? outcomeReason ?? "Reject is not a valid outcome for this gate.", rejectConfirmation),
     ...(refreshable ? [action("refresh_approval", "Request fresh review", actionStateValid,
       unavailable ?? "Review cannot be refreshed.", "Discard this stale request and review the latest evidence?")] : []),
     ...(waiting?.validOutcomes ?? []).filter((choice) => choice !== "approve"
