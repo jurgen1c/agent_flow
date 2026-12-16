@@ -5070,3 +5070,17 @@ test("parallel reviewers reject a second singular output", () => {
   expect(validateAgentFlowWorkflow(workflow).errors.map(issue => issue.code)).toContain("workflow.review.output.unsupported");
   expect(executableReviewGroup(workflow, group!)).toBe(false);
 });
+
+for (const style of ["pipeline", "recovery_pipeline"]) test("distinct actions cannot share a receipt in " + style, () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "ask", type: "input_request", question: "Message?", save_as: "message.md" },
+    ...["first", "second"].flatMap(name => [
+      { id: name + "_gate", type: "approval", reviewer: "human", on_approve: name, artifacts: ["message.md"] },
+      { id: name, type: "external_action", approval: name + "_gate", integration: "send", artifacts: ["message.md"],
+        output: "sent.json", overwrite: true }
+    ])
+  ], { style })));
+  expect(validateAgentFlowWorkflow(workflow).errors.map(issue => issue.code)).toContain("workflow.external.receipt_collision");
+  workflow.steps[4]!.output = "other.json";
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+});

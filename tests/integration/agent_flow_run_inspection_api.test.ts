@@ -2419,3 +2419,36 @@ test("failed inspector filters stay visible through detail refreshes until the l
   await loadRuns(null, true);
   expect(rail).toBe("No pending reviews.");
 });
+
+test("rail refresh superseding a full refresh preserves pending run details", async () => {
+  const { AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT: js } = await import("../../src/runtime/run_inspection_ui");
+  const state = { listRequestId: 0, detailRequestId: 0, model: null, review: false };
+  const run = { id: "pending" };
+  let finishDetails!: () => void;
+  let finishRefresh!: () => void;
+  const details = new Promise<void>(resolve => { finishDetails = resolve; });
+  const refresh = new Promise<void>(resolve => { finishRefresh = resolve; });
+  const { loadRuns, selectRun } = vm.runInNewContext(`(function () {
+    ${js.slice(js.indexOf("async function loadRuns("), js.indexOf("function requireToken("))}
+    ${js.slice(js.indexOf("async function selectRun("), js.indexOf("function runHeader("))}
+    return { loadRuns, selectRun };
+  })()`, {
+    state, URLSearchParams, RUN_ID_HEADER: "run", renderRunList() {}, renderRailState() {}, setConnection() {}, renderModel() {},
+    elements: { filter: { value: "" }, tokenPanel: { hidden: true }, loadingTemplate: { content: { cloneNode() {} } },
+      workspace: { replaceChildren() {} } },
+    async readRunDetails() { await details; return [{ run }, {}]; },
+    async api(url: string) {
+      if (url.includes("review=0")) await refresh;
+      return { runs: [run] };
+    }
+  });
+  const selection = selectRun(run.id);
+  const full = loadRuns(run.id);
+  state.review = true;
+  await loadRuns(null, true);
+  finishRefresh();
+  await full;
+  finishDetails();
+  await selection;
+  expect(state.model).toMatchObject({ run });
+});

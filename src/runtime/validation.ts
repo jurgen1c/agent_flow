@@ -177,6 +177,7 @@ export function validateAgentFlowWorkflow(
   validateApprovalInvalidation(workflow, executableContexts, errors);
   validateParallelContracts(workflow, executableContexts, errors);
   const jumps = new Set(executableContexts.flatMap(c => directTargets(c.step)));
+  const receiptOwners = new Map<string, string>();
   for (const context of executableContexts) {
     const { step, type } = context;
     if (type === "loop" || (type === "parallel" && executableReviewGroup(workflow, step))) {
@@ -215,6 +216,15 @@ export function validateAgentFlowWorkflow(
       }
       const gate = workflow.steps.find(candidate => nonEmptyString(candidate.id) === nonEmptyString(step.approval));
       const receipt = nonEmptyString(step.output);
+      if (receipt) {
+        const owner = receiptOwners.get(receipt);
+        if (owner !== undefined) {
+          addStepIssue(errors, context, "workflow.external.receipt_collision", "output",
+            `Action "${owner}" already owns receipt "${receipt}". Each action needs a distinct receipt path.`);
+        } else {
+          receiptOwners.set(receipt, context.id ?? context.path);
+        }
+      }
       if (receipt && [gate, consent].some(approval => approval && stepOutputs(approval).includes(receipt)))
         addStepIssue(errors, context, "workflow.external.receipt_collision", "output",
           "An action receipt cannot replace the decision from its approval or staging consent.");

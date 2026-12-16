@@ -577,8 +577,10 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
 
   async function loadRuns(preferredRunId, railOnly, cursor) {
     var requestId = ++state.listRequestId;
+    // Only selectRun supersedes pending details. A filter change may
+    // replace this list request before it starts a new selection.
+    var selection = state.detailRequestId;
     if (!railOnly) {
-      state.detailRequestId += 1;
       setConnection("Connecting", "");
       renderRailState("Loading runs…");
     }
@@ -612,7 +614,7 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
       setConnection("Connected", "connected");
       elements.tokenPanel.hidden = true;
       renderRunList();
-      if (railOnly) return;
+      if (railOnly || selection !== state.detailRequestId) return;
       var target = preferredRunId || state.selectedRunId;
       if (target) {
         await selectRun(target);
@@ -630,7 +632,7 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
       setConnection("Load failed", "failed");
       state.listMessage = "Could not load runs. Refresh to retry.";
       renderRunList();
-      if (railOnly) return;
+      if (railOnly || selection !== state.detailRequestId) return;
       renderError(error, function () { void loadRuns(); });
     }
   }
