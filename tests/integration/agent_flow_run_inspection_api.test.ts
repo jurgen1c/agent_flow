@@ -2191,7 +2191,7 @@ test("inspector keeps loaded step pages when live polling refreshes the visible 
   const view = { panel: { hidden: false, replaceChildren() { records = []; }, append() {}, querySelector() { return {}; },
     querySelectorAll() { return records; } },
     loaded: true, count: 300, nextOffset: 300, loading: false };
-  const snapshot = { receipts: [], actions: [] };
+  const snapshot = { status: run.status, receipts: [], actions: [] };
   const state = { selectedRunId: run.id, model: { run, lastSequence: 1, actionSnapshot: snapshot },
     lastList: Date.now(), token: "token", runs: [run], sectionViews: { steps: view } };
   const rendered: number[] = [];
@@ -2293,4 +2293,37 @@ test("automatic timeline updates recover after a transient fetch failure", async
   expect(attempts).toBe(2);
   expect(timeline.sequence).toBe(6);
   expect(timeline.count).toBe(6);
+});
+
+for (const stale of ["status", "updatedAt", "both reads"]) test("inspector withholds mismatched controls for " + stale, async () => {
+  const { AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT: js } = await import("../../src/runtime/run_inspection_ui");
+  const run = { id: "live", status: "completed", updatedAt: "new" };
+  const state = { detailRequestId: 0, token: "token", lastList: Date.now(), runs: [run],
+    model: null as { actionSnapshot: { actions: string[] } } | null };
+  const seen: string[][] = [];
+  let reads = 0;
+  const controls = (snapshot: { actions: string[] }) => { seen.push(snapshot.actions); };
+  const inspector = vm.runInNewContext(`(function () {
+    ${js.slice(js.indexOf("async function poll()"), js.indexOf("  if (state.token) {"))}
+    ${js.slice(js.indexOf("async function selectRun("), js.indexOf("function runHeader("))}
+    return { poll, selectRun };
+  })()`, {
+    state, document: {}, elements: { tokenPanel: { hidden: true }, loadingTemplate: { content: { cloneNode() {} } },
+      workspace: { replaceChildren() {}, querySelector: () => ({ replaceWith() {} }) } },
+    RUN_ID_HEADER: "run", renderRunList() {}, runHeader() {}, setConnection() {}, renderReceipts() {},
+    renderModel() { controls(state.model!.actionSnapshot); },
+    renderActionPanel: controls,
+    api: async (url: string) => {
+      if (url.endsWith("overview")) return { run, lastSequence: 2 };
+      const earlier = ++reads <= (stale === "both reads" ? 2 : 1);
+      return { runId: run.id, status: earlier && stale !== "updatedAt" ? "running" : run.status,
+        updatedAt: earlier && stale === "updatedAt" ? "old" : run.updatedAt,
+        actions: earlier ? ["pause"] : [], receipts: [], guard: earlier ? "old" : "new" };
+    }
+  });
+  await inspector.selectRun(run.id);
+  expect(seen).toEqual([[]]);
+  expect(reads).toBe(2);
+  await inspector.poll();
+  expect(reads).toBe(stale === "both reads" ? 3 : 2);
 });

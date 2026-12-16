@@ -505,9 +505,11 @@ export async function executeExternal(
   const controller = new AbortController();
   const stop = () => store.runLockInterruption() || store.getRun(runId)?.status !== "running";
   if (stop()) throw new Error("Executor stopped.");
-  // Only local checks may restart after lease recovery. Remote effects must reconcile.
+  // A clean lease release can also leave a running claim if receipt settlement failed.
+  // Only the current lease owner can reclaim a local check. Remote effects must reconcile.
   const restartWorkspace = target.driver === "workspace" &&
-    (existing?.status === "interrupted" || existing?.status === "uncertain") ? existing.status : undefined;
+    (existing?.status === "interrupted" || existing?.status === "uncertain" || existing?.status === "running")
+    ? existing.status : undefined;
   let dispatched = !!existing && !restartWorkspace;
   const beforeDispatch = () => {
     if (

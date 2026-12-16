@@ -452,8 +452,11 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
         overview.run.status !== current.run.status || overview.run.currentStepId !== current.run.currentStepId;
       // Evidence files and nested workflows can change without a parent event.
       var recheck = (current.run.status === "paused" || (current.actionSnapshot.receipts || []).some(function(r) { return r.status === "running"; })) && Date.now() - (current.checkedAt || 0) >= 5000;
-      if (changed || recheck) {
-        var snapshot = await api("/api/run/actions", headers);
+      if (changed || recheck || current.actionSnapshot.pendingRefresh) {
+        var details = await readRunDetails(headers, overview);
+        if (overview !== details[0]) changed = true;
+        overview = details[0];
+        var snapshot = details[1];
         if (request !== state.detailRequestId || current !== state.model) return;
         current.checkedAt = Date.now();
         if (JSON.stringify(snapshot.receipts) !== JSON.stringify(current.actionSnapshot.receipts)) {
@@ -492,6 +495,22 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
         else setConnection("Retrying…", "failed");
       }
     } finally { state.polling = false; }
+  }
+
+  async function readRunDetails(headers, overview) {
+    // A transition can fall between the two read transactions. Retry once,
+    // then withhold controls and let the next poll catch up on a busy run.
+    for (var attempt = 0; attempt < 2; attempt++) {
+      var pair = await Promise.all([
+        overview || api("/api/run?section=overview", headers),
+        api("/api/run/actions", headers)
+      ]);
+      var run = pair[0].run;
+      var snapshot = pair[1];
+      if (snapshot.status === run.status && snapshot.updatedAt === run.updatedAt) return pair;
+      overview = null;
+    }
+    return [pair[0], { pendingRefresh: true, actions: [], receipts: [], warnings: [] }];
   }
 
   if (state.token) {
@@ -635,10 +654,7 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
     elements.workspace.replaceChildren(elements.loadingTemplate.content.cloneNode(true));
     try {
       var detailHeaders = Object.fromEntries([[RUN_ID_HEADER, encodeURIComponent(runId)]]);
-      var responses = await Promise.all([
-        api("/api/run?section=overview", detailHeaders),
-        api("/api/run/actions", detailHeaders)
-      ]);
+      var responses = await readRunDetails(detailHeaders);
       if (requestId !== state.detailRequestId || state.selectedRunId !== runId) return;
       state.model = responses[0];
       state.model.actionSnapshot = responses[1];

@@ -1908,7 +1908,7 @@ async function runAgentFlowCommandPipeline(
         const message = error instanceof Error ? error.message : String(error);
         const classificationError = error instanceof AgentFlowFailureClassificationError ? error : undefined;
         const failureOutcome = classificationError === undefined ? "fail" as const : "pause" as const;
-        const failureId = `condition:${safeId(stepId)}:evaluation`;
+        const failureId = `condition:${safeId(stepId)}:attempt-${attempt}:evaluation`;
         const failure = { attempt, message, outcome: failureOutcome };
         const persisted = persistAgentFlowFailurePayload(store, {
           id: failureId,
@@ -2222,6 +2222,7 @@ async function advanceLoop(
   try {
     done = wakeAt === undefined && (step.until === undefined ? last : evaluateAgentFlowCondition(store, runId, String(step.until)));
   } catch (error) {
+    if (Date.now() >= deadline) return timeout();
     const message = redactAgentFlowSensitiveText(error instanceof Error ? error.message : String(error));
     if (!(error instanceof AgentFlowFailureClassificationError)) return fail(message, false);
     return store.withRunFinalizationTransaction(runId, () => {
@@ -2238,6 +2239,8 @@ async function advanceLoop(
         "paused", budget.terminalEffects) };
     });
   }
+  // Reading and evaluating artifact evidence can consume the rest of the loop budget.
+  if (Date.now() >= deadline) return timeout();
   if (done) {
     const output = { attempt, iteration, termination: step.until === undefined ? "count" : "condition_met" };
     store.withRunStateTransaction(runId, () => {

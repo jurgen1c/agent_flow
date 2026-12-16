@@ -1261,7 +1261,7 @@ export class AgentFlowRunStateStore {
     }
   }
 
-  claimExternalReceipt(runId: string, id: string, action: string, restartWorkspace?: "interrupted" | "uncertain"): void {
+  claimExternalReceipt(runId: string, id: string, action: string, restartWorkspace?: "interrupted" | "uncertain" | "running"): void {
     // Serialize the dispatch decision with cancellation and lease takeover.
     this.withRunStateTransaction(runId, () => {
       const active = this.requireExternalReceiptOwner(runId);
