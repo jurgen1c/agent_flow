@@ -9841,10 +9841,14 @@ async function resumeNestedWorkflowWaitingStep(
   }
   if (Date.now() >= activeLoopDeadline(store, runId, location.parentLoop)) {
     const routingBudget = deserializeRoutingBudget(waiting.routing, workflow, notifications, beforeSuccessfulFinalization);
-    return store.withRunStateTransaction(runId, () => {
+    const expire = () => store.withRunStateTransaction(runId, () => {
       prepareResume?.();
       return expireWaitingStep(store, runId, waiting, location, routingBudget, notifications);
     });
+    // Expiry skips child execution, so fence the same lease explicitly.
+    return hasInterruptedExecution(persistedChild)
+      ? store.withRunLock(persistedChild.id, "resume", async () => expire())
+      : expire();
   }
   let promotedOutputs: string[] | undefined;
   const promoteOutputs = (): void => {

@@ -495,9 +495,7 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
         elements.workspace.querySelector(".summary-grid").replaceWith(summaryGrid(current.run));
       }
       var timeline = state.sectionViews.timeline;
-      if (timeline && timeline.loaded && !timeline.loading && timeline.nextOffset === null && current.lastSequence > (timeline.sequence || 0)) {
-        void loadSection("timeline", true);
-      }
+      refreshVisibleTimeline(timeline, current);
       setConnection("Connected", "connected");
     } catch (error) {
       if (request === state.detailRequestId) {
@@ -505,6 +503,11 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
         else setConnection("Retrying…", "failed");
       }
     } finally { state.polling = false; }
+  }
+
+  function refreshVisibleTimeline(view, model) {
+    if (view && !view.panel.hidden && view.loaded && !view.loading && view.nextOffset === null &&
+        model.lastSequence > (view.sequence || 0)) void loadSection("timeline", true);
   }
 
   function pendingActionDraft(previous, next, panel, draft) {
@@ -979,6 +982,7 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
     panels.forEach(function (panel, panelId) { panel.hidden = panelId !== id; });
     var view = state.sectionViews[id];
     if (!view.loaded || view.stale) void loadSection(id);
+    else if (id === "timeline") refreshVisibleTimeline(view, state.model);
   }
 
   async function loadSection(id, incremental) {

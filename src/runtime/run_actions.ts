@@ -8,6 +8,7 @@ import { lintAgentFlowWorkflow, validateAgentFlowWorkflow } from "./validation";
 import {
   assertAncestorLoopDeadlines,
   executeAgentFlowCommandPipeline,
+  hasInterruptedExecution,
   hasPlainResumeCursor,
   preflightExecutionBindings,
   reachableProviderBindingWorkflows,
@@ -88,7 +89,7 @@ export interface AgentFlowRunActionWaitingState {
   evidence?: Array<{ path: string; checksum: string }>;
   sessionId?: string;
   childRunId?: string;
-  childStatus?: "paused" | "completed" | "failed" | "cancelled";
+  childStatus?: "paused" | "completed" | "failed" | "cancelled" | "running" | "pending";
   nestedKind?: Exclude<AgentFlowRunActionWaitingState["kind"], "workflow">;
 }
 
@@ -801,7 +802,7 @@ function actionAvailability(
     && !hasPlainResumeCursor(waitingRun);
   const canContinueWorkflow = waiting?.kind === "workflow" && waiting.childStatus !== undefined && !pausedChildBlocked;
   const staleApprovalBlocksResume = hasStaleApprovals
-    && (!canContinueWorkflow || waiting.childStatus === "paused" || waiting.childStatus === "completed");
+    && (!canContinueWorkflow || (waiting.childStatus !== "failed" && waiting.childStatus !== "cancelled"));
   const hasCursor = hasPlainResumeCursor(run);
   const canResume = (hasCursor || canContinueWorkflow) && actionStateValid && !staleApprovalBlocksResume && run.status === "paused"
     && (waiting === null || canContinueWorkflow);
@@ -823,7 +824,8 @@ function actionAvailability(
       })),
     action("provide_input", "Provide input", canInput, unavailable ?? "This run is not waiting for input.", null),
     action("resume", canContinueWorkflow
-      ? waiting?.childStatus === "paused" ? "Resume child" : "Settle child"
+      ? waiting?.childStatus === "paused" ? "Resume child"
+        : waiting.childStatus === "running" || waiting.childStatus === "pending" ? "Recover child" : "Settle child"
       : "Resume", canResume, unavailable ?? (waiting === null
       ? "Only a paused run can resume."
       : pausedChildBlocked ? "The paused child has no unambiguous continuation."
@@ -913,6 +915,11 @@ function resolveNestedActionWaitingState(
         error: null,
         run
       };
+    }
+    // The parent can stay paused while a nested decision is executing.
+    // Resume must still acquire the child's lease before reclaiming it.
+    if ((run.status === "running" || run.status === "pending") && hasInterruptedExecution(run)) {
+      return { waiting: { ...waiting, childRunId: run.id, childStatus: run.status }, error: null, run };
     }
     if (run.status !== "paused") {
       return { waiting: null, error: "The nested child workflow is no longer paused.", run };

@@ -136,8 +136,22 @@ async function inspectRuns(args: string[], streams: AgentFlowCliStreams, options
       cwd: options.cwd, port, readOnly: !actions,
       actionRuntime: { config: { configPath, env: options.env, homeDir: options.homeDir } }
     });
-    streams.stdout.write(`Run inspector (${actions ? "actions enabled" : "read-only"})\n${server.uiUrl}\n`);
-    // The listening socket keeps the CLI alive until the process receives a signal.
+    let closing = false;
+    const stopped = Promise.withResolvers<void>();
+    const shutdown = () => {
+      if (closing) return;
+      closing = true;
+      server.close().then(stopped.resolve, stopped.reject);
+    };
+    process.on("SIGINT", shutdown);
+    process.on("SIGTERM", shutdown);
+    try {
+      streams.stdout.write(`Run inspector (${actions ? "actions enabled" : "read-only"})\n${server.uiUrl}\n`);
+      await stopped.promise;
+    } finally {
+      process.off("SIGINT", shutdown);
+      process.off("SIGTERM", shutdown);
+    }
     return 0;
   } catch (error) {
     streams.stderr.write(`Could not start inspector: ${error instanceof Error ? error.message : String(error)}\n`);

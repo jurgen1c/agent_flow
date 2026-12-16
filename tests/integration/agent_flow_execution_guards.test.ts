@@ -4774,3 +4774,64 @@ test("fail-fast interrupts nested waits, timerFirst=" + timerFirst + ", delay=" 
   expect(sim.visitedSteps.filter(visit => visit.id === "work")).toHaveLength(delay < 2 ? 2 : 1);
   expect(sim.availableArtifacts.includes("report.md")).toBe(delay < 2);
 });
+
+for (const phase of ["running", "pending", "expired"]) test("plain parent resume reclaims linked child, phase=" + phase, async () => {
+  const { childId } = await pausedChild([
+    { id: "start", type: "command", command: "echo once >> trace", then: "pause" }
+  ], phase === "expired");
+  store.acquireRunLock(childId, "resume", { ttlMs: 60_000 });
+  store.transitionRunWithEvent(childId, { status: "pending", allowedFrom: ["paused"], event: { type: "run.resume" } });
+  if (phase !== "pending") {
+    store.transitionRunWithEvent(childId, { status: "running", allowedFrom: ["pending"], event: { type: "run.started" } });
+  }
+  if (phase === "expired") {
+    store.upsertStep({ runId: id, stepId: "timer", attempt: 1, status: "running",
+      input: { type: "loop" }, output: { iteration: 1, startedAt: Date.now() - 90_000 } });
+  }
+  const blocked = await cli("resume", id);
+  expect(blocked.output).toContain("locked");
+  expect(store.getRun(id)?.status).toBe("paused");
+  store.close();
+  store = await openAgentFlowRunState({ cwd });
+  const result = await cli("resume", id);
+  if (phase === "expired") {
+    expect(result.output).toContain("Loop timer exceeded");
+    expect(store.getRun(childId)?.status).toBe("cancelled");
+  } else {
+    expect(result.code, result.output).toBe(3);
+    expect(snapshot().waiting).toMatchObject({ nestedKind: "input_request", childRunId: childId });
+    expect((await cli("resume", id, "--answer", "response")).code).toBe(0);
+  }
+  expect(fs.readFileSync(file("trace"), "utf8")).toBe("once\n");
+});
+
+for (const signal of ["SIGINT", "SIGTERM"] as const) test("inspector CLI drains accepted work on " + signal, async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    gate("start"), { id: "slow", type: "command", command: "sleep 0.5; echo done > trace" }, done
+  ])));
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  expect((await executeAgentFlowCommandPipeline(store, id, workflow)).status).toBe("paused");
+  const child = Bun.spawn([process.execPath, path.resolve(import.meta.dir, "../../src/cli/index.ts"),
+    "inspect", "--port", "0", "--actions"], { cwd, stdout: "pipe", stderr: "pipe" });
+  try {
+    let output = "";
+    for await (const chunk of child.stdout) {
+      output += Buffer.from(chunk).toString();
+      if (output.includes("#token=") && output.endsWith("\n")) break;
+    }
+    const ui = new URL(output.trim().split("\n").at(-1)!);
+    const headers = { "x-agent-flow-token": new URLSearchParams(ui.hash.slice(1)).get("token")!,
+      "x-agent-flow-run-id": id, "content-type": "application/json", prefer: "respond-async" };
+    const response = await fetch(ui.origin + "/api/run/actions", { method: "POST", headers,
+      body: JSON.stringify({ action: "approve", guard: snapshot().guard }) });
+    expect(response.status).toBe(202);
+    const { receiptId } = await response.json();
+    child.kill(signal);
+    expect(await child.exited).toBe(0);
+    expect(store.receipt(id, receiptId)?.status).toBe("completed");
+    expect(store.getRun(id)?.status).toBe("completed");
+  } finally {
+    if (child.exitCode === null) child.kill("SIGKILL");
+    await child.exited;
+  }
+});

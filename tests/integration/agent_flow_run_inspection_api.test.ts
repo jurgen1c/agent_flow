@@ -2267,15 +2267,15 @@ test("inspector freezes elapsed time for interrupted attempts", async () => {
 test("automatic timeline updates recover after a transient fetch failure", async () => {
   const { AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT: js } = await import("../../src/runtime/run_inspection_ui");
   const run = { id: "live", status: "running" };
-  const timeline = { panel: { append() {}, querySelector() { return {}; } }, container: {}, loaded: true, count: 5,
+  const timeline = { panel: { hidden: true, append() {}, querySelector() { return {}; } }, container: {}, loaded: true, count: 5,
     sequence: 5, nextOffset: null, loading: false };
   const state = { selectedRunId: run.id, model: { run, lastSequence: 6, actionSnapshot: { receipts: [] } }, lastList: Date.now(), token: "token",
     sectionViews: { timeline } };
   let attempts = 0;
-  const poll = vm.runInNewContext(`(function () {
+  const { poll, activateTab } = vm.runInNewContext(`(function () {
     ${js.slice(js.indexOf("async function poll()"), js.indexOf("  if (state.token) {"))}
-    ${js.slice(js.indexOf("async function loadSection("), js.indexOf("function appendSectionItems("))}
-    return poll;
+    ${js.slice(js.indexOf("function activateTab("), js.indexOf("function appendSectionItems("))}
+    return { poll, activateTab };
   })()`, {
     state, document: {}, elements: { tokenPanel: { hidden: true } }, setConnection() {}, RUN_ID_HEADER: "run",
     EVENT_PAGE_SIZE: 100, sectionError: () => ({ remove() {} }), appendSectionItems() {},
@@ -2288,6 +2288,10 @@ test("automatic timeline updates recover after a transient fetch failure", async
   });
   await poll();
   await Bun.sleep(0);
+  expect(attempts).toBe(0);
+  activateTab("timeline", { children: [] }, new Map([["timeline", timeline.panel]]));
+  await Bun.sleep(0);
+  expect(attempts).toBe(1);
   await poll();
   await Bun.sleep(0);
   expect(attempts).toBe(2);
