@@ -4105,3 +4105,20 @@ for (const issue of ["duplicates", "rounding"]) test("program evidence rejects "
       root: cwd, digest, reconcile })).rejects.toThrow(/duplicate keys|change during serialization/);
   }
 });
+
+test("runtime skips unavailable adapters for unreachable recovery sessions", async () => {
+  const command = { id: "later", type: "command", command: "false", on_failure: {
+    route_to: { session: "fixer", prompt: "fix.md" },
+    on_remediated: { return_to: "later" }, on_unresolved: { then: "pause" }
+  } };
+  const flow = definition([gate("choose"), done, command], { style: "recovery_pipeline",
+    limits: { max_recovery_cycles: 1, max_step_attempts: { later: 2 } }, sessions: { fixer: { provider: "fixture" } } });
+  expect(validateAgentFlowWorkflow(parseAgentFlowWorkflowOrThrow(JSON.stringify(flow)))).toEqual({ valid: true, errors: [] });
+  write("flow.yml", flow);
+  const start = await cli("run", "flow.yml", "--id", id);
+  expect(start.code, start.output).toBe(3);
+  expect((await executeAgentFlowRunAction(store, id, { action: "approve", guard: snapshot().guard })).status).toBe("completed");
+  write("reachable.yml", { ...flow, steps: [gate("choose"), command, done] });
+  const reachable = await cli("run", "reachable.yml", "--id", "other");
+  expect(reachable.output).toContain("--fixture");
+});

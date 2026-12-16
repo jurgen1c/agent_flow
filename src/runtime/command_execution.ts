@@ -155,6 +155,7 @@ import { defaultAgentFlowDecisionRecordPath, executeAgentFlowDecisionRecord } fr
 import {
   disagreementReview,
   isReviewBoundary,
+  executionReachability,
   manualGateOutcomeTarget,
   canReplaceReviewOutput,
   collectAgentFlowReviewCyclePathReviewIds,
@@ -4403,7 +4404,8 @@ function validateRuntimeRecoveryTargets(
   workflow: AgentFlowWorkflow,
   providers: AgentFlowSessionProviderRegistry,
   workflows: AgentFlowWorkflowRegistry,
-  stepIds: ReadonlySet<string>
+  stepIds: ReadonlySet<string>,
+  reachable = workflow.style === "recovery_pipeline" ? executionReachability(workflow.steps).reachable : undefined
 ): void {
   for (const step of steps) {
     const stepId = requiredStepId(step);
@@ -4472,7 +4474,7 @@ function validateRuntimeRecoveryTargets(
             || normalizedPrompt.startsWith("../") || prompt.endsWith("/")) {
           throw invalidRuntimeRecoveryRoute(stepId, "session prompt must be a normalized repo-relative file path");
         }
-        if (provider === undefined || providers.get(provider) === undefined) {
+        if (provider === undefined || (reachable?.has(stepId) && providers.get(provider) === undefined)) {
           throw new AgentFlowRunStateError(
             `Recovery session ${sessionId} for step ${stepId} does not have a registered provider adapter.`,
             "AGENT_FLOW_RECOVERY_SESSION_UNKNOWN"
@@ -4514,7 +4516,7 @@ function validateRuntimeRecoveryTargets(
       const nested = step[field];
       if (Array.isArray(nested)) {
         validateRuntimeRecoveryTargets(
-          nested.filter(isWorkflowStep), workflow, providers, workflows, stepIds
+          nested.filter(isWorkflowStep), workflow, providers, workflows, stepIds, reachable
         );
       }
     }

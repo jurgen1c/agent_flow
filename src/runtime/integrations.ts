@@ -56,13 +56,23 @@ export function hash(value: unknown): string {
 export const integrationPin = (targets: Targets) => "v2:" + hash(targets);
 const versionedPin = (pin: unknown) => typeof pin === "string" && pin.startsWith("v2:");
 
-export function calendarInstant(value: string | undefined) {
-  const match = /^(\d{4}-\d\d-\d\d)T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/i.exec(value ?? "");
-  const time = Date.parse(value ?? "");
-  // Date.parse normalizes invalid days such as February 30.
+function calendarInstant(value: string | undefined) {
+  const match = /^(\d{4}-\d\d-\d\d)(T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)(?:\.(\d+))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/i.exec(value ?? "");
+  // Parse only whole seconds. Date.parse truncates longer fractions to milliseconds.
+  const time = match ? Date.parse(match[1] + match[2] + match[4]) : NaN;
   if (!match || !Number.isFinite(time) || new Date(match[1]!).toISOString().slice(0, 10) !== match[1])
     throw new Error("Calendar start and end require RFC 3339 timestamps with an explicit offset.");
-  return time;
+  return { time, fraction: match[3] ?? "" };
+}
+
+export function compareCalendarInstants(left: string | undefined, right: string | undefined): number {
+  const a = calendarInstant(left);
+  const b = calendarInstant(right);
+  if (a.time !== b.time) return a.time - b.time;
+  const digits = Math.max(a.fraction.length, b.fraction.length);
+  const x = a.fraction.padEnd(digits, "0");
+  const y = b.fraction.padEnd(digits, "0");
+  return x === y ? 0 : x < y ? -1 : 1;
 }
 
 // Compare the approved decimal with the decimal sent on the wire, allowing
@@ -114,7 +124,7 @@ export function validateDeliverySettings(target: Target): void {
   }
   const { driver, settings } = target;
   if (driver === "calendar") {
-    if (calendarInstant(settings.end) <= calendarInstant(settings.start))
+    if (compareCalendarInstants(settings.end, settings.start) <= 0)
       throw new Error("Calendar end must be later than start.");
     if (settings.meet !== undefined && settings.meet !== "true" && settings.meet !== "false")
       throw new Error('Calendar meet must be "true" or "false".');

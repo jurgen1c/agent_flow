@@ -356,6 +356,7 @@ test("Calendar validates offset-aware start and end before pinning or dispatch",
     event: { driver: "calendar", token_env: "TOKEN", settings: { ...settings, start, end } }
   });
   expect(() => configure(start, end)).not.toThrow();
+  expect(() => configure("2028-02-29T09:30:00.1234-06:00", "2028-02-29T15:30:00.1235Z")).not.toThrow();
   for (const [from, to] of [
     ["today", "tomorrow"], ["2028-02-29T09:30:00", end], ["2027-02-29T12:00:00Z", end],
     ["2028-02-28T24:00:00Z", end], [start, "2028-02-29T15:30:00Z"], [end, start],
@@ -424,6 +425,12 @@ test("Calendar binds confirmation and reconciliation to the approved invitation"
     attendees: [{ email: "two@example.invalid" }, { email: "ONE@example.invalid", responseStatus: "accepted" }] };
   for (const reconcile of [false, true]) {
     expect(await mock("calendar", settings, [event]).send(reconcile)).toMatchObject({ id: sha });
+    const precise = { ...settings, end: "2028-02-29T13:00:00.1234Z" };
+    const response = (fraction: string) => mock("calendar", precise, [{
+      ...event, end: { dateTime: "2028-02-29T07:00:00." + fraction + "-06:00" }
+    }]).send(reconcile);
+    expect(await response("123400")).toMatchObject({ id: sha });
+    await expect(response("1235")).rejects.toThrow("Event unconfirmed");
     for (const edit of [{ recurrence: ["RRULE:FREQ=WEEKLY"] }, { recurringEventId: "series" },
       { conferenceData: { conferenceSolution: { key: { type: "hangoutsMeet" } } } },
       { hangoutLink: "https://meet.google.com/abc-defg-hij" }]) {

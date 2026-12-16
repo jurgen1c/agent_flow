@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import { spawn } from "node:child_process";
 import { MAX_EXTERNAL_EVIDENCE_BYTES } from "./execution_security";
-import { type Target, program, parseIntegrationJson, validateDeliverySettings, calendarInstant, MAX_INTEGRATION_RESPONSE_BYTES } from "./integrations";
+import { type Target, program, parseIntegrationJson, validateDeliverySettings, compareCalendarInstants, MAX_INTEGRATION_RESPONSE_BYTES } from "./integrations";
 import type { AgentFlowRunStateValue } from "./run_state";
 
 interface Delivery {
@@ -262,8 +262,8 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
         (s.meet !== "true" && (result.conferenceData != null || result.hangoutLink != null)) ||
         result.attendeesOmitted || !Array.isArray(result.attendees) ||
         !isDeepStrictEqual(addresses(result.attendees), addresses(attendees)) ||
-        calendarInstant(result.start?.dateTime) !== calendarInstant(s.start) ||
-        calendarInstant(result.end?.dateTime) !== calendarInstant(s.end)) {
+        compareCalendarInstants(result.start?.dateTime, s.start) !== 0 ||
+        compareCalendarInstants(result.end?.dateTime, s.end) !== 0) {
       throw new Error("Event unconfirmed.");
     }
     const event = { id: d.digest, url: required(result.htmlLink) };
