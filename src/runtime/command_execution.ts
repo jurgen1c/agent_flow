@@ -1475,11 +1475,11 @@ async function runAgentFlowCommandPipeline(
         } catch (error) {
           const lockError = store.runLockInterruption();
           if (lockError !== undefined) throw lockError;
-          const stopped = workerStopStatus();
+          const stopped = error instanceof AgentFlowMcpCallInterruptedError ? error.status : workerStopStatus();
           if (stopped !== undefined) {
             persistCodexMcpSessionInterruption(store, runId, workflow, step, stopped);
             persistMcpCallInterruption(store, runId, stepId, attempt, stopped);
-            if (!activeStopStatus(store, runId)) continue execution;
+            if (stopped === "cancelled" && Date.now() >= deadline && !activeStopStatus(store, runId)) continue execution;
             return interruptedPipelineResult(store, runId, completedSteps, stopped);
           }
           if (normalizedTarget(step.via) === "codex" && error instanceof AgentFlowSessionPolicyError) {
@@ -1744,15 +1744,14 @@ async function runAgentFlowCommandPipeline(
               decision: error instanceof Error ? error.message : String(error)
             });
           }
-          const status = workerStopStatus();
+          const status = error instanceof AgentFlowSessionRequestInterruptedError ? error.status : workerStopStatus();
           if (status !== undefined) {
             const output = { attempt, status };
             persistSessionRequestInterruption(store, runId, workflow, stepId, sessionId, status);
             store.upsertStep({ runId, stepId, attempt, sessionId, status, output });
             store.appendRunEvent(runId, { type: "step.interrupted", stepId, payload: output });
-            const interrupted = stoppedPipelineResult(store, runId, completedSteps);
-            if (interrupted) return interrupted;
-            continue execution;
+            if (status === "cancelled" && Date.now() >= deadline && !activeStopStatus(store, runId)) continue execution;
+            return interruptedPipelineResult(store, runId, completedSteps, status);
           }
           if (error instanceof AgentFlowSessionRequestError
               && error.code === "AGENT_FLOW_PROVIDER_SESSION_UNAVAILABLE") {
