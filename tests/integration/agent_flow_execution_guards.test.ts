@@ -4403,3 +4403,35 @@ for (const first of ["success", "timeout"]) test("parallel timeout overrides suc
   expect(sim.status).toBe("timed_out");
   expect(sim.visitedSteps.map(step => step.id)).not.toContain("done");
 });
+
+test("a failed peer cancels the attempt but leaves the in-flight reviewer retryable", async () => {
+  const workflow = reviewCycle("cancel");
+  workflow.steps = [{ ...workflow.steps[0]!, on_failure: { then: "pause" } }, done];
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  store.writeArtifact({ id: "patch", runId: id, path: "patch.md", kind: "fixture", contentType: "text/plain", content: "diff" });
+  const calls: string[] = [];
+  let repaired = false;
+  let aborted = false;
+  const sessionProviders = createAgentFlowSessionProviderRegistry().register("fixture", async request => {
+    calls.push(request.sessionId);
+    if (!repaired) {
+      if (request.sessionId === "right") throw new Error("Review failed");
+      await new Promise<void>(resolve => request.signal.addEventListener("abort", () => {
+        aborted = true;
+        resolve();
+      }, { once: true }));
+      request.signal.throwIfAborted();
+    }
+    return { outputs: { [request.outputs[0]!]: JSON.stringify({ status: "approved", findings: [] }) } };
+  });
+  expect((await executeAgentFlowCommandPipeline(store, id, workflow, undefined, sessionProviders)).status).toBe("paused");
+  expect(aborted).toBe(true);
+  expect(store.latestStepRecoveryState(id, "left")?.status).toBe("cancelled");
+  expect(store.getSession(id, "left")).toMatchObject({ status: "paused", finishedAt: null });
+  repaired = true;
+  const retry = await executeAgentFlowRunAction(store, id, { action: "resume", guard: snapshot().guard }, { sessionProviders });
+  expect(retry.status).toBe("completed");
+  expect(calls.sort()).toEqual(["left", "left", "right", "right"]);
+  expect(store.getArtifact(id, "left.json")).not.toBeNull();
+  expect(store.getArtifact(id, "right.json")).not.toBeNull();
+});

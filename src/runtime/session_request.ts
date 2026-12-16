@@ -1192,10 +1192,10 @@ async function prepareSessionStep(
       adapter,
       request,
       options.stopStatus,
-      // Stop work still in flight, without replacing an independent rejection
-      // that has already settled by the time the catch handler runs.
+      // Peer failure stops only in-flight work. The group cancels this
+      // attempt, but its session must remain available for a repaired retry.
       () => options.interruptError?.() ?? (options.peerFailed?.()
-        ? new AgentFlowSessionRequestInterruptedError("cancelled") : staleMergeApprovalError(false))
+        ? new AgentFlowSessionRequestInterruptedError("paused") : staleMergeApprovalError(false))
     );
   } catch (error) {
     const interruption = options.interruptError?.();
