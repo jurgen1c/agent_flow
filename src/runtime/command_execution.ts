@@ -872,7 +872,8 @@ async function runAgentFlowCommandPipeline(
               const failure = store.listFailures(runId).reverse().find(entry =>
                 entry.stepId === cursorStepId && entry.attempt === latest.attempt && isExecutionFailure(entry));
               resumeFailedRoute = !!failure && ((failureContinues(step) && failure.outcome === "continue") ||
-                persistedRecoveryCompletion(store, runId, cursorStepId, failure.id) !== undefined);
+                persistedRecoveryCompletion(store, runId, cursorStepId, failure.id) !== undefined ||
+                incompleteRecoveryRoutePayload(store, runId, cursorStepId, failure.id) !== undefined);
             }
           }
         }
@@ -2595,6 +2596,9 @@ async function resolveReviewDisagreement(
       else routingBudget.attempts.set(stepId, priorAttempt);
       const lockError = store.runLockInterruption();
       if (lockError !== undefined) throw lockError;
+      if (activeStopStatus(store, runId) !== undefined) {
+        return { result: stoppedPipelineResult(store, runId, completedSteps)! };
+      }
       if (expired()) return { expired: true };
       const message = redactAgentFlowSensitiveText(error instanceof Error ? error.message : String(error));
       store.appendRunEvent(runId, {
@@ -2602,9 +2606,6 @@ async function resolveReviewDisagreement(
         stepId,
         payload: { strategy: policy.strategy, resolver, episode, round: persistedRound, message }
       });
-      if (activeStopStatus(store, runId) !== undefined) {
-        return { result: stoppedPipelineResult(store, runId, completedSteps)! };
-      }
     }
   }
   let round = persistedRound;
@@ -2693,6 +2694,9 @@ async function resolveReviewDisagreement(
       else routingBudget.attempts.set(stepId, priorAttempt);
       const lockError = store.runLockInterruption();
       if (lockError !== undefined) throw lockError;
+      if (activeStopStatus(store, runId) !== undefined) {
+        return { result: stoppedPipelineResult(store, runId, completedSteps)! };
+      }
       const message = redactAgentFlowSensitiveText(error instanceof Error ? error.message : String(error));
       if (expired()) return { expired: true };
       if (error instanceof AgentFlowSessionRequestError
@@ -2728,9 +2732,6 @@ async function resolveReviewDisagreement(
         stepId,
         payload: { strategy: policy.strategy, resolver, episode, round, message }
       });
-      if (activeStopStatus(store, runId) !== undefined) {
-        return { result: stoppedPipelineResult(store, runId, completedSteps)! };
-      }
     }
   }
 
@@ -4164,7 +4165,9 @@ function checkpointExecutionRouting(
   const persist = (): void => {
     const run = store.getRun(runId)!;
     store.updateRun(runId, {
-      ...(currentStepId === undefined ? {} : { currentStepId }),
+      // Retain a paused route until its successor is durable, then retire
+      // the old progress snapshot in the same transaction as that cursor.
+      ...(currentStepId === undefined ? {} : { currentStepId, output: null }),
       context: {
         ...run.context,
         executionRouting: serializeRoutingBudget(budget) as unknown as AgentFlowRunStateValue,

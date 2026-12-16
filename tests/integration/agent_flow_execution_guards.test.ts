@@ -4854,3 +4854,76 @@ for (const then of ["pause", "back", undefined]) test("duration-only loop cannot
   workflow.steps[1]!.body = [{ id: "tick", type: "command", command: "true", then: "back" }];
   expect(validateAgentFlowWorkflow(workflow).errors.map(error => error.code)).toContain("workflow.control_flow.cycle.unbounded");
 });
+
+test("an operator pause during remediation resumes the same recovery invocation", async () => {
+  fs.writeFileSync(file("fix.md"), "Repair.");
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "check", type: "command", command: "echo once >> trace; exit 1", on_failure: {
+      route_to: { session: "fixer", prompt: "fix.md" }, on_remediated: { then: "complete" }, on_unresolved: { then: "fail" }
+    } }
+  ], { style: "recovery_pipeline", limits: { max_recovery_cycles: 1 }, sessions: { fixer: { provider: "fixture" } } })));
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  let calls = 0;
+  const started = Promise.withResolvers<void>();
+  const sessionProviders = createAgentFlowSessionProviderRegistry().register("fixture", async request => {
+    if (++calls === 1) {
+      started.resolve();
+      await new Promise<void>(resolve => request.signal.addEventListener("abort", () => resolve(), { once: true }));
+    }
+    return { outputs: {}, metadata: { recovery_status: "remediated" } };
+  });
+  const running = executeAgentFlowCommandPipeline(store, id, workflow, undefined, sessionProviders);
+  await started.promise;
+  await executeAgentFlowRunAction(store, id, { action: "pause", guard: snapshot().guard });
+  expect((await running).status).toBe("paused");
+  const result = await executeAgentFlowRunAction(store, id, { action: "resume", guard: snapshot().guard }, { sessionProviders });
+  expect(fs.readFileSync(file("trace"), "utf8")).toBe("once\n");
+  expect(result.status).toBe("completed");
+  expect(calls).toBe(2);
+  expect(store.listEvents(id).filter(event => event.type === "recovery.routed")).toHaveLength(1);
+  expect(store.listEvents(id).filter(event => event.type === "recovery.completed")).toHaveLength(1);
+});
+
+test("operator interruption preserves the only arbitration round", async () => {
+  const workflow = reviewCycle("cancel");
+  workflow.steps = [workflow.steps[0]!, { id: "route", type: "condition",
+    if: 'artifacts.left.status == "changes_requested"', then: "reviews", else: "complete" }];
+  Object.assign(workflow.sessions!, { arbiter: { ...reviewer, role: "arbiter" } });
+  Object.assign(workflow.collaboration!, { on_disagreement: { strategy: "arbiter", arbiter: "arbiter", max_rounds: 1 } });
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  store.writeArtifact({ id: "patch", runId: id, path: "patch.md", kind: "fixture", contentType: "text/plain", content: "diff" });
+  const started = Promise.withResolvers<void>();
+  let calls = 0;
+  const sessionProviders = createAgentFlowSessionProviderRegistry().register("fixture", async request => {
+    if (request.kind === "disagreement" && ++calls === 1) {
+      started.resolve();
+      await new Promise<void>(resolve => request.signal.addEventListener("abort", () => resolve(), { once: true }));
+    }
+    return { outputs: { [request.outputs[0]!]: JSON.stringify(request.kind === "disagreement"
+      ? { status: "resolved", decision: "approved", rationale: "Looks good." }
+      : { status: "changes_requested", findings: [{ summary: "Try again." }] }) } };
+  });
+  const running = executeAgentFlowCommandPipeline(store, id, workflow, undefined, sessionProviders);
+  await started.promise;
+  await executeAgentFlowRunAction(store, id, { action: "pause", guard: snapshot().guard });
+  expect((await running).status).toBe("paused");
+  expect(store.listEvents(id).map(event => event.type)).not.toContain("collaboration.disagreement.round_failed");
+  const result = await executeAgentFlowRunAction(store, id, { action: "resume", guard: snapshot().guard }, { sessionProviders });
+  expect(result.status).toBe("completed");
+  expect(calls).toBe(2);
+  expect(store.listEvents(id).filter(event => event.type === "collaboration.disagreement.resolved")).toHaveLength(1);
+});
+
+test("cancellation summary includes steps after a consumed pause", async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "first", type: "command", command: "true", then: "pause" },
+    { id: "next", type: "command", command: "true" }, gate("confirm")
+  ])));
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  await executeAgentFlowCommandPipeline(store, id, workflow);
+  await executeAgentFlowRunAction(store, id, { action: "resume", guard: snapshot().guard });
+  expect(snapshot().waiting?.stepId).toBe("confirm");
+  await executeAgentFlowRunAction(store, id, { action: "cancel", guard: snapshot().guard });
+  expect(store.readArtifact(id, "final-summary.md").content.toString()).toContain("- first\n- next\n");
+});
