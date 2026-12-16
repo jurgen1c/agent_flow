@@ -23,6 +23,7 @@ import { prepareAgentFlowMcpArguments } from "./mcp_call";
 import {
   assertAgentFlowAdapterStringSafe,
   checkExternalEvidence,
+  isSafeIntegrationJson,
   preflightAgentFlowTextInputPath,
   secureAgentFlowReferencedByteInput,
   secureAgentFlowJsonInput,
@@ -163,7 +164,7 @@ interface SimulationState {
   artifactValues: Map<string, AgentFlowYamlValue>;
   producedArtifacts: Map<string, number>;
   artifactProducers: Map<string, string>;
-  handoffs: Map<string, Map<string, string | undefined>>;
+  handoffs: Map<string, Map<string, string>>;
   deliveries: Map<string, { approvalVisit: number; dispatches: number }>;
   approvalStatuses: Map<string, "approved" | "stale">;
   approvalInvalidations: Map<string, number>;
@@ -503,9 +504,11 @@ function simulatedInputText(state: SimulationState, artifact: string, value: Age
   return JSON.stringify(value) + (receipt ? "" : "\n");
 }
 
-function simulatedArtifactChecksum(state: SimulationState, artifact: string): string | undefined {
+function simulatedArtifactIdentity(state: SimulationState, artifact: string): string {
   const value = state.artifactValues.get(artifact);
-  return value === undefined ? undefined : createHash("sha256").update(simulatedInputText(state, artifact, value)).digest("hex");
+  // A filename-only fixture cannot prove that a replacement has identical bytes.
+  if (value === undefined) return "generation:" + (state.producedArtifacts.get(artifact) ?? 0);
+  return createHash("sha256").update(simulatedInputText(state, artifact, value)).digest("hex");
 }
 
 function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop: boolean): SequenceControl {
@@ -678,7 +681,7 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
       state.terminalStates.push({ stepId: id, status });
       return { kind: "terminal", status };
     }
-    state.handoffs.set(recipient, new Map(paths.map(path => [path, simulatedArtifactChecksum(state, path)])));
+    state.handoffs.set(recipient, new Map(paths.map(path => [path, simulatedArtifactIdentity(state, path)])));
   }
 
   if (outcome === "failed") {
@@ -743,6 +746,12 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
     recordOutputs(step, stepFixture, id, state);
   } else if (type !== "condition" && type !== "decision_record" && type !== "handoff"
       && !(type === "approval" && nonEmptyString(step.reviewer) === "human")) {
+    if (type === "external_action" && isRecord(stepFixture.outputs) &&
+        Object.values(stepFixture.outputs).some(value => !isSafeIntegrationJson(value, JSON.stringify(value)))) {
+      state.visitedSteps.at(-1)!.outcome = "failed";
+      addUnresolved(state, id, "External receipt does not meet delivery safety requirements.");
+      return { kind: "terminal", status: "unresolved" };
+    }
     state.retryAttempts.delete(id);
     recordOutputs(step, stepFixture, id, state);
   }
@@ -1372,8 +1381,8 @@ function simulatedMcpContractFailure(
 function addHandoffInputs(state: SimulationState, sessionId: string, inputs: string[]): void {
   const handoff = state.handoffs.get(sessionId);
   if (!handoff) return;
-  for (const [path, checksum] of handoff) {
-    if (!state.artifacts.has(path) || simulatedArtifactChecksum(state, path) !== checksum)
+  for (const [path, identity] of handoff) {
+    if (!state.artifacts.has(path) || simulatedArtifactIdentity(state, path) !== identity)
       throw new Error(`Handoff evidence changed: ${path}.`);
     if (!inputs.includes(path)) inputs.push(path);
   }
@@ -1984,8 +1993,8 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
     for (const member of reviewMembers(step)) {
       const pending = state.handoffs.get(nonEmptyString(member.reviewer) ?? "");
       const evidence = Array.isArray(member.artifacts) ? member.artifacts : [];
-      if (pending && [...pending].some(([path, checksum]) => !evidence.includes(path) || !state.artifacts.has(path)
-          || simulatedArtifactChecksum(state, path) !== checksum)) {
+      if (pending && [...pending].some(([path, identity]) => !evidence.includes(path) || !state.artifacts.has(path)
+          || simulatedArtifactIdentity(state, path) !== identity)) {
         state.visitedSteps.at(-1)!.outcome = "failed";
         return reviewGroupFailure(step, nonEmptyString(step.id)!, state);
       }
@@ -2965,14 +2974,13 @@ function markArtifactProduced(
   hasValue: boolean
 ): void {
   const existed = state.artifacts.has(artifact);
-  const previouslyHadValue = state.artifactValues.has(artifact);
-  const previousChecksum = hasValue ? simulatedArtifactChecksum(state, artifact) : undefined;
+  const previousIdentity = existed ? simulatedArtifactIdentity(state, artifact) : undefined;
   state.artifacts.add(artifact);
   if (hasValue) state.artifactValues.set(artifact, value!);
   else state.artifactValues.delete(artifact);
   state.producedArtifacts.set(artifact, (state.producedArtifacts.get(artifact) ?? 0) + 1);
   state.artifactProducers.set(artifact, stepId);
-  if (!existed || !hasValue || !previouslyHadValue || previousChecksum !== simulatedArtifactChecksum(state, artifact))
+  if (!existed || previousIdentity !== simulatedArtifactIdentity(state, artifact))
     invalidateSimulationApprovals(state, artifact);
 }
 

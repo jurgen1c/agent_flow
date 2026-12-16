@@ -3916,3 +3916,45 @@ test("cancellation summaries count a parallel group once after its members finis
   expect((await cli("cancel", id)).code).toBe(0);
   expect(store.readArtifact(id, "final-summary.md").content.toString().split("\n").filter(line => line.startsWith("- "))).toEqual(["- reviews"]);
 });
+
+for (const parallel of [false, true]) test("simulation detects overwritten unmaterialized handoff evidence, parallel=" + parallel, () => {
+  const workflow = reviewCycle("cancel");
+  const group = workflow.steps[0]!;
+  const first = { id: "first", type: "command", command: "echo original > patch.md", outputs: ["patch.md"] };
+  workflow.steps = [
+    first, { id: "transfer", type: "handoff", from: "author", to: "left", artifacts: ["patch.md"] },
+    { ...first, id: "edit", command: "echo revision > patch.md", overwrite: true },
+    parallel ? group : (group.steps as typeof workflow.steps)[0]!, done
+  ];
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const approved = { status: "approved", findings: [] };
+  const simulate = (outputs: string[] | Record<string, string>) => simulateAgentFlowWorkflow(workflow, { steps: {
+    first: { outputs }, ...(workflow.steps.some(step => step.id === "edit") ? { edit: { outputs } } : {}),
+    left: { outputs: { "left.json": approved } },
+    ...(parallel ? { right: { outputs: { "right.json": approved } } } : {})
+  } });
+  const changed = simulate(["patch.md"]);
+  expect(changed.status).not.toBe("completed");
+  expect(changed.availableArtifacts).not.toContain("left.json");
+  expect(changed.availableArtifacts).not.toContain("right.json");
+  expect(simulate({ "patch.md": "same bytes" }).status).toBe("completed");
+  workflow.steps.splice(2, 1);
+  expect(simulate(["patch.md"]).status).toBe("completed");
+});
+
+test("simulation withholds sensitive external receipts before downstream use", () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "approve", type: "approval", reviewer: "human", artifacts: ["message.md"], on_approve: "send" },
+    { id: "send", type: "external_action", integration: "post", artifacts: ["message.md"], approval: "approve", output: "sent.json" },
+    done
+  ], { policies: { sensitive_inputs: "allow" } })));
+  const receipt = { id: "one", verified: true, password: "hidden-value" };
+  for (const value of [receipt, JSON.stringify(receipt)]) {
+    const result = simulateAgentFlowWorkflow(workflow, { artifacts: { "message.md": "hello" },
+      steps: { approve: { input: "approve" }, send: { outputs: { "sent.json": value } } } });
+    expect(result.status).toBe("unresolved");
+    expect(result.visitedSteps.at(-1)).toMatchObject({ id: "send", outcome: "failed" });
+    expect(result.availableArtifacts).not.toContain("sent.json");
+    expect(JSON.stringify(result)).not.toContain("hidden-value");
+  }
+});
