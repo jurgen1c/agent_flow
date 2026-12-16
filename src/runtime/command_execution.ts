@@ -1278,7 +1278,11 @@ async function runAgentFlowCommandPipeline(
               const decision = evaluateRecoveryGuard(store, runId, workflow, member);
               if (decision) throw new ReviewerGuardError(id, decision);
               return allocateStepAttempt(routingBudget, id);
-            }, workerStopStatus);
+            }, workerStopStatus, (member, error) => {
+              persistSessionRequestFailure(store, runId, member.stepId, member.sessionId,
+                redactAgentFlowSensitiveText(error.message), false, failureThen(step) === "pause" ? "pause" : "fail",
+                false, member.attempt);
+            });
         }
         store.withRunFinalizationTransaction(runId, () => {
           if (delivery && activeStopStatus(store, runId)) throw new Error("External action interrupted.");

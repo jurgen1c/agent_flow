@@ -2373,3 +2373,17 @@ test("live child links and budget usage refresh without parent events", async ()
   expect(state.model.children).toEqual(overview.children);
   expect(state.model.budgets).toEqual(overview.budgets);
 });
+
+test("inspector drafts survive availability changes only for matching evidence", async () => {
+  const { AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT: js } = await import("../../src/runtime/run_inspection_ui");
+  const capture = vm.runInNewContext("(" + js.slice(js.indexOf("function pendingActionDraft("), js.indexOf("async function readRunDetails(")) + ")");
+  const waiting = { stepId: "gate", evidence: [{ path: "draft", checksum: "one" }] };
+  const before = { runId: "run", guard: "same", waiting, actions: [{ enabled: true }] };
+  const unavailable = { ...before, actions: [{ enabled: false }] };
+  const panel = { querySelector: (selector: string) => ({ value: selector.startsWith("#") ? "answer" : "note" }) };
+  const draft = capture(before, unavailable, panel);
+  expect(draft).toEqual({ answer: "answer", note: "note" });
+  expect(capture(unavailable, before, { querySelector: () => null }, draft)).toEqual(draft);
+  for (const change of [{ guard: "other" }, { runId: "other" }, { waiting: { ...waiting, evidence: [] } }, { readOnly: true }])
+    expect(capture(before, { ...before, ...change }, panel, draft)).toBeNull();
+});

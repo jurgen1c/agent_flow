@@ -335,8 +335,11 @@ for (const broken of [false,true]) test("review group shares verified evidence a
   expect(peak).toBe(2);
   const artifacts = store.listArtifacts("ticket");
   if (broken) {
-    expect(artifacts.map(item => item.kind).sort()).toEqual(["failure_payload", "fixture"]);
-    expect(store.listFailures("ticket")[0]).toMatchObject({ stepId: "reviews", classification: "parallel_failure" });
+    expect(artifacts.map(item => item.kind).sort()).toEqual(["failure_payload", "failure_payload", "fixture"]);
+    expect(store.listFailures("ticket")).toEqual(expect.arrayContaining([
+      expect.objectContaining({ stepId: "reviews", classification: "parallel_failure" }),
+      expect.objectContaining({ stepId: "simplicity", classification: "session_request_failure" })
+    ]));
   } else {
     expect(artifacts).toHaveLength(7);
   }

@@ -2490,7 +2490,9 @@ function sanitizedErrorCause(error: unknown): Error {
 export async function prepareReviewGroup(
   store: AgentFlowRunStateStore, runId: string, workflow: AgentFlowWorkflow,
   group: AgentFlowWorkflowStep, registry: AgentFlowSessionProviderRegistry,
-  allocateAttempt: (stepId: string, member: AgentFlowWorkflowStep) => number | undefined, stopStatus: () => AgentFlowRunStopStatus | undefined
+  allocateAttempt: (stepId: string, member: AgentFlowWorkflowStep) => number | undefined,
+  stopStatus: () => AgentFlowRunStopStatus | undefined,
+  recordFailure: (member: { stepId: string; attempt: number; sessionId: string }, error: Error) => void
 ) {
   const members = (group.steps ?? group.branches) as AgentFlowWorkflowStep[];
   const parentStepId = requiredName(group.id, "Review group ID");
@@ -2517,10 +2519,12 @@ export async function prepareReviewGroup(
   const started: Array<{runId: string; attempt: number; parentStepId: string; stepId: string; sessionId: string}> = [];
   let next = 0;
   let failure: Error | undefined;
+  let failedMember: typeof started[number] | undefined;
   const worker = async () => {
     while (!failure && next < members.length) {
       const index = next++;
       const member = members[index]!;
+      let running: typeof started[number] | undefined;
       try {
         verify();
         const stepId = requiredName(member.id, "Review step ID");
@@ -2531,6 +2535,7 @@ export async function prepareReviewGroup(
         started.push(record);
         store.upsertStep({ ...record, status: "running", input: { evidence } });
         store.appendRunEvent(runId, { type: "step.started", stepId, payload: { parentStepId, attempt, sessionId } });
+        running = record;
         publishers[index] = await prepareSessionStep(store, runId, workflow, member, registry, {
           kind: "review", deferred: true, attempt, stopStatus, interruptError: () => store.runLockInterruption() ?? failure,
           finalize(result) {
@@ -2540,7 +2545,11 @@ export async function prepareReviewGroup(
           }
         });
       } catch (error) {
-        failure ??= error instanceof Error ? error : new Error("Reviewer failed.");
+        if (!failure) {
+          failure = error instanceof Error ? error : new Error("Reviewer failed.");
+          if (!(failure instanceof AgentFlowSessionPolicyError || failure instanceof AgentFlowSessionRequestInterruptedError))
+            failedMember = running;
+        }
       }
     }
   };
@@ -2549,12 +2558,13 @@ export async function prepareReviewGroup(
     if (store.runLockInterruption()) return;
     const stopped = stopStatus();
     for (const record of started) {
-      if (stopped) {
-        const output = { parentStepId, attempt: record.attempt, status: stopped };
-        store.upsertStep({ ...record, status: stopped, output });
-        store.appendRunEvent(runId, { type: "step.interrupted", stepId: record.stepId, payload: output });
+      if (!stopped && failure && record === failedMember) {
+        recordFailure(record, failure);
       } else {
-        store.upsertStep({ ...record, status: "failed", error: "Review group interrupted." });
+        const status = stopped ?? "cancelled";
+        const output = { parentStepId, attempt: record.attempt, status };
+        store.upsertStep({ ...record, status, output });
+        store.appendRunEvent(runId, { type: "step.interrupted", stepId: record.stepId, payload: output });
       }
       const provider = mapping(workflow.sessions?.[record.sessionId])?.provider;
       if (typeof provider === "string") store.upsertSession({ id: record.sessionId, runId, stepId: record.stepId,

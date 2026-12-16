@@ -466,8 +466,10 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
         if (snapshot.guard !== current.actionSnapshot.guard ||
             JSON.stringify(snapshot.actions) !== JSON.stringify(current.actionSnapshot.actions)) {
           changed = true;
+          var panel = elements.workspace.querySelector(".action-panel");
+          current.actionDraft = pendingActionDraft(current.actionSnapshot, snapshot, panel, current.actionDraft);
           current.actionSnapshot = snapshot;
-          elements.workspace.querySelector(".action-panel").replaceWith(renderActionPanel(snapshot));
+          panel.replaceWith(renderActionPanel(snapshot, current.actionDraft));
         }
       }
       if (changed) {
@@ -500,6 +502,16 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
         else setConnection("Retrying…", "failed");
       }
     } finally { state.polling = false; }
+  }
+
+  function pendingActionDraft(previous, next, panel, draft) {
+    // Runtime availability is added after the guard is computed. A different
+    // interaction, run, or evidence snapshot must never inherit a draft.
+    if (!next.waiting || !next.guard || previous.guard !== next.guard || previous.runId !== next.runId ||
+        next.readOnly || JSON.stringify(previous.waiting) !== JSON.stringify(next.waiting)) return null;
+    var answer = panel.querySelector("#run-action-answer");
+    var note = panel.querySelector(".review-note textarea");
+    return { answer: answer ? answer.value : draft && draft.answer, note: note ? note.value : draft && draft.note };
   }
 
   async function readRunDetails(headers, overview) {
@@ -757,7 +769,7 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
     return section;
   }
 
-  function renderActionPanel(snapshot) {
+  function renderActionPanel(snapshot, draft) {
     var panel = node("section", "action-panel");
     if (snapshot.readOnly && snapshot.waiting) panel.append(textNode("p", "Read-only inspector. Start with --actions to enable controls.", "route-label"));
     if (!snapshot.waiting && !snapshot.warnings.length && !snapshot.actions.some(function (a) { return a.enabled; })) {
@@ -796,6 +808,7 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
       answerLabel.setAttribute("for", "run-action-answer");
       answerInput = node("textarea");
       answerInput.id = "run-action-answer";
+      if (draft && draft.answer) answerInput.value = draft.answer;
       answerInput.placeholder = "Text or JSON value";
       answerControl.append(answerLabel, answerInput);
       controls.append(answerControl);
@@ -804,6 +817,7 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
       var note = textNode("label", snapshot.waiting.requireChangeReason ? "Decision note (required for changes)" : "Decision note", "review-note");
       var reason = node("textarea");
       reason.rows = 2;
+      if (draft && draft.note) reason.value = draft.note;
       reason.maxLength = 4096;
       reason.placeholder = "Record a reason or describe the changes needed";
       note.append(reason);

@@ -4218,3 +4218,29 @@ for (const limit of ["count", "bytes"]) test("handoff enforces aggregate session
   expect(store.listFailures(id)[0]).toMatchObject({ classification: "handoff_failure", outcome: "pause" });
   expect(store.getRun(id)!.context.handoffs).toBeUndefined();
 });
+
+test("failed reviewer stops a guarded retry without charging interrupted siblings", async () => {
+  const workflow = reviewCycle("cancel");
+  workflow.style = "recovery_pipeline";
+  const group = workflow.steps[0]!;
+  workflow.steps = [group];
+  group.on_failure = { then: "pause" };
+  Object.assign((group.steps as object[])[1]!, { short_circuit_if: ["failures.right.attempts >= 1"] });
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  store.writeArtifact({ id: "patch", runId: id, path: "patch.md", kind: "fixture", contentType: "text/plain", content: "diff" });
+  const calls: string[] = [];
+  const sessionProviders = createAgentFlowSessionProviderRegistry().register("fixture", async request => {
+    calls.push(request.sessionId);
+    if (request.sessionId === "right") throw new Error("Review failed");
+    await Bun.sleep(25);
+    return { outputs: { "left.json": JSON.stringify({ status: "approved", findings: [] }) } };
+  });
+  expect((await executeAgentFlowCommandPipeline(store, id, workflow, undefined, sessionProviders)).status).toBe("paused");
+  const failures = store.listFailureMetadata(id).map(row => row.stepId).sort();
+  await executeAgentFlowRunAction(store, id, { action: "resume", guard: snapshot().guard }, { sessionProviders });
+  expect(calls.sort()).toEqual(["left", "right"]);
+  expect(failures).toEqual(["reviews", "right"]);
+  expect(store.latestStepRecoveryState(id, "right")?.status).toBe("failed");
+  expect(store.latestStepRecoveryState(id, "left")?.status).toBe("cancelled");
+});
