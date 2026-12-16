@@ -795,12 +795,44 @@ function renewingSharedEvidence(
     if (approval.stepId) paths.push(...store.approvalInvalidationPaths(approval.runId, approval.stepId));
     return paths;
   };
-  const paths = new Set(dependencies(current));
-  return stale.every(item => {
-    const prior = approvals.find(candidate => candidate.id === item.id);
-    if (prior?.status !== "stale" || !prior.stepId || prior.stepId === current.stepId) return false;
-    return dependencies(prior).some(path => paths.has(path));
-  });
+  // Invalidation propagates from an artifact through each decision file
+  // to gates that read or watch it. Traverse the same paths for renewal,
+  // retaining only the latest decision per step and visiting each once.
+  const byPath = new Map<string, AgentFlowApprovalRecord[]>();
+  const approvedInputs = new Map<string, string[]>();
+  const pending = dependencies(current);
+  if (typeof current.context.output === "string") pending.push(current.context.output);
+  for (const decision of relevantApprovals(approvals, current.id)) {
+    if (!decision.stepId || decision.stepId === current.stepId ||
+        (decision.status !== "stale" && decision.status !== "approved")) continue;
+    const inputs = dependencies(decision);
+    if (decision.status === "approved" && typeof decision.context.output === "string") {
+      // Another gate may share the underlying evidence of a decision
+      // already renewed earlier in this sequence.
+      approvedInputs.set(decision.context.output, inputs);
+    }
+    for (const path of inputs) {
+      const readers = byPath.get(path) ?? [];
+      readers.push(decision);
+      byPath.set(path, readers);
+    }
+  }
+  const connected = new Set<string>();
+  while (pending.length) {
+    const path = pending.pop()!;
+    const inputs = approvedInputs.get(path);
+    if (inputs) {
+      approvedInputs.delete(path);
+      pending.push(...inputs);
+    }
+    for (const decision of byPath.get(path) ?? []) {
+      if (connected.has(decision.id)) continue;
+      connected.add(decision.id);
+      if (typeof decision.context.output === "string") pending.push(decision.context.output);
+    }
+    byPath.delete(path);
+  }
+  return stale.every(item => !item.detected && connected.has(item.id));
 }
 
 function actionAvailability(

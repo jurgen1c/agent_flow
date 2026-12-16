@@ -5310,3 +5310,39 @@ test("loop bounds reject millisecond overflow in " + field, () => {
   expect(sim.status).toBe("unresolved");
   expect(sim.visitedSteps.map(step => step.id)).toEqual(["loop"]);
 });
+
+for (const branch of ["chain", "fork", "root", "watched", "unrelated"]) test("inspector renewal follows approval outputs, " + branch, async () => {
+  const names = ["first", "second", "third"];
+  const artifacts = ["draft.md", "approvals/first.json", branch === "fork" ? "approvals/first.json" :
+    branch === "chain" ? "decisions/second.json" : branch === "root" ? "draft.md" : "extra.md"];
+  const approvals = branch === "watched" ? { third: { invalidated_by: ["decisions/second.json"] } } : {};
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "loop", type: "loop", max_iterations: 2, body: [
+      { id: "write", type: "command", command: "echo draft >> draft.md; echo extra >> extra.md",
+        outputs: ["draft.md", "extra.md"], overwrite: true },
+      ...names.map((name, index) => ({ id: name, type: "approval", reviewer: "human",
+        artifacts: [artifacts[index]], ...(index === 1 ? { output: "decisions/second.json" } : {}) }))
+    ] }, done
+  ], { approvals })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  await executeAgentFlowCommandPipeline(store, id, workflow);
+  for (const [index, name] of [...names, ...names].entries()) {
+    const current = snapshot();
+    expect(current.waiting?.stepId).toBe(name);
+    const enabled = current.actions.filter(action => action.enabled).map(action => action.action);
+    if (index === 3) {
+      expect(current.staleApprovals.map(item => item.stepId).sort()).toEqual(["second", "third"]);
+      if (branch === "unrelated") {
+        expect(enabled).not.toContain("approve");
+        expect(enabled).not.toContain("reject");
+        return;
+      }
+    }
+    expect(enabled).toContain("approve");
+    expect(enabled).toContain("reject");
+    await executeAgentFlowRunAction(store, id, { action: "approve", guard: current.guard });
+  }
+  expect(store.getRun(id)?.status).toBe("completed");
+  expect(snapshot().staleApprovals).toEqual([]);
+});
