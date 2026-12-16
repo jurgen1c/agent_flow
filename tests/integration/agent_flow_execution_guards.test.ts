@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { collectSessionRequestSteps, duplicateFixtureSessionStep } from "../../src/runtime/resume_runtime";
 import { bindIntegrations, checkBoundaries, externalOperation, integrationPin } from "../../src/runtime/integrations";
+import { executableReviewGroup } from "../../src/runtime/validation";
 import { runCli } from "../../src/cli/router";
 import {
   buildAgentFlowRunActionSnapshot, buildAgentFlowRunInspectionOverview, buildAgentFlowWorkflowGraph, createAgentFlowLifecycleRun, createAgentFlowSessionProviderRegistry,
@@ -5023,4 +5024,49 @@ test("cancellation retires an abandoned inspector request while confirming the c
   expect(store.receipt(id, "pending")?.status).toBe("uncertain");
   store.finishReceipt(id, "pending", "completed");
   expect(store.receipt(id, "pending")?.status).toBe("completed");
+});
+
+for (const policy of ["continue", "ignore"]) test("session output failure bypasses success routing on " + policy, async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "draft", type: "session_request", session: "author", prompt: "prompt.md", inputs: [], context: { task: "draft" },
+      outputs: ["plan.md"], then: "complete", on_failure: { then: policy, allowed: true } },
+    { id: policy, type: "result", status: "failed" }
+  ], { sessions: { author } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  fs.writeFileSync(file("prompt.md"), "Draft.");
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", () => ({ outputs: {} }));
+  expect((await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers)).status).toBe("failed");
+  expect(simulateAgentFlowWorkflow(workflow, { steps: { draft: { outputs: {} } } }).status).toBe("failed");
+});
+
+test("simulated provider outcomes advance only after input preflight", async () => {
+  const data = definition([{ id: "loop", type: "loop", max_iterations: 2, body: [
+    { id: "draft", type: "session_request", session: "author", prompt: "prompt.md", inputs: ["notes.md"], outputs: ["plan.md"],
+      on_failure: { then: "continue", allowed: true } },
+    { id: "supply", type: "command", command: "echo notes > notes.md", outputs: ["notes.md"], overwrite: true }
+  ] }, done], { style: "recovery_pipeline", sessions: { author } });
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(data));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const fixture = { steps: { loop: { iterations: 2 }, supply: { outputs: { "notes.md": "notes" } },
+    draft: { outcome: ["failed" as const, "succeeded" as const], outputs: { "plan.md": "ready" } } } };
+  write("flow.yml", data);
+  write("fixture.json", fixture);
+  fs.writeFileSync(file("prompt.md"), "Draft.");
+  const result = await cli("run", "flow.yml", "--id", id, "--fixture", "fixture.json");
+  expect(result.code, result.output).toBe(0);
+  expect(store.listEvents(id).filter(e => e.type === "fixture.invoked")).toHaveLength(1);
+  expect(store.getArtifact(id, "plan.md")).toBeNull();
+  const simulation = simulateAgentFlowWorkflow(workflow, fixture);
+  expect(simulation.status).toBe("completed");
+  expect(simulation.availableArtifacts).not.toContain("plan.md");
+  expect(simulation.visitedSteps.filter(v => v.id === "draft").map(v => v.outcome)).toEqual(["failed", "failed"]);
+});
+
+test("parallel reviewers reject a second singular output", () => {
+  const workflow = reviewCycle("cancel");
+  const [group] = workflow.steps;
+  Object.assign((group!.steps as object[])[0]!, { output: "extra.json" });
+  expect(validateAgentFlowWorkflow(workflow).errors.map(issue => issue.code)).toContain("workflow.review.output.unsupported");
+  expect(executableReviewGroup(workflow, group!)).toBe(false);
 });

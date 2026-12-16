@@ -2385,6 +2385,10 @@ function validateReviewArtifactPaths(
       }
     }
     if (context.type !== "review") continue;
+    if (context.step.output !== undefined) {
+      addStepIssue(errors, context, "workflow.review.output.unsupported", "output",
+        "Reviews must declare their result artifacts in outputs. Remove the singular output field.");
+    }
     if (context.step.on_failure !== undefined) {
       addStepIssue(
         errors,
@@ -4726,7 +4730,7 @@ export function executableReviewGroup(workflow: AgentFlowWorkflow, group: AgentF
         member.then || member.goto || member.on_failure || member.steps || member.body ||
         !Array.isArray(member.artifacts) || !member.artifacts.length ||
         !member.artifacts.every(isNormalizedStaticAgentFlowArtifactPath) ||
-        !Array.isArray(member.outputs) || !member.outputs.length) return false;
+        member.output !== undefined || !Array.isArray(member.outputs) || !member.outputs.length) return false;
     const reviewer = nonEmptyString(member.reviewer);
     if (!reviewer || reviewers.has(reviewer)) return false;
     const session = workflow.sessions?.[reviewer];

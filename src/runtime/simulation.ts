@@ -179,6 +179,7 @@ interface SimulationState {
   terminalStates: AgentFlowSimulationTerminalState[];
   missingInputs: string[];
   visits: Map<string, number>;
+  providerInvocations: Map<string, number>;
   routingVisits: Map<string, number>;
   retryAttempts: Map<string, number>;
   immediateRetries: Set<string>;
@@ -328,6 +329,7 @@ export function simulateAgentFlowWorkflow(
     terminalStates: [],
     missingInputs: requiredWorkflowInputs(workflow).filter((name) => !Object.hasOwn(fixture.inputs ?? {}, name)),
     visits: new Map(),
+    providerInvocations: new Map(),
     routingVisits: new Map(),
     retryAttempts: new Map(),
     immediateRetries: new Set(),
@@ -584,7 +586,10 @@ function* runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoo
   const visit = priorVisits;
   state.visits.set(id, visit + 1);
   state.routingVisits.set(id, (state.routingVisits.get(id) ?? 0) + 1);
-  const outcome = replay ? "succeeded" : pickAt(stepFixture.outcome, priorDelivery?.dispatches ?? visit) ?? "succeeded";
+  const sessionStep = ["challenge", "consult", "review", "session_request"].includes(type)
+    || (type === "approval" && nonEmptyString(step.reviewer) !== "human");
+  // Session fixtures are consumed only when preflight permits a provider call.
+  const outcome = replay || sessionStep ? "succeeded" : pickAt(stepFixture.outcome, priorDelivery?.dispatches ?? visit) ?? "succeeded";
 
   state.visitedSteps.push({ id, type, outcome: type === "condition" && outcome === "succeeded" ? "selected" : outcome });
   if (type === "approval") {
@@ -715,36 +720,23 @@ function* runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoo
     state.handoffs.set(recipient, new Map(paths.map(path => [path, simulatedArtifactIdentity(state, path)])));
   }
 
-  if (outcome === "failed") {
-    state.failureAttempts.set(id, Math.max(state.failureAttempts.get(id) ?? 0, visit + 1));
+  if (outcome === "failed" && type !== "mcp_call") {
+    recordSimulationFailure(state, id);
     if (type === "parallel" && isReviewBoundary(step)) return reviewGroupFailure(step, id, state);
     if (type === "external_action") {
       state.terminalStates.push({ stepId: id, status: "paused" });
       return { kind: "terminal", status: "paused" };
     }
-    if (type === "artifact_transform") {
-      return failureControl(step, stepFixture, id, state);
-    }
-    if (["challenge", "consult", "review", "session_request"].includes(type)
-        || (type === "approval" && nonEmptyString(step.reviewer) !== "human")) {
-      return simulateSessionRequestStep(step, stepFixture, id, state, true);
-    }
-    if (type === "mcp_call") return simulateMcpCallStep(step, stepFixture, id, state, true);
     return failureControl(step, stepFixture, id, state);
   }
 
-  if (type === "artifact_transform") {
-    const transformControl = simulateTransformStep(step, stepFixture, id, state);
-    if (transformControl.kind !== "done") return transformControl;
-    state.retryAttempts.delete(id);
-  } else if (["challenge", "consult", "review", "session_request"].includes(type)
-      || (type === "approval" && nonEmptyString(step.reviewer) !== "human")) {
-    const sessionControl = simulateSessionRequestStep(step, stepFixture, id, state, false);
-    if (sessionControl.kind !== "done") return sessionControl;
-    state.retryAttempts.delete(id);
-  } else if (type === "mcp_call") {
-    const mcpControl = simulateMcpCallStep(step, stepFixture, id, state);
-    if (mcpControl.kind !== "done") return mcpControl;
+  if (type === "artifact_transform" || sessionStep || type === "mcp_call") {
+    // Only success returns no control. A handled failure may explicitly
+    // fall through ("done") and must bypass the step's success target.
+    const control = sessionStep ? simulateSessionRequestStep(step, stepFixture, id, state)
+      : type === "mcp_call" ? simulateMcpCallStep(step, stepFixture, id, state, outcome === "failed")
+      : simulateTransformStep(step, stepFixture, id, state);
+    if (control !== undefined) return control;
     state.retryAttempts.delete(id);
   } else if (type === "workflow") {
     const collision = declaredOutputArtifacts(step).find((artifact) =>
@@ -1282,8 +1274,8 @@ function simulateMcpCallStep(
   fixture: AgentFlowSimulationStepFixture,
   stepId: string,
   state: SimulationState,
-  failed = false
-): SequenceControl {
+  failed: boolean
+): SequenceControl | undefined {
   const contractError = simulationMcpContractError(step, stepId, state);
   if (contractError !== undefined) {
     return simulatedMcpContractFailure(
@@ -1335,7 +1327,7 @@ function simulateMcpCallStep(
   }
   recordOutputs(step, fixture, stepId, state);
   if (session) state.handoffs.delete(session);
-  return { kind: "done" };
+  return undefined;
 }
 
 function simulationMcpOutputCollisionError(
@@ -1425,9 +1417,8 @@ function simulateSessionRequestStep(
   step: AgentFlowWorkflowStep,
   fixture: AgentFlowSimulationStepFixture,
   stepId: string,
-  state: SimulationState,
-  providerOutcomeFailed: boolean
-): SequenceControl {
+  state: SimulationState
+): SequenceControl | undefined {
   const isReview = step.type === "review";
   const isApproval = step.type === "approval";
   const isExchange = step.type === "consult" || step.type === "challenge";
@@ -1608,7 +1599,9 @@ function simulateSessionRequestStep(
     state.visitedSteps.at(-1)!.outcome = "failed";
     return budgetControl;
   }
-  if (providerOutcomeFailed) {
+  const invocation = state.providerInvocations.get(stepId) ?? 0;
+  state.providerInvocations.set(stepId, invocation + 1);
+  if (pickAt(fixture.outcome, invocation) === "failed") {
     return simulatedSessionFailure(
       step,
       fixture,
@@ -1695,7 +1688,7 @@ function simulateSessionRequestStep(
       state.approvalEvidence.delete(stepId);
     }
   }
-  return { kind: "done" };
+  return undefined;
 }
 
 function preflightSimulationGeneratedSessionPrompt(
@@ -2705,7 +2698,7 @@ function simulateTransformStep(
   stepFixture: AgentFlowSimulationStepFixture,
   stepId: string,
   state: SimulationState
-): SequenceControl {
+): SequenceControl | undefined {
   const inputPath = transformArtifactName(step.input, state)[0];
   const outputPath = transformArtifactName(step.output, state)[0];
   const transform = nonEmptyString(step.transform);
@@ -2739,7 +2732,7 @@ function simulateTransformStep(
       return simulatedTransformFailure(step, stepFixture, stepId, state, `Artifact ${outputPath} already exists; declare overwrite: true to replace it during simulation.`);
     }
     markArtifactProduced(state, outputPath, stepId, output, true);
-    return { kind: "done" };
+    return undefined;
   } catch (error) {
     const message = error instanceof AgentFlowArtifactTransformError
       ? error.message
