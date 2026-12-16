@@ -2235,7 +2235,14 @@ async function advanceLoop(
   });
   const stopped = stoppedPipelineResult(store, runId, completed);
   if (stopped) return { result: stopped };
-  const timeout = () => fail(`Loop ${stepId} exceeded its duration bound.`, true);
+  const timeout = (): SuccessfulRoute => {
+    // Unwind to the owning frame so its attempt and iteration are recorded.
+    // The execution loop rechecks the ancestor timer before doing any work.
+    if (deadline < loopDeadline(step, startedAt)) {
+      return { steps: parent.steps, nextIndex: parent.steps.length };
+    }
+    return fail(`Loop ${stepId} exceeded its duration bound.`, true);
+  };
   const duration = recoveryDuration(workflow);
   const runStart = duration && store.getRun(runId)?.startedAt;
   const recoveryDeadline = duration && runStart
@@ -2323,15 +2330,17 @@ interface RuntimeStepLocation {
   parentLoop?: RuntimeStepLocation;
 }
 
-function enclosingDeadline(
-  store: AgentFlowRunStateStore, runId: string, parent: RuntimeStepLocation, startedAt: number
-): number {
-  const loop = parent.steps[parent.index]!;
-  const deadline = startedAt + Math.min(
+function loopDeadline(loop: AgentFlowWorkflowStep, startedAt: number): number {
+  return startedAt + Math.min(
     Number(loop.max_duration_seconds ?? Infinity) * 1000,
     Number(loop.max_duration_minutes ?? Infinity) * 60000
   );
-  return Math.min(deadline, activeLoopDeadline(store, runId, parent.parentLoop));
+}
+
+function enclosingDeadline(
+  store: AgentFlowRunStateStore, runId: string, parent: RuntimeStepLocation, startedAt: number
+): number {
+  return Math.min(loopDeadline(parent.steps[parent.index]!, startedAt), activeLoopDeadline(store, runId, parent.parentLoop));
 }
 
 // Jumping into a body skips its loop header. An inactive inner frame

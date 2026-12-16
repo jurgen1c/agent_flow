@@ -4733,3 +4733,41 @@ for (const limit of [1, 2]) test("simulated recovery invocations span loop itera
   expect(sim.status).toBe(run.status);
   expect(sim.visitedSteps.filter(visit => visit.id === "check")).toHaveLength(2);
 });
+
+for (const owner of ["outer", "inner"]) test("nested wait attributes timeout to " + owner, async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "outer", type: "loop", max_iterations: 2, max_duration_seconds: owner === "outer" ? 0.15 : 5, body: [
+      { id: "inner", type: "loop", every_seconds: 2, max_iterations: 2, ...(owner === "inner" ? { max_duration_seconds: 0.15 } : {}),
+        body: [{ id: "tick", type: "command", command: "true" }] }
+    ] }, done
+  ])));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const sim = simulateAgentFlowWorkflow(workflow, {});
+  expect(sim.terminalStates).toEqual([{ stepId: owner, status: "max_duration" }]);
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  const live = await executeAgentFlowCommandPipeline(store, id, workflow);
+  expect(live.failedStep).toBe(owner);
+  expect(live.message).toContain("Loop " + owner + " exceeded");
+  expect(store.listFailures(id)).toMatchObject([{ stepId: owner, classification: "loop_limit" }]);
+});
+
+for (const timerFirst of [true, false]) for (const delay of [1, 2, 10])
+test("fail-fast interrupts nested waits, timerFirst=" + timerFirst + ", delay=" + delay, () => {
+  const timer = { id: "timer", type: "loop", max_duration_seconds: 2, max_iterations: 2, every_seconds: 4,
+    body: [{ id: "tick", type: "command", command: "true" }] };
+  const worker = { id: "worker", type: "loop", max_iterations: 1, body: [
+    { id: "wait", type: "loop", every_seconds: delay, max_iterations: 2,
+      body: [{ id: "work", type: "command", command: "true" }] },
+    { id: "publish", type: "command", command: "true", outputs: ["report.md"] }
+  ] };
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "split", type: "parallel", strategy: "fail_fast", max_concurrency: 2,
+      steps: timerFirst ? [timer, worker] : [worker, timer] }, done
+  ])));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const sim = simulateAgentFlowWorkflow(workflow, { steps: { publish: { outputs: { "report.md": "ok" } } } });
+  expect(sim.status).toBe("timed_out");
+  expect(sim.terminalStates).toEqual([{ stepId: "timer", status: "max_duration" }]);
+  expect(sim.visitedSteps.filter(visit => visit.id === "work")).toHaveLength(delay < 2 ? 2 : 1);
+  expect(sim.availableArtifacts.includes("report.md")).toBe(delay < 2);
+});
