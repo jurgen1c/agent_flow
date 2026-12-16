@@ -895,6 +895,39 @@ async function prepareSessionStep(
     }
     throw error;
   }
+  const resolvedSessionInputs = kind === "session_request"
+    ? resolveSessionInputPaths(rawInputs, run.inputs, stepId)
+    : { value: rawInputs, sensitivePaths: new Set<string>() };
+  if (kind === "session_request" && (!Array.isArray(resolvedSessionInputs.value)
+      || resolvedSessionInputs.value.length === 0 && step.context === undefined)) {
+    throw new AgentFlowSessionRequestError(
+      `Session request ${stepId} must declare an artifact input or scalar context.`,
+      "AGENT_FLOW_SESSION_REQUEST_INVALID"
+    );
+  }
+  const inputPaths = disagreementInputs ?? (kind === "session_request"
+    ? normalizedOptionalArtifactPaths(
+        resolvedSessionInputs.value,
+        `${label} ${stepId} inputs`
+      )
+    : normalizedArtifactPaths(rawInputs, `${label} ${stepId} artifacts`));
+  const handoff = pendingHandoff(store, runId, sessionId);
+  for (const path of handoff.paths.keys()) if (!inputPaths.includes(path)) inputPaths.push(path);
+  if (inputPaths.length > MAX_AGENT_FLOW_SESSION_INPUTS) {
+    throw new AgentFlowSessionRequestError(
+      `${label} ${stepId} declares ${inputPaths.length} inputs; at most ${MAX_AGENT_FLOW_SESSION_INPUTS} are allowed.`,
+      "AGENT_FLOW_SESSION_INPUT_LIMIT"
+    );
+  }
+  if (kind === "approval") {
+    const evidenceCollision = outputPaths.find((outputPath) => inputPaths.includes(outputPath));
+    if (evidenceCollision !== undefined) {
+      throw new AgentFlowSessionRequestError(
+        `Approval output must not overwrite evidence artifact ${evidenceCollision}.`,
+        "AGENT_FLOW_SESSION_OUTPUT_COLLISION"
+      );
+    }
+  }
   let rawPrompt: AgentFlowSessionProviderRequest["prompt"];
   let prompt: AgentFlowSessionProviderRequest["prompt"];
   let sourcePromptChecksum: string;
@@ -915,7 +948,7 @@ async function prepareSessionStep(
       if (kind === "approval") return createAgentFlowApprovalPrompt(
         stepId,
         sessionId,
-        normalizedArtifactPaths(rawInputs, `Approval ${stepId} artifacts`),
+        inputPaths,
         outputPaths[0]!,
         typeof step.message === "string"
           ? transformField(step.message.trim(), "message")
@@ -925,7 +958,7 @@ async function prepareSessionStep(
         stepId,
         sessionId,
         transformField(requiredName(step.subject, `Review ${stepId} subject`), "subject"),
-        normalizedArtifactPaths(rawInputs, `Review ${stepId} artifacts`),
+        inputPaths,
         outputPaths,
         reviewFocus(session.role, step.focus, transformField)
       );
@@ -934,7 +967,7 @@ async function prepareSessionStep(
         sessionId,
         requiredName(step.reviewer, `Review ${stepId} reviewer`),
         transformField(requiredName(step.subject, `Review ${stepId} subject`), "subject"),
-        disagreementInputs!,
+        inputPaths,
         outputPaths[0]!,
         Number.isSafeInteger(options.disagreementRound) && Number(options.disagreementRound) > 0
           ? Number(options.disagreementRound)
@@ -945,7 +978,7 @@ async function prepareSessionStep(
         requiredName(step.from, `Consult ${stepId} from`),
         sessionId,
         transformField(requiredName(step.question, `Consult ${stepId} question`), "question"),
-        normalizedArtifactPaths(rawInputs, `Consult ${stepId} artifacts`),
+        inputPaths,
         outputPaths[0]!,
         step.blocking === true
       );
@@ -954,7 +987,7 @@ async function prepareSessionStep(
         requiredName(step.from, `Challenge ${stepId} from`),
         sessionId,
         transformField(requiredName(step.question, `Challenge ${stepId} question`), "question"),
-        normalizedArtifactPaths(rawInputs, `Challenge ${stepId} artifacts`),
+        inputPaths,
         outputPaths[0]!
       );
       throw new AgentFlowSessionRequestError(
@@ -1030,39 +1063,6 @@ async function prepareSessionStep(
     throw hasStructuredContext
       ? promptWithStructuredContextTooLarge(prompt.path, "provider")
       : promptTooLarge(prompt.path);
-  }
-  const resolvedSessionInputs = kind === "session_request"
-    ? resolveSessionInputPaths(rawInputs, run.inputs, stepId)
-    : { value: rawInputs, sensitivePaths: new Set<string>() };
-  if (kind === "session_request" && (!Array.isArray(resolvedSessionInputs.value)
-      || resolvedSessionInputs.value.length === 0 && step.context === undefined)) {
-    throw new AgentFlowSessionRequestError(
-      `Session request ${stepId} must declare an artifact input or scalar context.`,
-      "AGENT_FLOW_SESSION_REQUEST_INVALID"
-    );
-  }
-  const inputPaths = disagreementInputs ?? (kind === "session_request"
-    ? normalizedOptionalArtifactPaths(
-        resolvedSessionInputs.value,
-        `${label} ${stepId} inputs`
-      )
-    : normalizedArtifactPaths(rawInputs, `${label} ${stepId} artifacts`));
-  if (inputPaths.length > MAX_AGENT_FLOW_SESSION_INPUTS) {
-    throw new AgentFlowSessionRequestError(
-      `${label} ${stepId} declares ${inputPaths.length} inputs; at most ${MAX_AGENT_FLOW_SESSION_INPUTS} are allowed.`,
-      "AGENT_FLOW_SESSION_INPUT_LIMIT"
-    );
-  }
-  const handoff = pendingHandoff(store, runId, sessionId);
-  for (const path of handoff.paths.keys()) if (!inputPaths.includes(path)) inputPaths.push(path);
-  if (kind === "approval") {
-    const evidenceCollision = outputPaths.find((outputPath) => inputPaths.includes(outputPath));
-    if (evidenceCollision !== undefined) {
-      throw new AgentFlowSessionRequestError(
-        `Approval output must not overwrite evidence artifact ${evidenceCollision}.`,
-        "AGENT_FLOW_SESSION_OUTPUT_COLLISION"
-      );
-    }
   }
   const { inputs, sourceInputEvidence, redactedInputPaths } = prepareSessionEvidence(
     store, runId, workflow, stepId, label, handoff, inputPaths, resolvedSessionInputs.sensitivePaths

@@ -3697,3 +3697,56 @@ test("plain resume recovers an abandoned delivery lease and rejects an active ex
   expect(store.recentReceipts(id)[0]?.status).toBe("completed");
   expect(store.getArtifact(id, "sent.json")).not.toBeNull();
 });
+
+for (const type of ["review", "approval"]) test("handoff evidence appears once in the generated " + type + " prompt", async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "pass", type: "handoff", from: "author", to: "reader", artifacts: ["plan.md", "audit.md"] },
+    { id: "check", type, reviewer: "reader", artifacts: ["plan.md"],
+      ...(type === "review" ? { subject: "author", outputs: ["decision.json"] } : { output: "decision.json" }) }, done
+  ], { style: "collaborative", collaboration: { enabled: true }, sessions: { author, reader: reviewer } })));
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  for (const name of ["plan.md", "audit.md"]) {
+    store.writeArtifact({ id: name, runId: id, path: name, kind: "fixture", contentType: "text/plain", content: name });
+  }
+  let prompt = "";
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", request => {
+    prompt = request.prompt.content;
+    expect(request.inputs.map(input => input.path)).toEqual(["plan.md", "audit.md"]);
+    return { outputs: { "decision.json": JSON.stringify(type === "review"
+      ? { status: "approved", findings: [] } : { status: "approved", decision: "Reviewed both." }) } };
+  });
+  expect((await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers)).status).toBe("completed");
+  expect(prompt.match(/(?:plan|audit)\.md/g)).toEqual(["plan.md", "audit.md"]);
+});
+
+test("inspector returns a retryable conflict when the approval runtime is unavailable", async () => {
+  const configPath = file("installer.yml");
+  expect((await delivery("message.md")).code).toBe(3);
+  expect((await cli("resume", id, "--config", configPath, "--answer", "hello")).code).toBe(3);
+  const server = await startAgentFlowRunInspectionApi({ cwd, port: 0, actionRuntime: { config: { configPath } } });
+  try {
+    const headers = { "x-agent-flow-token": server.token, "x-agent-flow-run-id": id, "content-type": "application/json" };
+    const url = server.url + "/api/run/actions";
+    const { guard } = await (await fetch(url, { headers })).json();
+    const approve = () => fetch(url, { method: "POST", headers, body: JSON.stringify({ action: "approve", guard }) });
+    const config = fs.readFileSync(configPath);
+    for (const fault of ["invalid", "missing"]) {
+      if (fault === "invalid") fs.writeFileSync(configPath, "secret-config-marker: [");
+      else fs.renameSync(file("post"), file("disabled"));
+      const response = await approve();
+      const body = await response.json();
+      expect(response.status, JSON.stringify(body)).toBe(409);
+      expect(body.code).toBe("AGENT_FLOW_ACTION_RUNTIME");
+      expect(body.error).not.toContain("secret-config-marker");
+      expect(body.error).not.toContain(cwd);
+      expect(store.listApprovals(id)[0]?.status).toBe("requested");
+      expect(fs.existsSync(file("trace"))).toBe(false);
+      if (fault === "invalid") fs.writeFileSync(configPath, config);
+      else fs.renameSync(file("disabled"), file("post"));
+    }
+    expect((await approve()).status).toBe(200);
+    expect(store.getRun(id)?.status).toBe("completed");
+  } finally {
+    await server.close();
+  }
+});

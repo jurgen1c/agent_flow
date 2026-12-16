@@ -413,6 +413,28 @@ export function resolveActionProviders(
   run: AgentFlowRunRecord,
   runtime: AgentFlowRunActionRuntime
 ): AgentFlowSessionProviderRegistry {
+  try {
+    return restoreActionProviders(store, run, runtime);
+  } catch (error) {
+    if (error instanceof AgentFlowRunStateError || error instanceof AgentFlowRunActionError) throw error;
+    // Configuration parsers and integration preflight can include installer
+    // paths or raw configuration in their errors. Keep those out of the API.
+    throw actionRuntimeConflict();
+  }
+}
+
+function actionRuntimeConflict(): AgentFlowRunActionError {
+  return new AgentFlowRunActionError(
+    "Restore the provider configuration, fixture and required integrations before retrying this action.",
+    "AGENT_FLOW_ACTION_RUNTIME", 409
+  );
+}
+
+function restoreActionProviders(
+  store: AgentFlowRunStateStore,
+  run: AgentFlowRunRecord,
+  runtime: AgentFlowRunActionRuntime
+): AgentFlowSessionProviderRegistry {
   const workflow = persistedWorkflow(run);
   if (!workflow) throw new AgentFlowRunActionError("Missing workflow.", "AGENT_FLOW_ACTION_RUNTIME", 409);
   const registry = runtime.workflows ?? persistedWorkflowRegistry(run, workflow);
@@ -423,7 +445,7 @@ export function resolveActionProviders(
   if (!providers) {
     const resolved = resolveResumeRuntime(run, { cwd: store.repoRoot, ...runtime.config }, store, runtime.mcpCalls);
     if ("exitCode" in resolved) {
-      throw new AgentFlowRunActionError(resolved.stderr ?? "Cannot restore providers.", "AGENT_FLOW_ACTION_RUNTIME", 409);
+      throw actionRuntimeConflict();
     }
     providers = resolved.providers;
   }
