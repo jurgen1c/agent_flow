@@ -5099,3 +5099,33 @@ test("mutually exclusive receipt producers are allowed until a route connects th
   workflow.steps[5]!.then = "first_gate";
   expect(validateAgentFlowWorkflow(workflow).errors.map(issue => issue.code)).toContain("workflow.external.receipt_collision");
 });
+
+for (const first of ["request", "action"]) test("receipt ownership follows reachable non-action producers, first=" + first, () => {
+  const request = { id: "ask", type: "input_request", question: "Notes?", save_as: "sent.json", overwrite: true };
+  const actions = [
+    { id: "gate", type: "approval", reviewer: "human", on_approve: "send", artifacts: ["message.md"] },
+    { id: "send", type: "external_action", approval: "gate", integration: "post", artifacts: ["message.md"],
+      output: "sent.json", overwrite: true }
+  ];
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "message", type: "input_request", question: "Message?", save_as: "message.md" },
+    ...(first === "request" ? [request, ...actions] : [...actions, request])
+  ])));
+  const collisions = validateAgentFlowWorkflow(workflow).errors.filter(issue => issue.code === "workflow.external.receipt_collision");
+  expect(collisions.length).toBe(first === "request" ? 1 : 0);
+});
+
+for (const wait of [0, 1]) test("parallel simulation keeps a failed branch when waiting for all, interval=" + wait, () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "split", type: "parallel", max_concurrency: 2, steps: [
+      { id: "retry", type: "loop", max_iterations: 2, every_seconds: wait,
+        body: [{ id: "check", type: "command", command: "true", on_failure: { then: "fail" } }] },
+      { id: "early", type: "command", command: "true", then: "complete" },
+      { id: "last", type: "command", command: "true" }
+    ] }, done
+  ])));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const simulation = simulateAgentFlowWorkflow(workflow, { steps: { check: { outcome: ["succeeded", "failed"] } } });
+  expect(simulation.visitedSteps.map(step => step.id)).toContain("last");
+  expect(simulation.status).toBe("failed");
+});

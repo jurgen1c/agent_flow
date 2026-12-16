@@ -2254,12 +2254,12 @@ function* parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, i
         else mergedApprovalEvidence.delete(approvalId);
       }
     }
-    // A branch cannot route the group past a deadline reached by another
-    // worker, regardless of which branch was declared first.
-    if (control.kind !== "interrupted" && (finalControl.kind === "done" || (control.kind === "terminal" && (
-      control.status === "timed_out" || (step.strategy === "fail_fast" && control.status !== "completed" &&
-        (finalControl.kind !== "terminal" || finalControl.status === "completed"))
-    )))) {
+    // Strategy controls whether to stop scheduling. At the join, deadlines
+    // take precedence and no successful sibling can mask a failed branch.
+    const failed = control.kind === "terminal" && control.status !== "completed";
+    const succeeded = finalControl.kind !== "terminal" || finalControl.status === "completed";
+    if (control.kind !== "interrupted" && (finalControl.kind === "done" ||
+        (control.kind === "terminal" && control.status === "timed_out") || (failed && succeeded))) {
       finalControl = control;
     }
   }
