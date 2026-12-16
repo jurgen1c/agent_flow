@@ -3413,13 +3413,16 @@ function sessionReferenceFields(type: string | undefined): string[] {
   }
 }
 
+function artifactInputs(step: AgentFlowWorkflowStep): string[] {
+  return ["approval", "challenge", "consult", "decision_record", "review", "handoff", "external_action"].includes(nonEmptyString(step.type) ?? "")
+    ? stringList(step.artifacts)
+    : [];
+}
+
 function stepInputs(step: AgentFlowWorkflowStep): string[] {
   const inputs = nestedStrings(step.inputs);
   const input = nonEmptyString(step.input);
-  const artifacts = ["approval", "challenge", "consult", "decision_record", "review", "handoff", "external_action"].includes(String(step.type))
-    ? stringList(step.artifacts)
-    : [];
-  return [...inputs, ...(input === undefined ? [] : [input]), ...artifacts];
+  return [...inputs, ...(input === undefined ? [] : [input]), ...artifactInputs(step)];
 }
 
 function stepOutputs(step: AgentFlowWorkflowStep): string[] {
@@ -3450,9 +3453,7 @@ function inputField(step: AgentFlowWorkflowStep): string {
   if (nonEmptyString(step.input) !== undefined) {
     return "input";
   }
-  return ["approval", "challenge", "consult", "decision_record", "review"].includes(String(step.type)) && stringList(step.artifacts).length > 0
-    ? "artifacts"
-    : "inputs";
+  return artifactInputs(step).length > 0 ? "artifacts" : "inputs";
 }
 
 function outputField(step: AgentFlowWorkflowStep): string {

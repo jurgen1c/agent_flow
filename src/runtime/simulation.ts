@@ -2063,6 +2063,8 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
   const concurrency = Math.max(1, Number(step.max_concurrency ?? 2));
   const availableAt: number[] = [];
   let failFastAt = Infinity;
+  let reviewerFailed = false;
+  let reviewBlocker: SequenceControl | undefined;
 
   for (const entries of [step.branches, step.body, step.steps]) {
     if (!Array.isArray(entries)) continue;
@@ -2098,6 +2100,7 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
       const nestedLists = container ? [] : [entry.body, entry.steps].filter(Array.isArray) as AgentFlowYamlValue[][];
       const branch = container ? entry : { ...entry, body: undefined, steps: undefined, type };
       const priorTerminals = state.terminalStates.length;
+      const priorFailure = state.failureAttempts.get(branchId);
       const branchControl = runStep(branch, state, insideLoop);
       let resolvedBranchControl = branchControl;
       while (resolvedBranchControl.kind === "target" && resolvedBranchControl.target === branchId) {
@@ -2115,20 +2118,26 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
         if (control.kind !== "done") break;
       }
       availableAt[worker] = state.elapsedMs;
-      if (step.strategy === "fail_fast" && control.kind === "terminal" && control.status !== "completed") {
+      if ((reviews || step.strategy === "fail_fast") && control.kind === "terminal" && control.status !== "completed") {
         failFastAt = Math.min(failFastAt, state.elapsedMs);
       }
       if (reviews && control.kind === "terminal" && control.status !== "completed") {
-        // Review outputs and consumed transfers are committed as one unit.
-        rollbackBranches();
-        if (control.status === "paused" &&
-            state.failureAttempts.get(branchId) === state.visits.get(branchId) && state.visits.has(branchId)) {
-          // Replace the member's provisional pause with the group decision.
+        // All active workers start before any provider result settles.
+        // A start-time limit takes precedence over a failed response.
+        if (control.status === "paused" && state.failureAttempts.get(branchId) !== priorFailure) {
+          reviewerFailed = true;
+          // Concurrent guards cannot see this provider failure yet.
+          if (priorFailure === undefined) state.failureAttempts.delete(branchId);
+          else state.failureAttempts.set(branchId, priorFailure);
           state.terminalStates.length = priorTerminals;
-          return reviewGroupFailure(step, parallelId, state);
+        } else if (reviewBlocker) {
+          state.terminalStates.length = priorTerminals;
+        } else {
+          reviewBlocker = control;
         }
-        return control;
+        continue;
       }
+      if (reviewerFailed || reviewBlocker) continue;
       // Branches see only transfers pending at entry. Merge their changes
       // at the join so a sibling cannot consume a newly produced handoff.
       for (const recipient of new Set([...initialHandoffs.keys(), ...state.handoffs.keys()])) {
@@ -2211,6 +2220,11 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
   }
 
   state.elapsedMs = availableAt.reduce((latest, time) => Math.max(latest, time), startedAt);
+  if (reviewerFailed || reviewBlocker) {
+    // Review outputs and consumed transfers are committed as one unit.
+    rollbackBranches();
+    return reviewBlocker ?? reviewGroupFailure(step, parallelId, state);
+  }
   state.handoffs = mergedHandoffs;
   state.artifacts = mergedArtifacts;
   state.artifactValues = mergedArtifactValues;

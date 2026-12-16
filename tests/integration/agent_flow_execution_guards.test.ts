@@ -4510,3 +4510,35 @@ test("fixture timeout respects an earlier recovery deadline", () => {
   expect(sim.status).toBe("paused");
   expect(sim.terminalStates).toEqual([{ stepId: "timer", status: "paused" }]);
 });
+
+for (const [concurrency, budget] of [[1, 1], [2, 1], [2, 2]] as const)
+test("reviewer starts precede failure settlement, concurrency=" + concurrency + ", budget=" + budget, async () => {
+  const workflow = group(budget, concurrency);
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const approved = { status: "approved", findings: [] };
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", async request => {
+    if (request.sessionId === "logic") throw new Error("Review failed.");
+    return { outputs: { [request.outputs[0]!]: JSON.stringify(approved) } };
+  });
+  const live = await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers);
+  expect(live.status).toBe(concurrency > budget ? "paused" : "failed");
+  const sim = simulateAgentFlowWorkflow(workflow, { artifacts: { "patch.md": "diff" }, steps: {
+    logic: { outcome: "failed" }, database: { outputs: { "database.json": approved } }
+  } });
+  expect(sim.status).toBe(live.status);
+  expect(sim.terminalStates).toEqual([{ stepId: concurrency > budget ? "database" : "reviews", status: live.status }]);
+  expect(sim.visitedSteps.map(visit => visit.id)).toEqual(["reviews", "logic", "database"].slice(0, concurrency + 1));
+  expect(sim.availableArtifacts).toEqual(["patch.md"]);
+});
+
+test("handoff and action missing artifact warnings identify the declared field", async () => {
+  const { lintAgentFlowWorkflow } = await import("../../src/runtime");
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "pass", type: "handoff", from: "author", to: "reader", artifacts: ["missing.md"] },
+    { id: "consent", type: "approval", reviewer: "human", artifacts: ["message.md"], on_approve: "send" },
+    { id: "send", type: "external_action", integration: "send", artifacts: ["message.md"], approval: "consent" }
+  ], { sessions: { author, reader: reviewer } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const warnings = lintAgentFlowWorkflow(workflow).warnings.filter(warning => warning.code === "workflow.lint.artifact.read_before_write");
+  expect(warnings.map(warning => warning.path)).toEqual(["steps[0].artifacts", "steps[1].artifacts", "steps[2].artifacts"]);
+});
