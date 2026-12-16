@@ -137,6 +137,8 @@ credentials, agents, sockets, registries and unintended network destinations.
   Run checks without publication or CI signoff. The
   checkout must remain clean. Worktrees remain available for inspection.
   Use `git worktree list` to locate them and remove them after review.
+  If you pause a running verifier, resume reruns the same approved check
+  in a fresh worktree after rechecking the evidence and configuration.
   A rejected patch or failed check fails the run. The failed receipt retains
   the stage and safe verifier diagnostics. Review the evidence, correct the
   patch or verifier, and start a new run for a fresh approval.

@@ -1328,7 +1328,7 @@ test("a parallel provider error honors a group pause and publishes only the succ
   expect(store.getArtifact(id, "right.json")).not.toBeNull();
 });
 
-for (const stage of ["apply", "verify", "untracked", "oversized", "encoding", "large_diff", "unsafe_success", "unsafe_failure"]) test("a known workspace failure settles the receipt at " + stage, async () => {
+for (const stage of ["apply", "verify", "untracked", "oversized", "encoding", "large_diff", "unsafe_success", "unsafe_failure", "pause"]) test("workspace check settles the receipt at " + stage, async () => {
   const { execFileSync } = await import("node:child_process");
   const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
   git("init", "-q");
@@ -1341,6 +1341,14 @@ for (const stage of ["apply", "verify", "untracked", "oversized", "encoding", "l
   if (stage === "untracked" || stage === "encoding") {
     git("config", "status.showUntrackedFiles", "no");
     fs.writeFileSync(file("check"), '#!/bin/sh\ncat >/dev/null\n' + (stage === "untracked" ? 'touch untracked\n' : '') + '\nprintf \'{"passed":true,"sha":"%s"}\\n\' "$(git rev-parse HEAD)"\n');
+  }
+  if (stage === "pause") {
+    fs.writeFileSync(file("check"), `#!/usr/bin/env node
+const fs = require("node:fs");
+const req = JSON.parse(fs.readFileSync(0, "utf8"));
+const marker = __dirname + "/checking";
+if (fs.existsSync(marker)) console.log(JSON.stringify({ passed: true, sha: req.sha }));
+else { fs.writeFileSync(marker, "yes"); setTimeout(() => process.exit(1), 10000); }`);
   }
   if (stage.startsWith("unsafe_")) {
     fs.writeFileSync(file("check"), `#!/usr/bin/env node
@@ -1366,7 +1374,21 @@ console.log(JSON.stringify({passed:${stage === "unsafe_success"},sha,diagnostic:
     : stage === "apply" ? "invalid patch" : "--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n";
   await executeAgentFlowRunAction(store, id, { action: "provide_input", answer, guard: snapshot().guard }, runtime);
   try {
-    const result = await executeAgentFlowRunAction(store, id, { action: "approve", guard: snapshot().guard }, runtime);
+    const pending = executeAgentFlowRunAction(store, id, { action: "approve", guard: snapshot().guard }, runtime);
+    if (stage === "pause") {
+      for (let n = 0; n < 200 && !fs.existsSync(file("checking")); n++) await Bun.sleep(10);
+      expect(fs.existsSync(file("checking"))).toBe(true);
+      await executeAgentFlowRunAction(store, id, { action: "pause", guard: snapshot().guard }, runtime);
+      expect((await pending).status).toBe("paused");
+      expect(store.getArtifact(id, "checked.json")).toBeNull();
+      const resumed = await executeAgentFlowRunAction(store, id, { action: "resume", guard: snapshot().guard }, runtime);
+      expect(resumed.status).toBe("completed");
+      expect(store.recentReceipts(id)).toHaveLength(1);
+      expect(store.recentReceipts(id)[0]?.status).toBe("completed");
+      expect(store.getArtifact(id, "checked.json")).not.toBeNull();
+      return;
+    }
+    const result = await pending;
     expect(result.status).toBe("failed");
     const receipt = store.recentReceipts(id)[0]!;
     expect(receipt.status).toBe("failed");
@@ -3193,4 +3215,31 @@ test("run summary search folds Unicode before applying page limits", () => {
   expect(first.map(run => run.id)).toEqual(["Étude-2"]);
   const second = store.runSummaries({ query: "éTuDe", limit: 1, before: [first[0]!.createdAt, first[0]!.id] });
   expect(second.map(run => run.id)).toEqual(["Étude-1"]);
+});
+
+test("lease recovery settles a resumed child after promotion without repeating it", async () => {
+  const { workflows, childId } = await pausedChild([gate("consent"),
+    { id: "record", type: "command", command: "echo once >> trace; echo data > x.md", outputs: ["x.md"] },
+    { id: "finish", type: "input_request", question: "Last?", save_as: "x.md", overwrite: true }
+  ]);
+  await executeAgentFlowRunAction(store, id, { action: "approve", guard: snapshot().guard }, { workflows });
+  const upsert = store.upsertStep.bind(store);
+  store.upsertStep = input => {
+    if (input.runId === id && input.stepId === "call" && input.status === "completed")
+      throw Object.assign(new Error("interrupted"), { code: "AGENT_FLOW_RUN_LOCK_LOST" });
+    upsert(input);
+  };
+  await expect(executeAgentFlowRunAction(store, id,
+    { action: "provide_input", answer: "ready", guard: snapshot().guard }, { workflows })).rejects.toThrow("interrupted");
+  expect(store.getRun(childId)?.status).toBe("completed");
+  store.acquireRunLock(id, "run", { ttlMs: 60_000 });
+  store.close();
+  store = await openAgentFlowRunState({ cwd });
+  const result = await executeAgentFlowCommandPipeline(store, id, workflows.get("parent")!,
+    undefined, undefined, undefined, undefined, workflows);
+  expect(result.status).toBe("completed");
+  expect(store.listRuns()).toHaveLength(2);
+  expect(store.listSteps(id)).toHaveLength(1);
+  expect(store.readArtifact(id, "x.md").content.toString()).toBe("ready");
+  expect(fs.readFileSync(file("trace"), "utf8")).toBe("once\n");
 });

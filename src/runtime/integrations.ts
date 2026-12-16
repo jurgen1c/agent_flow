@@ -505,7 +505,8 @@ export async function executeExternal(
   const controller = new AbortController();
   const stop = () => store.runLockInterruption() || store.getRun(runId)?.status !== "running";
   if (stop()) throw new Error("Executor stopped.");
-  let dispatched = !!existing;
+  const restartWorkspace = target.driver === "workspace" && existing?.status === "interrupted";
+  let dispatched = !!existing && !restartWorkspace;
   const beforeDispatch = () => {
     if (
       dispatched ||
@@ -516,7 +517,7 @@ export async function executeExternal(
     )
       throw new Error("Delivery interrupted or evidence changed.");
     destination = receiptDestination(store, runId, step);
-    store.claimExternalReceipt(runId, key, stepRef(step.id));
+    store.claimExternalReceipt(runId, key, stepRef(step.id), restartWorkspace);
     dispatched = true;
   };
   const timer = setInterval(() => {
@@ -539,7 +540,7 @@ export async function executeExternal(
       token,
       root: store.repoRoot,
       signal: AbortSignal.any([controller.signal, AbortSignal.timeout(600_000)]),
-      reconcile: !!existing,
+      reconcile: !!existing && !restartWorkspace,
       beforeDispatch
     });
     json = JSON.stringify(result);
@@ -563,6 +564,10 @@ export async function executeExternal(
     // Workspace checks are local and cannot publish. A failed check cannot
     // be reconciled as a remote delivery, and never produces a success artifact.
     if (target.driver === "workspace") {
+      if (controller.signal.aborted && !store.runLockInterruption() && store.getRun(runId)?.status === "paused") {
+        await store.settleExternalReceipt(runId, key, "interrupted");
+        throw new UncertainDelivery("Workspace check interrupted. Resume to rerun the approved local check.");
+      }
       const failure = error instanceof WorkspaceVerificationFailure ? error :
         new WorkspaceVerificationFailure("Workspace check did not complete.", { stage: "workspace" });
       if (!store.runLockInterruption()) {

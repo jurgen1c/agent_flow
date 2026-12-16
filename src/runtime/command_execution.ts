@@ -9780,13 +9780,18 @@ async function resumeNestedWorkflowWaitingStep(
   const routingBudget = deserializeRoutingBudget(
     waiting.routing, workflow, notifications, beforeSuccessfulFinalization
   );
-  const { waiting: _waiting, ...resumedContext } = store.getRun(runId)!.context;
-  store.transitionRunWithEvent(runId, {
-    status: "running",
-    allowedFrom: ["paused"],
-    event: { type: "run.resume", stepId: waiting.stepId, payload: { childRunId: waiting.childRunId } }
+  store.withRunStateTransaction(runId, () => {
+    const { waiting: _waiting, ...resumedContext } = store.getRun(runId)!.context;
+    store.transitionRunWithEvent(runId, {
+      status: "running",
+      allowedFrom: ["paused"],
+      event: { type: "run.resume", stepId: waiting.stepId, payload: { childRunId: persistedChild.id } }
+    });
+    // A crash before output promotion or settlement must reattach the
+    // same child, including when the operator interrupted the parent.
+    store.upsertStep({ runId, stepId: waiting.stepId, attempt: waiting.attempt, status: "running" });
+    store.updateRun(runId, { context: resumedContext, error: null });
   });
-  store.updateRun(runId, { context: resumedContext, error: null });
   const routeFailure = (message: string): ResumedWaitingStep => {
     const retryable = waiting.retryAttemptIndex! <= failureRetries(step);
     persistWorkflowStepFailure(

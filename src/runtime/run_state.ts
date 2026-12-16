@@ -1239,7 +1239,7 @@ export class AgentFlowRunStateStore {
   }
 
   async settleExternalReceipt(
-    runId: string, id: string, status: "completed" | "uncertain" | "failed", result?: string
+    runId: string, id: string, status: "completed" | "uncertain" | "failed" | "interrupted", result?: string
   ): Promise<void> {
     // Only retry the local transaction, never the dispatched effect.
     for (let attempt = 1; ; attempt++) {
@@ -1261,12 +1261,19 @@ export class AgentFlowRunStateStore {
     }
   }
 
-  claimExternalReceipt(runId: string, id: string, action: string): void {
+  claimExternalReceipt(runId: string, id: string, action: string, restartWorkspace = false): void {
     // Serialize the dispatch decision with cancellation and lease takeover.
     this.withRunStateTransaction(runId, () => {
       const active = this.requireExternalReceiptOwner(runId);
       if (active.status !== "running") throw new AgentFlowRunStateError("External dispatch interrupted.");
-      this.beginReceipt(runId, id, action);
+      if (restartWorkspace) {
+        if (this.receipt(runId, id)?.status !== "interrupted")
+          throw new AgentFlowRunStateError("Workspace receipt is no longer interrupted.");
+        this.database.run("UPDATE action_receipts SET status='running',updated_at=? WHERE run_id=? AND id=?",
+          [currentTimestamp(this.now), runId, id]);
+      } else {
+        this.beginReceipt(runId, id, action);
+      }
     });
   }
 
@@ -1275,7 +1282,7 @@ export class AgentFlowRunStateStore {
       [runId, id, action, currentTimestamp(this.now), executorRunId ? `executor:${executorRunId}` : null]);
   }
 
-  finishReceipt(runId: string, id: string, status: "completed" | "failed" | "uncertain", result?: string) {
+  finishReceipt(runId: string, id: string, status: "completed" | "failed" | "uncertain" | "interrupted", result?: string) {
     // A pause is durably acknowledged at the transition. Only the owning
     // inspector request may correct it if required finalization then fails.
     const correctPause = status === "failed" && this.actionRequest?.runId === runId

@@ -1578,7 +1578,7 @@ steps:
       expect(() => parseActionAnswer('{"nested":[1e400]}')).toThrow("Input answer JSON numbers must be finite.");
       expect(() => parseActionAnswer(`${"[".repeat(51)}null${"]".repeat(51)}`))
         .toThrow("Input answer JSON cannot exceed 50 nested levels.");
-      expect(javascript).toContain("async function loadSection(id)");
+      expect(javascript).toContain("async function loadSection(id, incremental)");
       expect(javascript).toContain("appendSectionPage(id, view");
       expect(javascript).not.toContain("model.events");
       expect(javascript).toContain("navigator.clipboard.writeText");
@@ -2197,7 +2197,7 @@ test("inspector keeps loaded step pages when live polling refreshes the visible 
   const rendered: number[] = [];
   const poll = vm.runInNewContext(`(function () {
     ${js.slice(js.indexOf("async function poll()"), js.indexOf("  if (state.token) {"))}
-    ${js.slice(js.indexOf("async function loadSection(id)"), js.indexOf("function appendSectionItems("))}
+    ${js.slice(js.indexOf("async function loadSection("), js.indexOf("function appendSectionItems("))}
     return poll;
   })()`, {
     state, document: {}, elements: { tokenPanel: { hidden: true }, workspace: { querySelector: () => ({ replaceWith() {} }) } },
@@ -2262,4 +2262,35 @@ test("inspector freezes elapsed time for interrupted attempts", async () => {
   const step = { stepId: "worker", status: "paused", startedAt: "2025-01-01T00:00:00Z", updatedAt: "2025-01-01T00:00:07Z" };
   expect(duration(step)).toBe("0m 7s");
   expect(duration({ ...step, status: "running" })).not.toBe("0m 7s");
+});
+
+test("automatic timeline updates recover after a transient fetch failure", async () => {
+  const { AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT: js } = await import("../../src/runtime/run_inspection_ui");
+  const run = { id: "live", status: "running" };
+  const timeline = { panel: { append() {}, querySelector() { return {}; } }, container: {}, loaded: true, count: 5,
+    sequence: 5, nextOffset: null, loading: false };
+  const state = { selectedRunId: run.id, model: { run, lastSequence: 6, actionSnapshot: { receipts: [] } }, lastList: Date.now(), token: "token",
+    sectionViews: { timeline } };
+  let attempts = 0;
+  const poll = vm.runInNewContext(`(function () {
+    ${js.slice(js.indexOf("async function poll()"), js.indexOf("  if (state.token) {"))}
+    ${js.slice(js.indexOf("async function loadSection("), js.indexOf("function appendSectionItems("))}
+    return poll;
+  })()`, {
+    state, document: {}, elements: { tokenPanel: { hidden: true } }, setConnection() {}, RUN_ID_HEADER: "run",
+    EVENT_PAGE_SIZE: 100, sectionError: () => ({ remove() {} }), appendSectionItems() {},
+    api: async (url: string) => {
+      if (url.endsWith("overview")) return { run, lastSequence: 6 };
+      if (!url.includes("section=events&after=5")) throw new Error("unexpected URL");
+      if (++attempts === 1) throw new Error("offline");
+      return { items: [{ sequence: 6 }], lastSequence: 6, more: false };
+    }
+  });
+  await poll();
+  await Bun.sleep(0);
+  await poll();
+  await Bun.sleep(0);
+  expect(attempts).toBe(2);
+  expect(timeline.sequence).toBe(6);
+  expect(timeline.count).toBe(6);
 });

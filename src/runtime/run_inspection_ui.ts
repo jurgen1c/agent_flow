@@ -483,8 +483,7 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
       }
       var timeline = state.sectionViews.timeline;
       if (timeline && timeline.loaded && !timeline.loading && timeline.nextOffset === null && current.lastSequence > (timeline.sequence || 0)) {
-        timeline.nextOffset = timeline.count;
-        void loadSection("timeline");
+        void loadSection("timeline", true);
       }
       setConnection("Connected", "connected");
     } catch (error) {
@@ -937,13 +936,13 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
     if (!view.loaded || view.stale) void loadSection(id);
   }
 
-  async function loadSection(id) {
+  async function loadSection(id, incremental) {
     var view = state.sectionViews[id];
-    if (!view || view.loading || (view.loaded && !view.stale && view.nextOffset === null)) return;
+    if (!view || view.loading || (view.loaded && !view.stale && view.nextOffset === null && !incremental)) return;
     var requestId = state.detailRequestId;
     var runId = state.selectedRunId;
     var refresh = view.stale && view.loaded;
-    var offset = refresh || !view.loaded ? 0 : view.nextOffset;
+    var offset = incremental ? view.count : refresh || !view.loaded ? 0 : view.nextOffset;
     var end = refresh ? Math.max(view.range || view.count, EVENT_PAGE_SIZE) : offset + EVENT_PAGE_SIZE;
     view.stale = false;
     view.loading = true;
@@ -1006,7 +1005,7 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
       if (requestId !== state.detailRequestId || runId !== state.selectedRunId) return;
       view.error = sectionError(error, function () {
         if (refresh) view.stale = true;
-        void loadSection(id);
+        void loadSection(id, incremental);
       });
       if (view.loaded) view.panel.append(view.error);
       else view.panel.replaceChildren(view.error);

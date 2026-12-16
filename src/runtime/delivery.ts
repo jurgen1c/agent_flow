@@ -288,7 +288,9 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
       unfurl_links: false,
       unfurl_media: false
     });
-    if (response.ok !== true || response.channel !== s.channel || response.warning === "message_truncated" ||
+    if (response.ok !== true || response.channel !== s.channel ||
+        (s.thread !== undefined && response.message?.thread_ts !== s.thread) ||
+        response.warning === "message_truncated" ||
         response.response_metadata?.warnings?.includes("message_truncated")) throw new Error("Message unconfirmed.");
     return { id: required(response.ts), channel: s.channel! };
   }

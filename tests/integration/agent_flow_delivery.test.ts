@@ -234,7 +234,7 @@ test("Slack refuses oversized messages before sending and treats truncation as u
 });
 
 test("communication adapters preserve destinations and never resend on uncertain receipts", async () => {
-  const slack = mock("slack", { channel: "C1", thread: "1.2" }, [{ ok: true, channel: "C1", ts: "1.3" }]);
+  const slack = mock("slack", { channel: "C1", thread: "1.2" }, [{ ok: true, channel: "C1", ts: "1.3", message: { thread_ts: "1.2" } }]);
   expect(await slack.send()).toMatchObject({ id: "1.3" });
   expect(slack.requests[0]?.body).toMatchObject({ thread_ts: "1.2", text: "message", channel: "C1" });
   await expect(slack.send(true)).rejects.toThrow();
@@ -421,4 +421,11 @@ test("Jira rejects sensitive nested settings before rendering the proposal", () 
   expect(() => configure({ priority: { id: "3" } })).not.toThrow();
   expect(() => configure({ customfield_12: { password: "sample-value" } })).toThrow(/sensitive/i);
   expect(() => configure({ customfield_12: JSON.stringify({ password: "sample-value" }) })).toThrow(/sensitive/i);
+});
+
+test("Slack confirmation must identify the approved thread", async () => {
+  for (const message of [undefined, { thread_ts: "other" }]) {
+    const reply = mock("slack", { channel: "C1", thread: "1.2" }, [{ ok: true, channel: "C1", ts: "1.3", message }]);
+    await expect(reply.send()).rejects.toThrow("Message unconfirmed");
+  }
 });
