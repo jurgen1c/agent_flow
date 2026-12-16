@@ -3801,3 +3801,45 @@ test("expired successful pause settles the enclosing loop before charging the ne
   expect(store.listFailures(id).map(entry => entry.classification)).toEqual(["loop_limit"]);
   expect(store.latestStepRecoveryState(id, "again")?.attempt).toBe(1);
 });
+
+for (const explicit of [false, true]) test("loop timeout precedes the next step limit, explicit=" + explicit, async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "repeat", type: "loop", max_iterations: 2, max_duration_seconds: 60, body: [
+      { id: "work", type: "command", command: "true", ...(explicit ? { then: "again" } : {}) },
+      { id: "again", type: "result", status: "continue" }
+    ] }, done
+  ], { style: "recovery_pipeline", limits: { max_step_attempts: { again: 1 } } })));
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  const append = store.appendRunEvent.bind(store);
+  let completed = 0;
+  store.appendRunEvent = (runId, event) => {
+    const result = append(runId, event);
+    if (event.stepId === "work" && event.type === "step.completed" && ++completed === 2) {
+      store.upsertStep({ runId, stepId: "repeat", attempt: 1, status: "running",
+        input: { type: "loop" }, output: { iteration: 2, startedAt: Date.now() - 90_000 } });
+    }
+    return result;
+  };
+  expect((await executeAgentFlowCommandPipeline(store, id, workflow)).status).toBe("failed");
+  expect(completed).toBe(2);
+  expect(store.listFailures(id).map(entry => entry.classification)).toEqual(["loop_limit"]);
+});
+
+test("manual gate graph resolves implicit choices to named steps without spurious fallthrough", async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "gate", type: "manual_gate", message: "Which route?", options: ["failed", "completed", "cancel", "paused"] },
+    { ...done, id: "unreachable" },
+    ...["fail", "complete", "cancel", "paused"].map(id => ({ id, type: "command", command: "true", then: "done" })), done
+  ])));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const edges = buildAgentFlowWorkflowGraph(workflow).edges.filter(edge => edge.from === "gate");
+  expect(edges).toHaveLength(4);
+  for (const [label, to] of [["failed", "fail"], ["completed", "complete"], ["cancel", "cancel"], ["paused", "terminal:paused"]]) {
+    expect(edges).toContainEqual({ from: "gate", kind: "option", label, to });
+  }
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  expect((await executeAgentFlowCommandPipeline(store, id, workflow)).status).toBe("paused");
+  const result = await executeAgentFlowRunAction(store, id, { action: "choose", outcome: "failed", guard: snapshot().guard });
+  expect(result.status).toBe("completed");
+  expect(result.completedSteps).toContain("fail");
+});

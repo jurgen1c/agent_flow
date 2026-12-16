@@ -7372,18 +7372,18 @@ function routeAfterSuccessfulStep(
   const target = selectedTarget ?? (normalizedTarget(step.type) === "condition"
     ? undefined
     : normalizedTarget(step.then) ?? normalizedTarget(step.goto));
-  if (target === undefined) {
-    return fallthroughAfterStep(store, runId, completedSteps, stepId, currentSteps, stepIndex, budget);
-  }
-  // An explicit jump (including a resumed gate) can bypass the normal body boundary.
-  // Return to the expired frame so advanceLoop records the same timeout as fallthrough.
+  // An expired frame must settle before either implicit or explicit routing
+  // can stop at the next step's budget. A terminal cancellation still wins.
   // Disagreement cancellation and failure are final operator decisions, even
   // if a workflow has a step named after the selected outcome.
   const terminalDecision = isReviewBoundary(step) && (selectedTarget === "cancel" || selectedTarget === "fail");
-  const nextLocation = terminalDecision ? undefined : stepLocations.get(target);
+  const nextLocation = terminalDecision || target === undefined ? undefined : stepLocations.get(target);
   const parent = stepLocations.get(stepId)?.parentLoop;
   if (parent && (nextLocation || target !== "cancel") && Date.now() >= activeLoopDeadline(store, runId, parent)) {
     return { steps: currentSteps, nextIndex: currentSteps.length };
+  }
+  if (target === undefined) {
+    return fallthroughAfterStep(store, runId, completedSteps, stepId, currentSteps, stepIndex, budget);
   }
   if (nextLocation !== undefined) {
     const failure = successfulTransitionFailure(store, runId, completedSteps, stepId, target, budget);

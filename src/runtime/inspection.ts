@@ -5,7 +5,7 @@ import type {
   AgentFlowYamlMapping,
   AgentFlowYamlValue
 } from "./workflow";
-import { successRoutes } from "./disagreement";
+import { manualGateOutcomeTarget, stepControlRoutes, successRoutes } from "./disagreement";
 import { assertAgentFlowSuccessTargetsAreUnambiguous } from "./success_routing";
 import { normalizeRepoPattern } from "./policy_utils";
 import { defaultAgentFlowApprovalOutputPath } from "./approval";
@@ -156,7 +156,14 @@ export function buildAgentFlowWorkflowGraph(workflow: AgentFlowWorkflow): AgentF
     }
 
     const targets = explicitTargets(step);
-    let success = hasPrimaryControlTarget(step) ? undefined : nextId;
+    const type = nonEmptyString(step.type);
+    let success = stepControlRoutes(step, stepIds).canAdvance ? nextId : undefined;
+    if (success) edges.push({ from: source, to: success, kind: "next" });
+    if (type === "approval") {
+      if (!targets.some(target => target.kind === "on_reject")) targets.push({ to: "cancel", kind: "on_reject" });
+      if (nonEmptyString(step.reviewer) === "human" && !targets.some(target => target.kind === "on_cancel"))
+        targets.push({ to: "cancel", kind: "on_cancel" });
+    }
     for (const target of targets) {
       const primary = target.kind === "then" || target.kind === "goto";
       if (stepIds.has(target.to)) {
@@ -183,30 +190,26 @@ export function buildAgentFlowWorkflowGraph(workflow: AgentFlowWorkflow): AgentF
         }
       }
     }
-    if (step.type === "manual_gate") {
-      for (const option of stringValues(step.options)) {
-        if (option === "reject" && !targets.some((target) => target.kind === "on_reject")) {
-          const terminalId = "terminal:cancel";
-          nodes.push({ id: terminalId, type: "terminal", path: terminalId, label: "cancel" });
-          edges.push({ from: source, to: terminalId, kind: "option", label: option });
-          continue;
+    if (type === "manual_gate") {
+      for (const choice of stringValues(step.options)) {
+        const option = choice.trim();
+        // Pause choices leave the gate open even if a step is named pause.
+        const paused = option === "pause" || option === "paused";
+        const destination = manualGateOutcomeTarget(step, option);
+        if (!paused) {
+          // Custom choices use the ordinary success route already rendered above.
+          if (!destination) continue;
+          const field = option === "cancelled" ? "on_cancel" : `on_${option}`;
+          if (targets.some(target => target.kind === field)) continue;
+          if (stepIds.has(destination)) {
+            edges.push({ from: source, to: destination, kind: "option", label: option });
+            continue;
+          }
         }
-        if (!isTerminalTarget(option) || targets.some((target) => target.to === option)) {
-          continue;
-        }
-        const terminalId = `terminal:${option}`;
-        nodes.push({ id: terminalId, type: "terminal", path: terminalId, label: option });
+        const label = option === "reject" ? "cancel" : option;
+        const terminalId = `terminal:${label}`;
+        nodes.push({ id: terminalId, type: "terminal", path: terminalId, label });
         edges.push({ from: source, to: terminalId, kind: "option", label: option });
-      }
-    }
-    if (step.type === "approval") {
-      if (!targets.some((target) => target.kind === "on_reject")) {
-        nodes.push({ id: "terminal:cancel", type: "terminal", path: "terminal:cancel", label: "cancel" });
-        edges.push({ from: source, to: "terminal:cancel", kind: "on_reject" });
-      }
-      if (nonEmptyString(step.reviewer) === "human" && !targets.some((target) => target.kind === "on_cancel")) {
-        nodes.push({ id: "terminal:cancel", type: "terminal", path: "terminal:cancel", label: "cancel" });
-        edges.push({ from: source, to: "terminal:cancel", kind: "on_cancel" });
       }
     }
   }
@@ -302,10 +305,6 @@ function collectStepList(
     nodes.push({ id, type, path: stepPath, ...(stepLabel(step) === undefined ? {} : { label: stepLabel(step) }) });
     const nextId = ids.slice(index + 1).find(isString);
     locatedSteps.push({ step, path: stepPath, ...(nextId === undefined ? {} : { nextId }) });
-    if (nextId !== undefined && !hasPrimaryControlTarget(step) && type !== "result") {
-      edges.push({ from: id, to: nextId, kind: "next" });
-    }
-
     for (const field of ["body", "steps"] as const) {
       const nested = step[field];
       if (type === "parallel" && field === "steps" && Array.isArray(nested) &&
@@ -487,22 +486,6 @@ function collectFailureTargets(
       collectFailureTargets(nested, `${prefix}.${field}`, targets);
     }
   }
-}
-
-function hasPrimaryControlTarget(step: AgentFlowWorkflowStep): boolean {
-  if (step.type === "condition") {
-    const hasElse = nonEmptyString(step.else) !== undefined;
-    const hasThen = nonEmptyString(step.then) !== undefined;
-    const hasBranches = Array.isArray(step.branches) && step.branches.length > 0 && step.branches.every((branch) =>
-      isRecord(branch) && nonEmptyString(branch.then) !== undefined
-    );
-    return hasElse && (hasThen || hasBranches);
-  }
-
-  if (step.type === "approval" || step.type === "manual_gate") {
-    return ["goto", "on_approve", "then"].some(field => nonEmptyString(step[field]) !== undefined);
-  }
-  return successRoutes(step).length > 0;
 }
 
 function collectArtifacts(step: AgentFlowWorkflowStep, direction: "read" | "write"): string[] {
