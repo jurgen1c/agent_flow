@@ -11,9 +11,9 @@ import { createAgentFlowFixtureSessionProvider, type AgentFlowSessionProviderAda
 import { createAgentFlowConfiguredProviderRegistry } from "./provider_drivers";
 import { loadAgentFlowProviderCatalog } from "./provider_config";
 import { createAgentFlowWorkflowRegistry, createAgentFlowWorkflowRegistryFromSnapshot, type AgentFlowWorkflowRegistry } from "./recovery";
-import { collectSessionRequestSteps, reachableProviderSessions } from "./provider_sessions";
+import { collectSessionRequestSteps, disagreementResolvers, reachableProviderSessions } from "./provider_sessions";
 export { collectSessionRequestSteps } from "./provider_sessions";
-import { executionReachability, disagreementReview, isReviewBoundary, workflowReviewCycleStepIds, parseAgentFlowDisagreementPolicy, type AgentFlowDisagreementDecision } from "./disagreement";
+import { executionReachability, type AgentFlowDisagreementDecision } from "./disagreement";
 
 interface ResolutionError { exitCode: number; stderr?: string }
 
@@ -314,9 +314,15 @@ export function duplicateFixtureSessionStep(
   }>
 ): { stepId: string; workflows: string[] } | undefined {
   const workflowsByStep = new Map<string, Set<string>>();
+  const resolvers = new Map<AgentFlowWorkflow, Map<string, string>>();
   for (const { registryName, workflow, step } of entries) {
-    if (!fixtureProviderHandlesSessionStep(workflow, step)) continue;
     const stepId = String(step.id ?? "").trim();
+    if (providerForSessionRequestStep(workflow, step) !== "fixture") {
+      if (!resolvers.has(workflow)) resolvers.set(workflow, disagreementResolvers(workflow));
+      const name = resolvers.get(workflow)!.get(stepId);
+      const session = name && workflow.sessions?.[name];
+      if (!session || typeof session !== "object" || Array.isArray(session) || String(session.provider).trim() !== "fixture") continue;
+    }
     if (stepId.length === 0) continue;
     const workflows = workflowsByStep.get(stepId) ?? new Set<string>();
     workflows.add(registryName);
@@ -326,26 +332,6 @@ export function duplicateFixtureSessionStep(
     if (workflows.size > 1) return { stepId, workflows: [...workflows].sort() };
   }
   return undefined;
-}
-
-function fixtureProviderHandlesSessionStep(
-  workflow: AgentFlowWorkflow,
-  step: AgentFlowWorkflowStep
-): boolean {
-  if (providerForSessionRequestStep(workflow, step) === "fixture") return true;
-  if (!isReviewBoundary(step)) return false;
-  const stepId = String(step.id ?? "").trim();
-  if (!workflowReviewCycleStepIds(workflow).has(stepId)) return false;
-  const collaboration = workflow.collaboration;
-  if (collaboration === null || typeof collaboration !== "object" || Array.isArray(collaboration)
-      || collaboration.on_disagreement === undefined) return false;
-  const policy = parseAgentFlowDisagreementPolicy(collaboration.on_disagreement);
-  const resolver = policy.arbiter
-    ?? (policy.strategy === "owner_decides" ? String(disagreementReview(step).subject ?? "").trim() : "");
-  if (resolver.length === 0) return false;
-  const session = workflow.sessions?.[resolver];
-  return session !== null && typeof session === "object" && !Array.isArray(session)
-    && String((session as Record<string, unknown>).provider ?? "").trim() === "fixture";
 }
 
 export function reachableWorkflowRegistry(

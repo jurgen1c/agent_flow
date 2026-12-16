@@ -5,7 +5,7 @@ import type {
   AgentFlowYamlMapping,
   AgentFlowYamlValue
 } from "./workflow";
-import { isReviewBoundary, loopCanCompleteNormally, reviewMembers, manualGateOutcomeTarget, stepControlRoutes, successRoutes } from "./disagreement";
+import { executionReachability, isReviewBoundary, loopCanCompleteNormally, reviewMembers, manualGateOutcomeTarget, stepControlRoutes, successRoutes } from "./disagreement";
 import { assertAgentFlowSuccessTargetsAreUnambiguous } from "./success_routing";
 import { normalizeRepoPattern } from "./policy_utils";
 import { defaultAgentFlowApprovalOutputPath } from "./approval";
@@ -149,6 +149,7 @@ export function buildAgentFlowWorkflowGraph(workflow: AgentFlowWorkflow): AgentF
   collectStepList(workflow.steps, "steps", nodes, edges, locatedSteps);
 
   const stepIds = new Set(locatedSteps.map(({ step }) => nonEmptyString(step.id)).filter(isString));
+  let execution: ReturnType<typeof executionReachability> | undefined;
   for (const { step, nextId } of locatedSteps) {
     const source = nonEmptyString(step.id);
     if (source === undefined) {
@@ -156,7 +157,10 @@ export function buildAgentFlowWorkflowGraph(workflow: AgentFlowWorkflow): AgentF
     }
 
     const type = nonEmptyString(step.type);
-    if (type === "loop" && !loopCanCompleteNormally(step)) continue;
+    if (type === "loop") {
+      execution ??= executionReachability(workflow.steps);
+      if (!loopCanCompleteNormally(step) || (execution.reachable.has(source) && !execution.completingLoops.has(source))) continue;
+    }
     const targets = explicitTargets(step);
     let success = stepControlRoutes(step, stepIds).canAdvance ? nextId : undefined;
     if (success) edges.push({ from: source, to: success, kind: "next" });

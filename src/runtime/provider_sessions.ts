@@ -5,15 +5,16 @@ import {
 import { collectWorkflowSteps } from "./step_traversal";
 import type { AgentFlowWorkflow, AgentFlowWorkflowStep } from "./workflow";
 
-function reachableProviderSteps(steps: AgentFlowWorkflowStep[]): AgentFlowWorkflowStep[] {
+function reachableProviderSteps(steps: AgentFlowWorkflowStep[]) {
   const { reachable } = executionReachability(steps);
   const all = collectWorkflowSteps(steps);
+  const calls = new Set(reachable);
   // Parallel members run as part of the group and have no independent entry edge.
   for (const step of all) {
     if (String(step.type).trim() !== "parallel" || !reachable.has(String(step.id).trim()) || !isReviewBoundary(step)) continue;
-    for (const member of reviewMembers(step)) reachable.add(String(member.id).trim());
+    for (const member of reviewMembers(step)) calls.add(String(member.id).trim());
   }
-  return all.filter(step => reachable.has(String(step.id).trim()));
+  return { reachable, calls: all.filter(step => calls.has(String(step.id).trim())) };
 }
 
 function isSessionRequestStep(step: AgentFlowWorkflowStep): boolean {
@@ -24,12 +25,12 @@ function isSessionRequestStep(step: AgentFlowWorkflowStep): boolean {
 }
 
 export function collectSessionRequestSteps(steps: AgentFlowWorkflowStep[]): AgentFlowWorkflowStep[] {
-  return reachableProviderSteps(steps).filter(isSessionRequestStep);
+  return reachableProviderSteps(steps).calls.filter(isSessionRequestStep);
 }
 
 export function reachableProviderSessions(workflow: AgentFlowWorkflow): Set<string> {
-  const reachable = reachableProviderSteps(workflow.steps);
-  const sessionRequestSteps = reachable.filter(isSessionRequestStep);
+  const { calls, reachable } = reachableProviderSteps(workflow.steps);
+  const sessionRequestSteps = calls.filter(isSessionRequestStep);
   const configuredSessionNames = [
     ...sessionRequestSteps.map((step) => {
       const type = typeof step.type === "string" ? step.type.trim() : "";
@@ -37,30 +38,34 @@ export function reachableProviderSessions(workflow: AgentFlowWorkflow): Set<stri
         : type === "consult" || type === "challenge" ? step.to : step.session;
     })
       .filter((session): session is string => typeof session === "string"),
-    ...collectDisagreementResolverSessions(workflow, sessionRequestSteps),
-    ...collectRecoveryRouteSessions(reachable),
-    ...reachable
+    ...disagreementResolvers(workflow, reachable).values(),
+    ...collectRecoveryRouteSessions(calls),
+    ...calls
       .filter((step) => String(step.type ?? "").trim() === "mcp_call" && String(step.via ?? "direct").trim() === "codex")
       .flatMap((step) => typeof step.session === "string" ? [step.session] : [])
   ];
   return new Set(configuredSessionNames.map(name => name.trim()));
 }
 
-function collectDisagreementResolverSessions(
-  workflow: AgentFlowWorkflow,
-  sessionRequestSteps: AgentFlowWorkflowStep[]
-): string[] {
+// Resolver calls use the boundary ID. Parallel members are provider calls,
+// but are not independent arbitration points unless directly routed to.
+export function disagreementResolvers(workflow: AgentFlowWorkflow, reachable?: Set<string>): Map<string, string> {
+  const resolvers = new Map<string, string>();
   const collaboration = workflow.collaboration;
-  if (collaboration === null || typeof collaboration !== "object" || Array.isArray(collaboration)
-      || collaboration.on_disagreement === undefined) return [];
+  if (workflow.style !== "collaborative" || !collaboration || typeof collaboration !== "object" || Array.isArray(collaboration)
+      || typeof collaboration.max_review_cycles !== "number" || !Number.isSafeInteger(collaboration.max_review_cycles)
+      || collaboration.max_review_cycles < 1 || collaboration.on_disagreement === undefined) return resolvers;
   const policy = parseAgentFlowDisagreementPolicy(collaboration.on_disagreement);
-  if (policy.arbiter === undefined && policy.strategy !== "owner_decides") return [];
+  if (policy.arbiter === undefined && policy.strategy !== "owner_decides") return resolvers;
+  reachable ??= executionReachability(workflow.steps).reachable;
   const reviewCycleIds = workflowReviewCycleStepIds(workflow);
-  const reviews = sessionRequestSteps.filter(step =>
-    isReviewBoundary(step) && reviewCycleIds.has(String(step.id ?? "").trim()));
-  if (policy.arbiter !== undefined) return reviews.length ? [policy.arbiter] : [];
-  return reviews.map((step) => String(disagreementReview(step).subject ?? "").trim())
-    .filter((session) => session.length > 0);
+  for (const step of collectWorkflowSteps(workflow.steps)) {
+    const id = String(step.id ?? "").trim();
+    if (!reachable.has(id) || !reviewCycleIds.has(id) || !isReviewBoundary(step)) continue;
+    const resolver = policy.arbiter ?? String(disagreementReview(step).subject ?? "").trim();
+    if (resolver) resolvers.set(id, resolver);
+  }
+  return resolvers;
 }
 
 function collectRecoveryRouteSessions(

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
-import { collectSessionRequestSteps, duplicateFixtureSessionStep } from "../../src/runtime/resume_runtime";
+import { collectRequiredWorkflowProviders, collectSessionRequestSteps, duplicateFixtureSessionStep } from "../../src/runtime/resume_runtime";
 import { bindIntegrations, checkBoundaries, describeAction, externalOperation, integrationPin, type Targets } from "../../src/runtime/integrations";
 import { executableReviewGroup } from "../../src/runtime/validation";
 import { runCli } from "../../src/cli/router";
@@ -5502,6 +5502,10 @@ for (const terminal of [true, false]) test("cycle validation follows only possib
   ], { inputs: { ok: { type: "boolean" } } })));
   const result = validateAgentFlowWorkflow(workflow);
   expect(result.errors.map(error => error.code)).toEqual(terminal ? [] : ["workflow.control_flow.cycle.unbounded"]);
+  const edges = buildAgentFlowWorkflowGraph(workflow).edges.filter(edge => edge.from === "loop");
+  expect(edges.some(edge => edge.to === "after")).toBe(!terminal);
+  expect(edges.some(edge => edge.to === "terminal:pause")).toBe(!terminal);
+  expect(edges.some(edge => edge.to === (terminal ? "done" : "pass"))).toBe(true);
 });
 
 for (const mode of ["unreachable", "reachable", "live"]) test("isolated sessions sharing an alias respect offline reachability, " + mode, async () => {
@@ -5525,4 +5529,26 @@ for (const mode of ["unreachable", "reachable", "live"]) test("isolated sessions
     expect(result.output).toContain("An isolated model requires a fresh session: continued");
     expect(store.getRun(id)).toBeNull();
   }
+});
+
+for (const strategy of ["arbiter", "owner_decides"]) for (const mode of ["group", "member", "recovery"])
+test("resolver fixture ownership follows the executing boundary, " + strategy + ", " + mode, () => {
+  const entries = ["a", "b"].flatMap(registryName => {
+    const workflow = reviewCycle("revise");
+    const group = workflow.steps[0]!;
+    const groupId = mode === "member" ? "reviews_" + registryName : "reviews";
+    group.id = groupId;
+    workflow.steps[2]!.then = groupId;
+    workflow.collaboration = { enabled: true, max_review_cycles: 1, on_disagreement: strategy === "arbiter"
+      ? { strategy, arbiter: "judge", max_rounds: 1 } : { strategy } };
+    workflow.sessions = { author, judge: { role: "arbiter", provider: "fixture" },
+      left: { ...reviewer, provider: "configured" }, right: { ...reviewer, provider: "configured" } };
+    if (mode === "recovery") {
+      workflow.style = "recovery_pipeline";
+      workflow.steps = [{ id: "loop", type: "loop", max_iterations: 2, body: [group] }];
+    }
+    expect(collectRequiredWorkflowProviders(workflow).includes("fixture")).toBe(mode !== "recovery");
+    return collectSessionRequestSteps(workflow.steps).map(step => ({ workflow, registryName, step }));
+  });
+  expect(duplicateFixtureSessionStep(entries)).toEqual(mode === "group" ? { stepId: "reviews", workflows: ["a", "b"] } : undefined);
 });

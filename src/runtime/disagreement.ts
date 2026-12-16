@@ -425,6 +425,7 @@ function executionGraph(steps: AgentFlowWorkflowStep[], locations: Map<string, S
   const routes = new Map<string, Set<string>>([...locations.keys()].map((id) => [id, new Set()]));
   const fallsThrough = new Set<string>();
   const untypedFallthrough = new Set<string>();
+  const completingLoops = new Set<string>();
   for (const [id, location] of locations) {
     const step = location.steps[location.index]!;
     const { targets, canAdvance } = stepControlRoutes(step, locations);
@@ -513,12 +514,15 @@ function executionGraph(steps: AgentFlowWorkflowStep[], locations: Map<string, S
       // graph needs this edge, since review cycles have separate limits.
       if (includeIterations && loop.max_iterations !== 1) edges.add(frame);
       // Duration alone can only time out. Explicit body jumps were followed above.
-      if (loopCanCompleteNormally(loop)) exit(frame, { id: frame, from: from ?? id });
+      if (loopCanCompleteNormally(loop)) {
+        completingLoops.add(frame);
+        exit(frame, { id: frame, from: from ?? id });
+      }
     }
   }
   // Keep disconnected routes available to definition-time cycle checks.
   for (const [id, targets] of routes) if (!reachable.has(id)) graph.set(id, targets);
-  return { graph, reachable, untypedFallthrough };
+  return { graph, reachable, untypedFallthrough, completingLoops };
 }
 
 function hasStaticSuccessTarget(
