@@ -669,12 +669,13 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
       addUnresolved(state, id, "Handoff requires two declared static sessions and evidence.");
       return { kind: "terminal", status: "unresolved" };
     }
-    const paths = step.artifacts.flatMap(item => artifactName(item, state));
-    const oversized = paths.some(path => {
-      const value = state.artifactValues.get(path);
-      return value !== undefined && Buffer.byteLength(simulatedInputText(state, path, value)) > MAX_AGENT_FLOW_SESSION_INPUT_BYTES;
-    });
-    if (outcome === "failed" || missingStepInputs.length || oversized || state.handoffs.has(recipient)) {
+    const paths = [...new Set(step.artifacts.flatMap(item => artifactName(item, state)))];
+    let failed = outcome === "failed" || missingStepInputs.length > 0 || state.handoffs.has(recipient);
+    if (!failed) {
+      try { preflightSessionEvidence(state, id, recipient, paths); }
+      catch { failed = true; }
+    }
+    if (failed) {
       missingStepInputs.forEach(entry => state.handledMissingArtifacts.add(missingArtifactKey(entry)));
       state.visitedSteps.at(-1)!.outcome = "failed";
       const status = isRecord(step.on_failure) && nonEmptyString(step.on_failure.then) === "pause" ? "paused" : "failed";
@@ -991,6 +992,7 @@ function preflightSessionEvidence(state: SimulationState, stepId: string, sessio
   let totalSourceInputBytes = 0;
   let totalProviderInputBytes = 0;
   addHandoffInputs(state, session, evidence);
+  if (evidence.length > MAX_AGENT_FLOW_SESSION_INPUTS) throw new Error("Too many session inputs.");
   for (const artifact of evidence) {
     const sizes = preflightSimulationSessionInput(state, stepId, artifact);
     totalSourceInputBytes += sizes.sourceBytes;

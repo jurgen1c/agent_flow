@@ -4713,6 +4713,8 @@ function isPlainRecord(value: unknown): value is AgentFlowYamlMapping {
 
 export function executableReviewGroup(workflow: AgentFlowWorkflow, group: AgentFlowWorkflowStep) {
   const members = group.steps ?? group.branches;
+  if (group.max_concurrency !== undefined &&
+      (!Number.isSafeInteger(group.max_concurrency) || Number(group.max_concurrency) < 1)) return false;
   if (!supportedPauseOrFailPolicy(group) || group.strategy !== "fail_fast" || !Array.isArray(members) || !members.length ||
       group.body || (group.steps && group.branches)) return false;
   const reviewers = new Set<string>();
@@ -4728,6 +4730,7 @@ export function executableReviewGroup(workflow: AgentFlowWorkflow, group: AgentF
     if (!reviewer || reviewers.has(reviewer)) return false;
     const session = workflow.sessions?.[reviewer];
     if (!isRecord(session) || session.resume === true || !isRecord(session.authority) ||
+        session.authority.can_approve !== true || session.authority.can_request_changes !== true ||
         session.authority.can_modify_files || session.authority.can_merge ||
         (member.session && nonEmptyString(member.session) !== reviewer)) return false;
     reviewers.add(reviewer);

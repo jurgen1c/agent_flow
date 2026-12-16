@@ -4182,3 +4182,39 @@ test("legacy unreachable child bindings still verify on resume", async () => {
   configure("pinned");
   expect((await approve()).status).toBe("completed");
 });
+
+for (const invalid of ["max_concurrency", "can_approve", "can_request_changes"])
+test("registry-less review preflight rejects invalid " + invalid, async () => {
+  const workflow = reviewCycle("cancel");
+  workflow.steps = [workflow.steps[0]!, done];
+  if (invalid === "max_concurrency") workflow.steps[0]!.max_concurrency = 0;
+  else workflow.sessions!.right = { ...reviewer, authority: { ...reviewer.authority, [invalid]: false } };
+  expect(validateAgentFlowWorkflow(workflow).valid).toBe(false);
+  store.createRun({ id, workflow, context: { workflow: JSON.parse(JSON.stringify(workflow)) } });
+  store.writeArtifact({ id: "patch", runId: id, path: "patch.md", content: "patch", kind: "fixture", contentType: "text/plain" });
+  let calls = 0;
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", request => {
+    calls++;
+    return { outputs: { [request.outputs[0]!]: JSON.stringify({ status: "approved", findings: [] }) } };
+  });
+  await expect(executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers))
+    .rejects.toMatchObject({ code: "AGENT_FLOW_EXECUTION_UNSUPPORTED" });
+  expect(calls).toBe(0);
+  expect(store.getArtifact(id, "left.json")).toBeNull();
+});
+
+for (const limit of ["count", "bytes"]) test("handoff enforces aggregate session " + limit + " before pinning", async () => {
+  const content = limit === "count" ? "test" : "a".repeat(6 * 1024 * 1024);
+  const paths = Array.from({ length: limit === "count" ? 65 : 2 }, (_, i) => "note-" + i + ".md");
+  const handoff = { id: "pass", type: "handoff", from: "author", to: "reader", artifacts: paths, on_failure: { then: "pause" } };
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([handoff, done],
+    { sessions: { author, reader: reviewer }, policies: { sensitive_inputs: "allow" } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  for (const path of paths) store.writeArtifact({ id: path, runId: id, path, content, kind: "fixture", contentType: "text/plain" });
+  const actual = await executeAgentFlowCommandPipeline(store, id, workflow);
+  const simulated = simulateAgentFlowWorkflow(workflow, { artifacts: Object.fromEntries(paths.map(path => [path, content])) });
+  expect([actual.status, simulated.status]).toEqual(["paused", "paused"]);
+  expect(store.listFailures(id)[0]).toMatchObject({ classification: "handoff_failure", outcome: "pause" });
+  expect(store.getRun(id)!.context.handoffs).toBeUndefined();
+});

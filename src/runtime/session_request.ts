@@ -2562,6 +2562,10 @@ export async function prepareReviewGroup(
     }
   };
   if (failure) { abort(); throw failure; }
+  if (!members.length || members.some((_, index) => typeof publishers[index] !== "function")) {
+    abort();
+    throw new Error("Every parallel reviewer must prepare a result.");
+  }
   return {
     abort,
     publish() {

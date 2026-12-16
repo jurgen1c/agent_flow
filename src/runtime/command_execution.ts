@@ -1298,8 +1298,11 @@ async function runAgentFlowCommandPipeline(
             const to = normalizedTarget(step.to);
             if (!from || !to || from === to) throw new Error("Handoffs require distinct sessions.");
             if (Object.hasOwn(handoffs, to)) throw new Error("Recipient has an unconsumed handoff.");
-            result = { from, to, evidence: (step.artifacts as string[]).map(path =>
-              ({ path, checksum: readAgentFlowSessionInput(store, runId, stepId, path).checksum })) };
+            const paths = [...new Set(step.artifacts as string[])];
+            const { sourceInputEvidence } = prepareSessionEvidence(
+              store, runId, workflow, stepId, "Handoff", pendingHandoff(store, runId, to), paths
+            );
+            result = { from, to, evidence: sourceInputEvidence };
             store.updateRun(runId, { context: { ...context, handoffs: { ...handoffs, [to]: result } as AgentFlowRunStateValue } });
           }
           // The ledger and optional artifact retain the full response. Timeline
