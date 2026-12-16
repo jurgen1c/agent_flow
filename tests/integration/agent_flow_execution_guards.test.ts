@@ -3216,7 +3216,7 @@ test("invalid UTF-8 in a dispatched program response requires reconciliation", a
 });
 
 test("nested entry paths share reachability through optional loop headers", async () => {
-  const { reachableExecutionSteps } = await import("../../src/runtime/disagreement");
+  const { executionReachability } = await import("../../src/runtime/disagreement");
   const levels = 32;
   let body: { id: string; type: string; [key: string]: unknown }[] = [{ id: "leaf", type: "command", command: "true" }];
   for (let level = levels; level > 0; level--) {
@@ -3230,7 +3230,7 @@ test("nested entry paths share reachability through optional loop headers", asyn
     inputs: { enter: { type: "boolean" } }
   })));
   expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
-  const reached = reachableExecutionSteps(workflow.steps);
+  const { reachable: reached } = executionReachability(workflow.steps);
   expect(reached.size).toBe(2 * levels + 2);
   expect(reached.has("done")).toBe(true);
 });
@@ -3842,4 +3842,28 @@ test("manual gate graph resolves implicit choices to named steps without spuriou
   const result = await executeAgentFlowRunAction(store, id, { action: "choose", outcome: "failed", guard: snapshot().guard });
   expect(result.status).toBe("completed");
   expect(result.completedSteps).toContain("fail");
+});
+
+test("preflight blocks fallthrough into an untyped parallel branch", async () => {
+  const { executionBlockers } = await import("../../src/runtime/validation");
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "loop", type: "loop", max_iterations: 1, body: [
+      { id: "first", type: "command", command: "touch first", then: "branch" },
+      { id: "split", type: "parallel", strategy: "fail_fast", branches: [
+        { id: "branch", type: "command", command: "touch branch", session: "s" },
+        { id: "untyped", session: "s" }
+      ] }
+    ] }
+  ], { sessions: { s: { provider: "fixture" } } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const blockers = executionBlockers(workflow);
+  expect(blockers.join(" ")).toContain("untyped");
+  expect(simulateAgentFlowWorkflow(workflow, {}).executionBlockers).toEqual(blockers);
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  await expect(executeAgentFlowCommandPipeline(store, id, workflow)).rejects.toMatchObject({ code: "AGENT_FLOW_EXECUTION_UNSUPPORTED" });
+  expect(fs.existsSync(file("first"))).toBe(false);
+  expect(fs.existsSync(file("branch"))).toBe(false);
+  const split = (workflow.steps[0]!.body as { branches?: object[] }[])[1]!;
+  Object.assign(split.branches![0]!, { then: "complete" });
+  expect(executionBlockers(workflow)).toEqual([]);
 });

@@ -349,8 +349,9 @@ function collectReviewCycleGraph(steps: AgentFlowWorkflowStep[]): {
   return { graph, reviewIds };
 }
 
-export function reachableExecutionSteps(steps: AgentFlowWorkflowStep[]): Set<string> {
-  return executionGraph(steps, collectStepLocations(steps)).reachable;
+export function executionReachability(steps: AgentFlowWorkflowStep[]) {
+  const { reachable, untypedFallthrough } = executionGraph(steps, collectStepLocations(steps));
+  return { reachable, untypedFallthrough };
 }
 
 export function stepControlRoutes(step: AgentFlowWorkflowStep, locations: { has(id: string): boolean }) {
@@ -386,6 +387,7 @@ export function stepControlRoutes(step: AgentFlowWorkflowStep, locations: { has(
 function executionGraph(steps: AgentFlowWorkflowStep[], locations: Map<string, StepLocation>) {
   const routes = new Map<string, Set<string>>([...locations.keys()].map((id) => [id, new Set()]));
   const fallsThrough = new Set<string>();
+  const untypedFallthrough = new Set<string>();
   for (const [id, location] of locations) {
     const step = location.steps[location.index]!;
     const { targets, canAdvance } = stepControlRoutes(step, locations);
@@ -393,7 +395,10 @@ function executionGraph(steps: AgentFlowWorkflowStep[], locations: Map<string, S
       const normalized = nonEmptyString(target);
       if (normalized !== undefined && locations.has(normalized)) routes.get(id)!.add(normalized);
     }
-    const next = canAdvance ? nonEmptyString(location.steps[location.index + 1]?.id) : undefined;
+    const sibling = canAdvance ? location.steps[location.index + 1] : undefined;
+    // An untyped branch occupies a sequence slot but has no routable ID.
+    // Never resolve it to a same-named step elsewhere in the workflow.
+    const next = nonEmptyString(sibling?.type) ? nonEmptyString(sibling?.id) : undefined;
     if (next !== undefined && locations.has(next)) routes.get(id)!.add(next);
     else if (canAdvance) fallsThrough.add(id);
   }
@@ -458,6 +463,10 @@ function executionGraph(steps: AgentFlowWorkflowStep[], locations: Map<string, S
       edges.add(target);
       enqueue({ id: target }, frame);
     }
+    if (fallsThrough.has(id) && location.steps[location.index + 1]) {
+      untypedFallthrough.add(id);
+      continue;
+    }
     // Retain the original step as the source of loop completion edges.
     // Bounded iterations themselves do not introduce review cycles.
     if (frame !== null && (fallsThrough.has(id) || (type === "result" && nonEmptyString(step.status) === "continue"))) {
@@ -466,7 +475,7 @@ function executionGraph(steps: AgentFlowWorkflowStep[], locations: Map<string, S
   }
   // Keep disconnected routes available to definition-time cycle checks.
   for (const [id, targets] of routes) if (!reachable.has(id)) graph.set(id, targets);
-  return { graph, reachable };
+  return { graph, reachable, untypedFallthrough };
 }
 
 function hasStaticSuccessTarget(

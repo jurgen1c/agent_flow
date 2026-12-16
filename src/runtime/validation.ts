@@ -38,7 +38,7 @@ import {
   AgentFlowDisagreementError,
   stepControlRoutes,
   successRoutes,
-  reachableExecutionSteps,
+  executionReachability,
   isReviewBoundary,
   reviewMembers,
   workflowReviewCycleStepIds,
@@ -3533,7 +3533,10 @@ export function executionPreflight(workflow: AgentFlowWorkflow) {
   const reviewChildren = new Set(contexts.flatMap(({ type, step }) =>
     type === "parallel" && executableReviewGroup(workflow, step)
       ? reviewMembers(step).map(child => String(child.id).trim()) : []));
-  const reachable = reachableExecutionSteps(workflow.steps);
+  const { reachable, untypedFallthrough } = executionReachability(workflow.steps);
+  for (const source of untypedFallthrough) {
+    blockers.push(`Workflow ${workflow.name} step ${source} falls through to an untyped parallel branch. This path is simulation-only.`);
+  }
   for (const { step, type, id } of contexts) {
     if (!id || !reachable.has(id)) continue;
     if (type === "parallel") reachableGroups.add(id);

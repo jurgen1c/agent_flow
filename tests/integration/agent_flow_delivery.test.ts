@@ -304,6 +304,10 @@ test("integration endpoints must be strings before pinning", () => {
   }, { send: "chat" });
   expect(() => configure("https://example.invalid")).not.toThrow();
   expect(() => configure(["https://example.invalid"])).toThrow();
+  for (const suffix of ["?", "#", "?query", "#fragment"]) {
+    expect(() => configure("https://example.invalid/api" + suffix)).toThrow();
+  }
+  expect(() => configure("https://example.invalid/api%3F%23")).not.toThrow();
 });
 
 test("rejects literal credentials, insecure endpoints and inline repository executables", () => {

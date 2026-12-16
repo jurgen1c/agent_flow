@@ -99,6 +99,12 @@ function checkJiraFieldTokens(source: string): void {
 }
 
 export function validateDeliverySettings(target: Target): void {
+  if (target.endpoint !== undefined) {
+    if (typeof target.endpoint !== "string") throw new Error("Expected HTTPS integration base URL.");
+    const url = new URL(target.endpoint);
+    if (url.protocol !== "https:" || url.username || url.password || /[?#]/.test(target.endpoint))
+      throw new Error("Expected HTTPS integration base URL.");
+  }
   const { driver, settings } = target;
   if (driver === "calendar") {
     if (calendarInstant(settings.end) <= calendarInstant(settings.start))
@@ -163,12 +169,6 @@ export function integrationTargets(global: unknown = {}, repo: unknown = {}, ali
     const target = { ...value, settings } as Target;
     if (!isSafeIntegrationJson(settings, JSON.stringify(settings)))
       throw new Error("Sensitive integration settings are not allowed.");
-    if (target.endpoint !== undefined) {
-      if (typeof target.endpoint !== "string") throw new Error("Expected HTTPS integration base URL.");
-      const url = new URL(target.endpoint);
-      if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash)
-        throw new Error("Expected HTTPS integration base URL.");
-    }
     if (target.reconcile_program !== undefined && !path.isAbsolute(target.reconcile_program))
       throw new Error("Reconciliation requires an absolute installer program.");
     validateDeliverySettings(target);
