@@ -251,6 +251,9 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
     );
     if (result.id !== d.digest || result.status === "cancelled" ||
         result.summary !== s.subject || result.description !== text ||
+        (result.recurrence !== undefined && (!Array.isArray(result.recurrence) || result.recurrence.length > 0)) ||
+        result.recurringEventId !== undefined || result.originalStartTime !== undefined ||
+        (s.meet !== "true" && (result.conferenceData != null || result.hangoutLink != null)) ||
         result.attendeesOmitted || !Array.isArray(result.attendees) ||
         !isDeepStrictEqual(addresses(result.attendees), addresses(attendees)) ||
         calendarInstant(result.start?.dateTime) !== calendarInstant(s.start) ||
@@ -387,6 +390,7 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
       body: d.inputs[1]?.text
     });
     if (pr.head.ref !== head || pr.head.sha !== sha) throw new Error("PR head changed.");
+    if (pr.base?.ref !== key("base")) throw new Error("PR base changed.");
     return { id: String(pullRequestNumber(pr.number)), url: required(pr.html_url), sha, base: revision(pr.base.sha), repository: repo };
   }
   if (driver === "github.merge") {

@@ -7,7 +7,7 @@ import { collectSessionRequestSteps, duplicateFixtureSessionStep } from "../../s
 import { externalOperation } from "../../src/runtime/integrations";
 import { runCli } from "../../src/cli/router";
 import {
-  buildAgentFlowRunActionSnapshot, buildAgentFlowWorkflowGraph, createAgentFlowLifecycleRun, createAgentFlowSessionProviderRegistry,
+  buildAgentFlowRunActionSnapshot, buildAgentFlowRunInspectionOverview, buildAgentFlowWorkflowGraph, createAgentFlowLifecycleRun, createAgentFlowSessionProviderRegistry,
   executeAgentFlowCommandPipeline, resumeAgentFlowCommandPipeline, executeAgentFlowRunAction, openAgentFlowRunState,
   parseAgentFlowWorkflowOrThrow, simulateAgentFlowWorkflow, validateAgentFlowWorkflow,
   createAgentFlowWorkflowRegistry, startAgentFlowRunInspectionApi, type AgentFlowRunStateStore
@@ -1196,14 +1196,19 @@ test("repeated arbiter episodes stop at the recovery budget", async () => {
   createAgentFlowLifecycleRun(store, { id, workflow });
   store.writeArtifact({ id: "patch", runId: id, path: "patch.md", kind: "fixture", contentType: "text/plain", content: "diff" });
   let episodes = 0;
+  const resolvingProviders: Array<string | null> = [];
   const review = { status: "changes_requested", findings: [{ summary: "Try again." }] };
   const providers = createAgentFlowSessionProviderRegistry().register("fixture", request => {
-    if (request.kind === "disagreement") episodes++;
+    if (request.kind === "disagreement") {
+      episodes++;
+      resolvingProviders.push(buildAgentFlowRunInspectionOverview(store, id).provider);
+    }
     return { outputs: { [request.outputs[0]!]: JSON.stringify(request.kind === "disagreement"
       ? { status: "resolved", decision: "changes_requested", rationale: "Please revise." } : review) } };
   });
   const result = await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers);
   expect(episodes).toBe(2);
+  expect(resolvingProviders).toEqual(["fixture", "fixture"]);
   expect(result.message).toContain("max_recovery_cycles");
   const sim = simulateAgentFlowWorkflow(workflow, { artifacts: { "patch.md": "diff" }, steps: {
     left: { outputs: { "left.json": review } }, right: { outputs: { "right.json": review } },
@@ -3551,4 +3556,16 @@ test("retried blocking consultation does not replay a later completed command", 
   expect((await resume()).status).toBe("completed");
   expect(requests).toBe(2);
   expect(fs.readFileSync(file("trace"), "utf8")).toBe("once\n");
+});
+
+test("overview prefers the current resolver over the declared reviewer", () => {
+  const workflow = reviewCycle("cancel");
+  workflow.steps = [{ id: " review ", type: "review", reviewer: " left ", subject: "author",
+    artifacts: ["patch.md"], outputs: ["left.json"] }];
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  store.transitionRunWithEvent(id, { status: "running", allowedFrom: ["pending"], event: { type: "run.started" } });
+  store.updateRun(id, { currentStepId: "review" });
+  expect(buildAgentFlowRunInspectionOverview(store, id).provider).toBe("fixture");
+  store.claimSession({ runId: id, id: "arbiter", stepId: "review", provider: "decider", status: "running" });
+  expect(buildAgentFlowRunInspectionOverview(store, id).provider).toBe("decider");
 });

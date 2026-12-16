@@ -412,6 +412,12 @@ test("Calendar binds confirmation and reconciliation to the approved invitation"
     attendees: [{ email: "two@example.invalid" }, { email: "ONE@example.invalid", responseStatus: "accepted" }] };
   for (const reconcile of [false, true]) {
     expect(await mock("calendar", settings, [event]).send(reconcile)).toMatchObject({ id: sha });
+    for (const edit of [{ recurrence: ["RRULE:FREQ=WEEKLY"] }, { recurringEventId: "series" },
+      { conferenceData: { conferenceSolution: { key: { type: "hangoutsMeet" } } } },
+      { hangoutLink: "https://meet.google.com/abc-defg-hij" }]) {
+      for (const approved of [settings, { ...settings, meet: "false" }])
+        await expect(mock("calendar", approved, [{ ...event, ...edit }]).send(reconcile)).rejects.toThrow("Event unconfirmed");
+    }
     for (const edit of [{ summary: "changed" }, { description: "changed" }, { attendees: [] },
       { attendeesOmitted: true }, { start: event.end }, { end: event.start }, { attendees: [event.attendees[0], event.attendees[0]] }]) {
       await expect(mock("calendar", settings, [{ ...event, ...edit }]).send(reconcile)).rejects.toThrow();
@@ -486,7 +492,7 @@ test("blank Jira text never claims an action or requests metadata", async () => 
 test("GitHub PR checks the exact branch reference and verifies the resulting head", async () => {
   const head = "feature/my-change";
   const branch = { ref: "refs/heads/" + head, object: { type: "commit", sha } };
-  const pr = { number: 17, html_url: "https://example.invalid/pr", head: { ref: head, sha }, base: { sha: base } };
+  const pr = { number: 17, html_url: "https://example.invalid/pr", head: { ref: head, sha }, base: { ref: "main", sha: base } };
   const adapter = (ref: object, response = pr) => mock("github.pr", { repository, head, base: "main", title: "Change" },
     [ref, response], JSON.stringify({ sha }));
   for (const ref of [{ sha }, { ...branch, ref: "refs/tags/" + head },
@@ -503,4 +509,7 @@ test("GitHub PR checks the exact branch reference and verifies the resulting hea
   const moved = adapter(branch, { ...pr, head: { ref: head, sha: base } });
   await expect(moved.send()).rejects.toThrow("PR head changed");
   expect(moved.count()).toBe(1);
+  const retargeted = adapter(branch, { ...pr, base: { ref: "other", sha: base } });
+  await expect(retargeted.send()).rejects.toThrow("PR base changed");
+  expect(retargeted.count()).toBe(1);
 });

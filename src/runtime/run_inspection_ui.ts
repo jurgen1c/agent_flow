@@ -449,7 +449,8 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
       var overview = await api("/api/run?section=overview", headers);
       if (request !== state.detailRequestId || current !== state.model) return;
       var changed = overview.lastSequence !== current.lastSequence || overview.run.updatedAt !== current.run.updatedAt ||
-        overview.run.status !== current.run.status || overview.run.currentStepId !== current.run.currentStepId;
+        overview.run.status !== current.run.status || overview.run.currentStepId !== current.run.currentStepId ||
+        overview.provider !== current.provider;
       // Evidence files and nested workflows can change without a parent event.
       var recheck = (current.run.status === "paused" || (current.actionSnapshot.receipts || []).some(function(r) { return r.status === "running"; })) && Date.now() - (current.checkedAt || 0) >= 5000;
       if (changed || recheck || current.actionSnapshot.pendingRefresh) {
@@ -1137,17 +1138,23 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
     var details = node("details", "evidence");
     details.dataset.record = JSON.stringify([path, checksum]);
     details.append(textNode("summary", "Review " + path), textNode("small", checksum));
+    var body;
     details.ontoggle = async function () {
       if (!details.open || details.dataset.loaded) return;
       details.dataset.loaded = "1";
-      var body = textNode("pre", "Loading evidence…");
-      details.append(body);
+      if (!body) {
+        body = node("pre");
+        details.append(body);
+      }
+      body.textContent = "Loading evidence…";
+      body.className = "";
       try {
         var query = new URLSearchParams({ section: "preview", path: path, checksum: checksum });
         var result = await api("/api/run?" + query, Object.fromEntries([[RUN_ID_HEADER, encodeURIComponent(runId)]]));
         body.textContent = (result.redacted ? "Sensitive values redacted.\n" : "") + result.text;
       } catch (error) {
-        body.textContent = error.message;
+        delete details.dataset.loaded;
+        body.textContent = error.message + " Close and reopen to retry.";
         body.classList.add("action-warning");
       }
     };

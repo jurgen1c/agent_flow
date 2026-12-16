@@ -2327,3 +2327,29 @@ for (const stale of ["status", "updatedAt", "both reads"]) test("inspector withh
   await inspector.poll();
   expect(reads).toBe(stale === "both reads" ? 3 : 2);
 });
+
+test("reopening a failed evidence preview retries once and replaces the error", async () => {
+  const { AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT: js } = await import("../../src/runtime/run_inspection_ui");
+  let attempts = 0;
+  const rows: Array<{ textContent: string }> = [];
+  const preview = vm.runInNewContext(js.slice(js.indexOf("function preview("), js.indexOf("function renderArtifacts(")) + "preview", {
+    RUN_ID_HEADER: "run", URLSearchParams,
+    node: () => ({ dataset: {}, classList: new Set<string>(), append(...items: Array<{ textContent: string }>) { rows.push(...items); } }),
+    textNode: (_tag: string, textContent: string) => ({ textContent, classList: new Set<string>() }),
+    api: async () => {
+      if (++attempts === 1) throw new Error("offline");
+      return { text: "checked" };
+    }
+  });
+  const details = preview("example", "patch.md", "digest", true);
+  await details.ontoggle();
+  expect(rows.at(-1)?.textContent).toContain("offline");
+  details.open = false;
+  await details.ontoggle();
+  details.open = true;
+  await Promise.all([details.ontoggle(), details.ontoggle()]);
+  await details.ontoggle();
+  expect(attempts).toBe(2);
+  expect(rows).toHaveLength(3);
+  expect(rows.at(-1)?.textContent).toBe("checked");
+});

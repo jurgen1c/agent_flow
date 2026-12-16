@@ -118,16 +118,18 @@ export function buildAgentFlowRunInspectionOverview(
   const step = run.currentStepId ? store.latestStepRecoveryState(run.id, run.currentStepId) : null;
   const workflow = run.context.workflow;
   const steps = isMapping(workflow) && Array.isArray(workflow.steps) ? workflow.steps : [];
-  const active = collectWorkflowSteps(steps.filter(isMapping) as AgentFlowWorkflow["steps"]).find((item) => isMapping(item) && item.id === run.currentStepId);
+  const executing = run.currentStepId && run.status === "running" ? store.runningStepProvider(runId, run.currentStepId) : null;
+  const active = collectWorkflowSteps(steps.filter(isMapping) as AgentFlowWorkflow["steps"])
+    .find(item => typeof item.id === "string" && item.id.trim() === run.currentStepId);
   const sessionId = isMapping(active) ? active.session ?? active.reviewer ?? active.to : null;
   const session = typeof sessionId === "string" && isMapping(workflow) && isMapping(workflow.sessions)
-    ? workflow.sessions[sessionId] : null;
+    ? workflow.sessions[sessionId.trim()] : null;
   return {
     run: agentFlowRunInspectionSummary(run), version: 1,
     lastSequence: store.lastEventSequence(runId),
     attempt: step?.attempt ?? null,
     waitingKind: isMapping(waiting) && typeof waiting.kind === "string" ? waiting.kind : null,
-    provider: isMapping(session) && typeof session.provider === "string" ? session.provider : null,
+    provider: executing ?? (isMapping(session) && typeof session.provider === "string" ? session.provider.trim() : null),
     budgets: ["model_calls", "frontier_calls"].flatMap((kind) => {
       const row = store.getBudget(runId, "model:" + kind);
       return row ? [{ kind, used: row.used, limit: row.limit }] : [];

@@ -2445,6 +2445,14 @@ export class AgentFlowRunStateStore {
     }
   }
 
+  runningStepProvider(runId: string, stepId: string): string | null {
+    this.assertOpen();
+    return this.database.get<Pick<SessionRow, "provider">>(
+      `SELECT provider FROM sessions WHERE run_id = ? AND step_id = ? AND status = 'running'
+       ORDER BY updated_at DESC, id LIMIT 1`, [runId, stepId]
+    )?.provider ?? null;
+  }
+
   getSession(runId: string, id: string): AgentFlowSessionRecord | null {
     this.assertOpen();
     const normalizedRunId = requiredString(runId, "Run ID");
