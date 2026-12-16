@@ -4482,3 +4482,31 @@ test("simulation uses JSON content types for human delivery evidence and receipt
   expect(simulate(answer).status).toBe("completed");
   expect(simulate(JSON.stringify(answer)).status).toBe("unresolved");
 });
+
+for (const seconds of [2, 10, 12]) test("fixture timeout schedules queued work until its deadline, wait=" + seconds, () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "split", type: "parallel", strategy: "fail_fast", max_concurrency: 2, steps: [
+      { id: "timer", type: "loop", max_duration_seconds: 10, body: [{ id: "tick", type: "command", command: "true" }] },
+      { id: "wait", type: "loop", max_iterations: 2, every_seconds: seconds,
+        body: [{ id: "work", type: "command", command: "true" }] },
+      { id: "publish", type: "command", command: "true", outputs: ["report.md"] }
+    ] }, done
+  ])));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const sim = simulateAgentFlowWorkflow(workflow, { steps: {
+    timer: { iterations: 1, loop_termination: "max_duration" }, publish: { outputs: { "report.md": "ok" } }
+  } });
+  expect(sim.status).toBe("timed_out");
+  expect(sim.visitedSteps.some(step => step.id === "publish")).toBe(seconds < 10);
+  expect(sim.availableArtifacts.includes("report.md")).toBe(seconds < 10);
+});
+
+test("fixture timeout respects an earlier recovery deadline", () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "timer", type: "loop", max_duration_seconds: 10, body: [{ id: "tick", type: "command", command: "true" }] }, done
+  ], { style: "recovery_pipeline", policies: { recovery_limits: "pause" }, limits: { max_duration_seconds: 2 } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const sim = simulateAgentFlowWorkflow(workflow, { steps: { timer: { iterations: 1, loop_termination: "max_duration" } } });
+  expect(sim.status).toBe("paused");
+  expect(sim.terminalStates).toEqual([{ stepId: "timer", status: "paused" }]);
+});

@@ -1959,7 +1959,8 @@ function loopControl(
     Number(step.max_duration_minutes ?? Infinity) * 60_000);
   const enclosingDeadline = state.loopDeadlineMs;
   const deadline = Math.min(enclosingDeadline, state.elapsedMs + duration);
-  const recoveryDeadline = recoveryDuration(state.workflow)?.milliseconds ?? Infinity;
+  const recoveryDeadline = state.workflowStyle === "recovery_pipeline"
+    ? recoveryDuration(state.workflow)?.milliseconds ?? Infinity : Infinity;
   for (let iteration = 0; iteration < iterations; iteration += 1) {
     // Every enclosing loop shares the same minimum elapsed time. Only
     // mandatory waits advance this clock, never guessed execution times.
@@ -1990,6 +1991,12 @@ function loopControl(
   if (termination === "condition_met" && step.until === undefined && step.max_iterations === undefined) {
     addUnresolved(state, id, "A duration-only loop needs a body exit or max_duration termination.");
     return { kind: "terminal", status: "unresolved" };
+  }
+  if (termination === "max_duration") {
+    // An explicit timeout accounts for elapsed work not represented by
+    // mandatory waits. The first applicable deadline stops this worker.
+    state.elapsedMs = Math.min(deadline, recoveryDeadline);
+    if (recoveryDeadline < deadline) return simulationRecoveryGuard(step, id, state)!;
   }
   if (termination !== "condition_met") {
     state.terminalStates.push({ stepId: id, status: termination });
@@ -2051,7 +2058,7 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
   }
   let finalControl: SequenceControl = { kind: "done" };
   // Branches start in declaration order on the first available worker.
-  // Only mandatory waits contribute to the time at the join.
+  // Mandatory waits and explicit fixture timeouts advance the workers' clocks.
   const startedAt = state.elapsedMs;
   const concurrency = Math.max(1, Number(step.max_concurrency ?? 2));
   const availableAt: number[] = [];
