@@ -2172,7 +2172,9 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
           else mergedApprovalEvidence.delete(approvalId);
         }
       }
-      if (control.kind !== "done" && finalControl.kind === "done") {
+      // A branch cannot route the group past a deadline reached by another
+      // worker, regardless of which branch was declared first.
+      if (finalControl.kind === "done" || (control.kind === "terminal" && control.status === "timed_out")) {
         finalControl = control;
       }
     }

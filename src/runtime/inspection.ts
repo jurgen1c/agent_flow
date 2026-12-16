@@ -167,7 +167,8 @@ export function buildAgentFlowWorkflowGraph(workflow: AgentFlowWorkflow): AgentF
     }
     for (const target of targets) {
       const primary = target.kind === "then" || target.kind === "goto";
-      if (stepIds.has(target.to)) {
+      const policy = target.kind === "on_failure.then" && ["pause", "fail", "continue", "ignore"].includes(target.to);
+      if (!policy && stepIds.has(target.to)) {
         if (primary) success = target.to;
         edges.push({ from: source, to: target.to, kind: target.kind, ...(target.label === undefined ? {} : { label: target.label }) });
       } else if (["continue", "ignore"].includes(target.to)) {

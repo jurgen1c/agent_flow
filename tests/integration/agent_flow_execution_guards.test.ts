@@ -4283,6 +4283,10 @@ for (const policy of ["fail", "pause", "continue", "ignore"]) test("loop failure
   const sim = simulateAgentFlowWorkflow(workflow, { steps: { check: { outcome: "failed" } } });
   expect(sim.status).toBe(actual.status);
   expect(sim.visitedSteps.map(step => step.id)).not.toContain(policy);
+  const edges = buildAgentFlowWorkflowGraph(workflow).edges.filter(edge => edge.from === "check");
+  expect(edges.some(edge => edge.to === policy)).toBe(false);
+  if (policy === "fail" || policy === "pause")
+    expect(edges).toContainEqual({ from: "check", to: "terminal:" + policy, kind: "on_failure.then" });
 });
 
 for (const field of ["serial", "branches", "steps"]) test("review focus must be a nonempty string in " + field, () => {
@@ -4312,6 +4316,9 @@ test("a recovery handler can still route to a step named fail", () => {
   const sim = simulateAgentFlowWorkflow(workflow, { steps: { check: { outcome: "failed", recovery: "remediated" } } });
   expect(sim.status).toBe("completed");
   expect(sim.visitedSteps.map(step => step.id)).toEqual(["check", "fail"]);
+  expect(buildAgentFlowWorkflowGraph(workflow).edges).toContainEqual({
+    from: "check", to: "fail", kind: "on_failure.on_remediated.then"
+  });
 });
 
 for (const concurrency of [1, 2]) test("queued simulation workers respect the loop deadline, concurrency=" + concurrency, () => {
@@ -4380,4 +4387,19 @@ test("a simulated repeated gate inside a loop requires a routing budget", async 
   const sim = simulateAgentFlowWorkflow(workflow, { steps: { choose: { choice: ["approve", "complete"] } } });
   expect(sim.status).toBe("paused");
   expect(sim.visitedSteps.map(step => step.id)).toEqual(["repeat", "choose"]);
+});
+
+for (const first of ["success", "timeout"]) test("parallel timeout overrides success routes, first=" + first, () => {
+  const wait = { id: "wait", type: "loop", max_iterations: 2, every_seconds: 3,
+    body: [{ id: "tick", type: "command", command: "true" }] };
+  const success = { id: "work", type: "command", command: "true", then: "done" };
+  const parallel = { id: "split", type: "parallel", strategy: "fail_fast", max_concurrency: 2,
+    steps: first === "success" ? [success, wait] : [wait, success] };
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "outer", type: "loop", max_iterations: 1, max_duration_seconds: 2, body: [parallel] }, done
+  ])));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const sim = simulateAgentFlowWorkflow(workflow, {});
+  expect(sim.status).toBe("timed_out");
+  expect(sim.visitedSteps.map(step => step.id)).not.toContain("done");
 });
