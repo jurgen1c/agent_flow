@@ -2058,7 +2058,7 @@ test("operator-paused parent still bounds a direct child resume without a waitin
   expect(store.latestStepRecoveryState(childId, "save")).toBeNull();
 });
 
-for (const phase of ["resolved", "unresolved", "publishing", "finalizing"]) test("expired arbitration cannot publish or retry, " + phase, async () => {
+for (const phase of ["resolved", "unresolved", "publishing", "finalizing", "settling"]) test("expired arbitration cannot publish or retry, " + phase, async () => {
   const workflow = reviewCycle("cancel");
   const body = [workflow.steps[0]!, { id: "route", type: "condition", if: 'artifacts.left.status == "changes_requested"', then: "reviews", else: "complete" }];
   workflow.steps = [{ id: "timer", type: "loop", max_duration_seconds: 0.2, max_iterations: 1, body }];
@@ -2078,11 +2078,12 @@ for (const phase of ["resolved", "unresolved", "publishing", "finalizing"]) test
       if (paths.length) Bun.sleepSync(260);
       return result;
     };
-  } else if (phase === "finalizing") {
+  } else if (phase === "finalizing" || phase === "settling") {
     const append = store.appendRunEvent.bind(store);
     store.appendRunEvent = (runId, event) => {
       append(runId, event);
-      if (event.type === "collaboration.disagreement.round_completed") Bun.sleepSync(260);
+      if (event.type === (phase === "settling" ? "collaboration.disagreement.resolved" : "collaboration.disagreement.round_completed"))
+        Bun.sleepSync(260);
     };
   }
   const providers = createAgentFlowSessionProviderRegistry().register("fixture", async request => {
@@ -2096,6 +2097,15 @@ for (const phase of ["resolved", "unresolved", "publishing", "finalizing"]) test
   });
   const result = await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers);
   expect(paths).toHaveLength(1);
+  if (phase === "settling") {
+    expect(store.listEvents(id).some(e => e.type === "collaboration.disagreement.resolved")).toBe(false);
+    expect(store.getArtifact(id, paths[0]!)).not.toBeNull();
+    for (const name of ["left.json", "right.json"])
+      expect(JSON.parse(store.readArtifact(id, name).content.toString()).status).toBe("changes_requested");
+    expect(result.status).toBe("failed");
+    expect(store.listFailures(id).some(f => f.classification === "loop_limit")).toBe(true);
+    return;
+  }
   expect(store.getArtifact(id, paths[0]!)).toBeNull();
   expect(store.listEvents(id).some(e => e.type === "collaboration.disagreement.round_completed")).toBe(false);
   expect(store.getRun(id)?.context.handoffs).toEqual({ arbiter: transfer });
@@ -3038,7 +3048,7 @@ test("recovery pauses retry instead of reaching an unsupported sibling", async (
   expect((await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers)).status).toBe("completed");
 });
 
-for (const crashAt of ["context", "transition"])
+for (const crashAt of ["context", "transition", "after guard"])
   test("lease recovery restores a child's deliberate pause before the parent " + crashAt, async () => {
   const child = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
     { id: "stop", type: "command", command: "echo before >> trace", then: "pause" },
@@ -3047,8 +3057,22 @@ for (const crashAt of ["context", "transition"])
   const parent = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
     { id: "call", type: "workflow", workflow: "child", inputs: {}, outputs: ["x.md"] }
   ], { name: "parent" })));
+  if (crashAt === "after guard") {
+    parent.style = "recovery_pipeline";
+    parent.steps[0]!.short_circuit_if = ["risk.high == true"];
+    parent.limits = { max_step_attempts: { call: 1 } };
+  }
   const workflows = createAgentFlowWorkflowRegistry().register(parent.name, parent).register(child.name, child);
   createAgentFlowLifecycleRun(store, { id, workflow: parent });
+  const run = () => executeAgentFlowCommandPipeline(store, id, parent, undefined, undefined, undefined, undefined, workflows);
+  if (crashAt === "after guard") {
+    const risk = (high: boolean) => store.writeArtifact({ id: "risk", runId: id, path: "risk.json", kind: "fixture",
+      contentType: "application/json", content: JSON.stringify({ high }), overwrite: true });
+    risk(true);
+    expect((await run()).status).toBe("paused");
+    expect(store.listFailures(id)[0]).toMatchObject({ classification: "recovery_short_circuit", attempt: 1 });
+    risk(false);
+  }
   const update = store.updateRun.bind(store);
   store.updateRun = (runId, input) => {
     if (crashAt === "context" && runId === id && input.context?.waiting) {
@@ -3058,13 +3082,15 @@ for (const crashAt of ["context", "transition"])
   };
   const transition = store.transitionRunWithEvent.bind(store);
   store.transitionRunWithEvent = (runId, input) => {
-    if (crashAt === "transition" && runId === id && input.status === "paused") {
+    if (crashAt !== "context" && runId === id && input.status === "paused") {
       throw Object.assign(new Error("interrupted"), { code: "AGENT_FLOW_RUN_LOCK_LOST" });
     }
     return transition(runId, input);
   };
-  const run = () => executeAgentFlowCommandPipeline(store, id, parent, undefined, undefined, undefined, undefined, workflows);
-  await expect(run()).rejects.toThrow("interrupted");
+  if (crashAt === "after guard") {
+    await expect(executeAgentFlowRunAction(store, id, { action: "resume", guard: snapshot().guard }, { workflows }))
+      .rejects.toThrow("interrupted");
+  } else await expect(run()).rejects.toThrow("interrupted");
   store.acquireRunLock(id, "run", { ttlMs: 60_000 });
   store.close();
   store = await openAgentFlowRunState({ cwd });
@@ -3957,4 +3983,24 @@ test("simulation withholds sensitive external receipts before downstream use", (
     expect(result.availableArtifacts).not.toContain("sent.json");
     expect(JSON.stringify(result)).not.toContain("hidden-value");
   }
+});
+
+for (const field of ["branches", "steps"]) test("normalized parallel review graph joins " + field, async () => {
+  const workflow = reviewCycle("cancel");
+  const group = workflow.steps[0]!;
+  const members = group.steps as typeof workflow.steps;
+  workflow.steps = [{ id: "reviews", type: " parallel ", strategy: "fail_fast",
+    [field]: members.map(member => ({ ...member, session: member.reviewer, type: " review " })) }, done];
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const graph = buildAgentFlowWorkflowGraph(workflow);
+  expect((await import("../../src/runtime/validation")).executionBlockers(workflow)).toEqual([]);
+  expect(graph.edges.filter(edge => edge.kind === "branch").map(edge => edge.to)).toEqual(["left", "right"]);
+  expect(graph.edges.filter(edge => edge.kind === "join").map(edge => edge.to)).toEqual(["done", "done"]);
+  expect(graph.edges.some(edge => edge.from === "left" && edge.to === "right")).toBe(false);
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  store.writeArtifact({ id: "patch", runId: id, path: "patch.md", content: "patch", kind: "fixture", contentType: "text/plain" });
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", request => ({
+    outputs: { [request.outputs[0]!]: JSON.stringify({ status: "approved", findings: [] }) }
+  }));
+  expect((await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers)).status).toBe("completed");
 });

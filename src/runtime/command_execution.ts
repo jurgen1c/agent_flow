@@ -16,6 +16,7 @@ import {
   type AgentFlowRunStopStatus,
   type AgentFlowRunStatus,
   type AgentFlowFailureOutcome,
+  type AgentFlowFailureRecord,
   type WriteAgentFlowArtifactInput
 } from "./run_state";
 import type { AgentFlowWorkflow, AgentFlowWorkflowStep, AgentFlowYamlMapping, AgentFlowYamlValue } from "./workflow";
@@ -618,7 +619,7 @@ function recoverInterruptedExecution(
   const latestCursorFailure = cursorStepId === undefined || latestCursorStep === null
     ? undefined
     : [...store.listFailures(lock.runId)].reverse().find((entry) =>
-      entry.stepId === cursorStepId && entry.attempt === latestCursorStep.attempt
+      entry.stepId === cursorStepId && entry.attempt === latestCursorStep.attempt && isExecutionFailure(entry)
     );
   const pendingCursorCheckpoint = cursorStepId !== undefined
     && isPendingExecutionCheckpoint(
@@ -635,7 +636,7 @@ function recoverInterruptedExecution(
   const cursorHasPersistedFailure = cursorStepId !== undefined
     && (latestCursorStep?.status === "failed" || latestCursorStep?.status === "running")
     && latestCursorFailure !== undefined
-    && hasUnroutedFailureOrRecoveryDecision(store, lock.runId, cursorStepId, latestCursorStep.attempt);
+    && hasUnroutedFailureOrRecoveryDecision(store, lock.runId, cursorStepId, latestCursorFailure);
   const pendingRetryAttemptIndex = cursorHasPersistedFailure
       && latestCursorFailure?.retryable === true
       && mapping(latestCursorFailure.payload)?.outcome === "retry"
@@ -852,7 +853,7 @@ async function runAgentFlowCommandPipeline(
               // A later routing-limit pause does not undo the durable continuation
               // decision on this attempt. Retry the transition, not the command.
               resumeFailedRoute = store.listFailures(runId).some(failure =>
-                failure.stepId === cursorStepId && failure.attempt === latest.attempt && failure.outcome === "continue");
+                failure.stepId === cursorStepId && failure.attempt === latest.attempt && isExecutionFailure(failure) && failure.outcome === "continue");
             }
           }
         }
@@ -2548,7 +2549,8 @@ async function resolveReviewDisagreement(
         resolver,
         policy.strategy,
         episode,
-        persistedRound
+        persistedRound,
+        checkDeadline
       );
       return { resolved: true };
     } catch (error) {
@@ -2557,6 +2559,7 @@ async function resolveReviewDisagreement(
       else routingBudget.attempts.set(stepId, priorAttempt);
       const lockError = store.runLockInterruption();
       if (lockError !== undefined) throw lockError;
+      if (expired()) return { expired: true };
       const message = redactAgentFlowSensitiveText(error instanceof Error ? error.message : String(error));
       store.appendRunEvent(runId, {
         type: "collaboration.disagreement.round_failed",
@@ -2644,7 +2647,8 @@ async function resolveReviewDisagreement(
         resolver,
         policy.strategy,
         episode,
-        round
+        round,
+        checkDeadline
       );
       return { resolved: true };
     } catch (error) {
@@ -2788,12 +2792,20 @@ function completeReviewDisagreementResolution(
   resolver: string,
   strategy: AgentFlowDisagreementPolicy["strategy"],
   episode: number,
-  round: number
+  round: number,
+  checkDeadline: () => void
 ): void {
   const stepId = requiredStepId(reviewStep);
   const attempt = attemptBase + round;
   const outputPath = defaultAgentFlowDisagreementOutputPath(stepId, round, episode);
+  // Update the in-memory cursor only after the durable resolution commits.
+  const settled = {
+    disagreementRounds: new Map(routingBudget.disagreementRounds).set(stepId, 0),
+    attempts: new Map(routingBudget.attempts).set(stepId, attempt),
+    visits: new Map(routingBudget.visits).set(stepId, (routingBudget.visits.get(stepId) ?? 0) + 1)
+  };
   store.withRunFinalizationTransaction(runId, () => {
+    checkDeadline();
     publishReviewDisagreementDecision(
       store,
       runId,
@@ -2829,11 +2841,10 @@ function completeReviewDisagreementResolution(
         output: outputPath
       }
     });
-    routingBudget.disagreementRounds.set(stepId, 0);
-    routingBudget.attempts.set(stepId, attempt);
-    routingBudget.visits.set(stepId, (routingBudget.visits.get(stepId) ?? 0) + 1);
-    checkpointExecutionRouting(store, runId, routingBudget);
+    checkpointExecutionRouting(store, runId, { ...routingBudget, ...settled });
+    checkDeadline();
   });
+  Object.assign(routingBudget, settled);
 }
 
 function publishReviewDisagreementDecision(
@@ -3992,12 +4003,8 @@ function hasUnroutedFailureOrRecoveryDecision(
   store: AgentFlowRunStateStore,
   runId: string,
   stepId: string,
-  attempt: number
+  failure: AgentFlowFailureRecord
 ): boolean {
-  const failure = [...store.listFailures(runId)].reverse().find((entry) =>
-    entry.stepId === stepId && entry.attempt === attempt
-  );
-  if (failure === undefined) return false;
   if (failure.resolvedAt === null) return true;
   return [...store.listEvents(runId)].reverse().some((event) => {
     if (event.stepId !== stepId || event.type !== "recovery.completed") return false;
@@ -4079,7 +4086,7 @@ function latestPersistedStepFailure(
   stepId: string
 ) {
   const attempt = store.latestStepRecoveryState(runId, stepId)?.attempt;
-  const failure = [...store.listFailures(runId)].reverse().find((entry) => entry.stepId === stepId && entry.attempt === attempt);
+  const failure = [...store.listFailures(runId)].reverse().find((entry) => entry.stepId === stepId && entry.attempt === attempt && isExecutionFailure(entry));
   if (failure === undefined) {
     throw new AgentFlowRunStateError(
       `Agent Flow run ${runId} cannot recover failed step ${stepId} because its persisted failure was not found.`,
@@ -4618,7 +4625,7 @@ async function routeAfterFailedStep(
   const onFailure = mapping(step.on_failure);
   const route = mapping(onFailure?.route_to);
   if (route === undefined) return undefined;
-  const failure = [...store.listFailures(runId)].reverse().find((entry) => entry.stepId === stepId);
+  const failure = [...store.listFailures(runId)].reverse().find((entry) => entry.stepId === stepId && isExecutionFailure(entry));
   if (failure === undefined) {
     throw new AgentFlowRunStateError(
       `Recovery route for step ${stepId} cannot start because its persisted failure was not found.`,
@@ -5249,6 +5256,11 @@ function recoveryBudgetReference(
   return Math.max(0, configured - (store.getBudget(runId, `model:${kind}`)?.used ?? 0));
 }
 
+// Match consumedAttempts(): guard ordinals can coincide with real attempts.
+function isExecutionFailure(failure: Pick<AgentFlowFailureRecord, "id" | "classification">): boolean {
+  return failure.classification !== "step_attempt_limit" && !/^recovery:.*:attempt-/.test(failure.id);
+}
+
 function recoveryFailureReference(
   store: AgentFlowRunStateStore,
   runId: string,
@@ -5258,8 +5270,7 @@ function recoveryFailureReference(
   const stepId = segments.slice(0, -1).join(".");
   // Guard decisions have their own ordinals and never consumed a step attempt.
   const attempts = store.listFailureMetadata(runId)
-    .filter(failure => failure.stepId === stepId && failure.classification !== "step_attempt_limit"
-      && !/^recovery:.*:attempt-/.test(failure.id))
+    .filter(failure => failure.stepId === stepId && isExecutionFailure(failure))
     .map((failure) => failure.attempt ?? 1);
   return attempts.length === 0 ? undefined : Math.max(...attempts);
 }

@@ -5,7 +5,7 @@ import type {
   AgentFlowYamlMapping,
   AgentFlowYamlValue
 } from "./workflow";
-import { manualGateOutcomeTarget, stepControlRoutes, successRoutes } from "./disagreement";
+import { isReviewBoundary, reviewMembers, manualGateOutcomeTarget, stepControlRoutes, successRoutes } from "./disagreement";
 import { assertAgentFlowSuccessTargetsAreUnambiguous } from "./success_routing";
 import { normalizeRepoPattern } from "./policy_utils";
 import { defaultAgentFlowApprovalOutputPath } from "./approval";
@@ -180,14 +180,11 @@ export function buildAgentFlowWorkflowGraph(workflow: AgentFlowWorkflow): AgentF
       }
     }
 
-    if (step.type === "parallel") {
-      const members = step.steps ?? step.branches;
-      if (Array.isArray(members) && members.every(member => isRecord(member) && member.type === "review")) {
-        // Reuse the resolved success edge, including terminal nodes and named steps.
-        if (success) for (const member of members) {
-          const id = isRecord(member) ? nonEmptyString(member.id) : undefined;
-          if (id) edges.push({ from: id, to: success, kind: "join" });
-        }
+    if (type === "parallel" && success && isReviewBoundary(step)) {
+      // Reuse the resolved success edge, including terminal nodes and named steps.
+      for (const member of reviewMembers(step)) {
+        const id = nonEmptyString(member.id);
+        if (id) edges.push({ from: id, to: success, kind: "join" });
       }
     }
     if (type === "manual_gate") {
@@ -308,7 +305,7 @@ function collectStepList(
     for (const field of ["body", "steps"] as const) {
       const nested = step[field];
       if (type === "parallel" && field === "steps" && Array.isArray(nested) &&
-          nested.every(member => isRecord(member) && member.type === "review")) {
+          isReviewBoundary(step)) {
         nested.forEach((member, offset) => {
           const child = member as AgentFlowWorkflowStep;
           collectStepList([child], stepPath + ".steps", nodes, edges, locatedSteps,
@@ -449,7 +446,7 @@ function explicitTargets(step: AgentFlowWorkflowStep): Array<{ to: string; kind:
     }
   }
 
-  if (Array.isArray(step.branches) && step.type !== "parallel") {
+  if (Array.isArray(step.branches) && nonEmptyString(step.type) !== "parallel") {
     step.branches.forEach((value) => {
       if (!isRecord(value)) {
         return;
@@ -491,7 +488,7 @@ function collectFailureTargets(
 function collectArtifacts(step: AgentFlowWorkflowStep, direction: "read" | "write"): string[] {
   const direct = collectDirectArtifacts(step, direction);
   const nested: string[] = [];
-  for (const field of ["body", "steps", ...(step.type === "parallel" ? ["branches"] : [])]) {
+  for (const field of ["body", "steps", ...(nonEmptyString(step.type) === "parallel" ? ["branches"] : [])]) {
     const values = step[field];
     if (Array.isArray(values)) {
       values.filter(isRecord).forEach((entry) => nested.push(...collectArtifacts(entry as AgentFlowWorkflowStep, direction)));

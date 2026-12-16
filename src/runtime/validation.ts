@@ -4719,7 +4719,7 @@ export function executableReviewGroup(workflow: AgentFlowWorkflow, group: AgentF
   const outputs = new Set<string>();
   let evidence: string | undefined;
   for (const member of members) {
-    if (!isRecord(member) || member.type !== "review" || typeof member.reviewer !== "string" ||
+    if (!isRecord(member) || nonEmptyString(member.type) !== "review" || typeof member.reviewer !== "string" ||
         member.then || member.goto || member.on_failure || member.steps || member.body ||
         !Array.isArray(member.artifacts) || !member.artifacts.length ||
         !member.artifacts.every(isNormalizedStaticAgentFlowArtifactPath) ||
