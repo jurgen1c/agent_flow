@@ -440,14 +440,7 @@ function completedStepsFromRun(store: AgentFlowRunStateStore, run: AgentFlowRunR
       && Array.isArray(waiting.completedSteps)) {
     return waiting.completedSteps.filter((step): step is string => typeof step === "string");
   }
-  const completedSteps: string[] = [];
-  const seen = new Set<string>();
-  for (const event of store.listEvents(run.id)) {
-    if (event.type !== "step.completed" || event.stepId === null || seen.has(event.stepId)) continue;
-    seen.add(event.stepId);
-    completedSteps.push(event.stepId);
-  }
-  return completedSteps;
+  return store.completedStepIds(run.id);
 }
 
 function closeCancelledInteraction(

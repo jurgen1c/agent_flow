@@ -1,7 +1,7 @@
 import { normalizedTarget } from "./success_routing";
 import { manualGateOutcomeTarget } from "./disagreement";
 import { approvalAttempt, compareApprovalRecency } from "./approval_state";
-import { collectWorkflowSteps, collectRequiredWorkflowProviders, resolveResumeRuntime, type ResumeOptions } from "./resume_runtime";
+import { missingDirectMcp, collectWorkflowSteps, collectRequiredWorkflowProviders, resolveResumeRuntime, type ResumeOptions } from "./resume_runtime";
 import crypto from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { lintAgentFlowWorkflow, validateAgentFlowWorkflow } from "./validation";
@@ -431,8 +431,13 @@ function restoreActionProviders(
   const workflow = persistedWorkflow(run);
   if (!workflow) throw new AgentFlowRunActionError("Missing workflow.", "AGENT_FLOW_ACTION_RUNTIME", 409);
   const registry = runtime.workflows ?? persistedWorkflowRegistry(run, workflow);
-  const required = new Set(reachableProviderBindingWorkflows(workflow, registry)
-    .flatMap(candidate => collectRequiredWorkflowProviders(candidate)));
+  const workflows = reachableProviderBindingWorkflows(workflow, registry);
+  const missing = missingDirectMcp(workflows, runtime.mcpCalls);
+  if (missing) throw new AgentFlowRunActionError(
+    `Missing adapter for direct MCP step ${String(missing.step.id)} in workflow ${missing.workflow.name}.`,
+    "AGENT_FLOW_ACTION_RUNTIME", 409
+  );
+  const required = new Set(workflows.flatMap(candidate => collectRequiredWorkflowProviders(candidate)));
   let providers = runtime.sessionProviders;
   if (!providers && !required.size && !runtime.config && run.context.livePin === undefined) providers = createAgentFlowSessionProviderRegistry();
   if (!providers) {

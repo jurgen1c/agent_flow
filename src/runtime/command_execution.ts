@@ -593,19 +593,20 @@ function assertPersistedWorkflowIdentity(
   return run;
 }
 
+export function hasInterruptedExecution(run: AgentFlowRunRecord): boolean {
+  return run.status === "running" ||
+    (run.status === "pending" && run.startedAt !== null && hasPlainResumeCursor(run));
+}
+
 function recoverInterruptedExecution(
   store: AgentFlowRunStateStore,
   lock: AgentFlowRunLockRecord
 ): RecoveredAgentFlowExecution | undefined {
   if (!lock.recoveredStaleLock) return undefined;
   const run = store.getRun(lock.runId);
-  if (run === null) return undefined;
+  if (run === null || !hasInterruptedExecution(run)) return undefined;
   const routing = persistedExecutionRouting(run.context);
   const cursorStepId = run.currentStepId ?? undefined;
-  if (run.status !== "running"
-      && !(run.status === "pending" && cursorStepId !== undefined && routing !== undefined)) {
-    return undefined;
-  }
   const latestCursorEvent = cursorStepId === undefined
     ? undefined
     : [...store.listEvents(lock.runId)].reverse().find((event) =>

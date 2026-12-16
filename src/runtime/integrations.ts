@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -289,7 +290,7 @@ export function isolatedAdapter(target: Target, config: AgentFlowConfiguredTarge
     const inputs = request.inputs.map((item) => ({
       path: item.path,
       checksum: item.checksum,
-      content: Buffer.from(item.content).toString()
+      content: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(item.content)
     }));
     const options = config.driver === "codex-cli" ? request.codexOptions : undefined;
     const raw = await program(
@@ -318,6 +319,9 @@ export function isolatedAdapter(target: Target, config: AgentFlowConfiguredTarge
       return { ...response, metadata: { ...metadata, recovery_status: status } };
     }
     return response;
+  };
+  adapter.preflight = request => {
+    if (request.inputs.some(item => !isUtf8(item.content))) throw new Error("Isolated provider inputs require valid UTF-8.");
   };
   isolated.set(adapter, target);
   return adapter;

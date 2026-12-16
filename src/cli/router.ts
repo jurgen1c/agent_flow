@@ -1,7 +1,9 @@
 import { integrationPin, ready, checkBoundaries } from "../runtime/integrations";
+import { hasInterruptedExecution } from "../runtime/command_execution";
 import { executionBlockers } from "../runtime/validation";
 import {
   resolveResumeRuntime,
+  missingDirectMcp,
   persistedProviderOverrides,
   readRunFixture,
   collectSessionRequestSteps,
@@ -446,13 +448,11 @@ async function runLifecycleCommand(
   const workflowResult = command === "run" ? readWorkflow(workflowPath, "run") : null;
   if (workflowResult && "exitCode" in workflowResult) return workflowResult;
   if (command === "run") {
-    const directMcp = collectWorkflowSteps(workflowResult!.workflow.steps)
-      .filter((step) => String(step.type ?? "").trim() === "mcp_call"
-        && (step.via === undefined || String(step.via).trim() === "direct"));
-    if (directMcp.length > 0) {
+    const directMcp = missingDirectMcp([workflowResult!.workflow]);
+    if (directMcp) {
       return {
         exitCode: 1,
-        stderr: `Stock Agent Flow CLI cannot execute direct MCP step ${String(directMcp[0]!.id)}; use via: codex with a named Codex session or run through a host that registers MCP adapters.`
+        stderr: `Stock Agent Flow CLI cannot execute direct MCP step ${String(directMcp.step.id)}; use via: codex with a named Codex session or run through a host that registers MCP adapters.`
       };
     }
   }
@@ -500,10 +500,7 @@ async function runLifecycleCommand(
         workflowRegistryName
       );
       const registeredWorkflows = workflows.names().map((name) => workflows.get(name)!);
-      const directMcp = registeredWorkflows.flatMap((registeredWorkflow) =>
-        collectWorkflowSteps(registeredWorkflow.steps).map((step) => ({ workflow: registeredWorkflow, step }))
-      ).find(({ step }) => String(step.type ?? "").trim() === "mcp_call"
-        && (step.via === undefined || String(step.via).trim() === "direct"));
+      const directMcp = missingDirectMcp(registeredWorkflows);
       if (directMcp !== undefined) {
         return {
           exitCode: 1,
@@ -787,8 +784,7 @@ async function runLifecycleCommand(
           terminalNotifications.push(notification.message);
         }
       });
-      const interrupted = run.status === "running" || (run.status === "pending" && run.currentStepId !== null);
-      const execution = response === undefined && !interrupted
+      const execution = response === undefined && !hasInterruptedExecution(run)
         ? await executeAgentFlowRunAction(store, runId, {
             action: "resume", guard: buildAgentFlowRunActionSnapshot(store, runId).guard
           }, { sessionProviders: providers, workflows, notifications })

@@ -2934,8 +2934,11 @@ test("host restoration honors registered direct MCP servers with config", async 
   const mcpCalls = createAgentFlowMcpCallRegistry().register("sample", () => ({ outputs: { "out.json": { ok: true } } }));
   await executeAgentFlowCommandPipeline(store, id, workflow, undefined, undefined, mcpCalls);
   const action = { guard: snapshot().guard, action: "approve" as const };
-  await expect(executeAgentFlowRunAction(store, id, action, { config: {}, mcpCalls: createAgentFlowMcpCallRegistry() }))
-    .rejects.toThrow(/direct MCP/);
+  for (const runtime of [{}, { sessionProviders: createAgentFlowSessionProviderRegistry() },
+    { config: {}, mcpCalls: createAgentFlowMcpCallRegistry() }]) {
+    await expect(executeAgentFlowRunAction(store, id, action, runtime)).rejects.toThrow(/direct MCP/);
+    expect(store.listApprovals(id)[0]?.status).toBe("requested");
+  }
   expect((await executeAgentFlowRunAction(store, id, action, { config: {}, mcpCalls })).status).toBe("completed");
   expect(store.getArtifact(id, "out.json")).not.toBeNull();
 });
@@ -3866,4 +3869,50 @@ test("preflight blocks fallthrough into an untyped parallel branch", async () =>
   const split = (workflow.steps[0]!.body as { branches?: object[] }[])[1]!;
   Object.assign(split.branches![0]!, { then: "complete" });
   expect(executionBlockers(workflow)).toEqual([]);
+});
+
+test("plain resume recovers a pending successful continuation without replaying the command", async () => {
+  write("flow.yml", definition([
+    { id: "first", type: "command", command: "echo first >> trace", then: "pause" },
+    { id: "second", type: "command", command: "echo second >> trace" }
+  ]));
+  expect((await cli("run", "flow.yml", "--id", id)).code).toBe(3);
+  store.acquireRunLock(id, "run", { ttlMs: 60_000 });
+  const { run } = store.transitionRunWithEvent(id, { status: "pending", allowedFrom: ["paused"], event: { type: "run.resume" } });
+  expect(run.currentStepId).toBeNull();
+  store.close();
+  store = await openAgentFlowRunState({ cwd });
+  const result = await cli("resume", id);
+  expect(result.code, result.output).toBe(0);
+  expect(fs.readFileSync(file("trace"), "utf8")).toBe("first\nsecond\n");
+});
+
+test("isolated reviewers receive only losslessly decodable UTF-8 evidence", async () => {
+  const { isolatedAdapter } = await import("../../src/runtime/integrations");
+  const program = file("review");
+  fs.writeFileSync(program, '#!/bin/sh\ncat > "' + file("trace") + '"\necho \'{"outputs":{}}\'\n', { mode: 0o700 });
+  const adapter = isolatedAdapter({ driver: "isolated", program, settings: {} },
+    { kind: "frontier", driver: "codex-cli", enabled: true, model: "test" });
+  const send = async (content: Buffer) => adapter({
+    runId: id, stepId: "review", sessionId: "reader", provider: "model", kind: "review", resume: false,
+    prompt: { path: "review.md", content: "Check", checksum: "example" }, signal: new AbortController().signal,
+    inputs: [{ path: "plan.md", content, checksum: createHash("sha256").update(content).digest("hex"), contentType: "text/plain" }],
+    outputs: []
+  });
+  await expect(send(Buffer.from([0xc3, 0x28]))).rejects.toThrow();
+  expect(fs.existsSync(file("trace"))).toBe(false);
+  const evidence = "\uFEFFcafé";
+  await send(Buffer.from(evidence));
+  expect(JSON.parse(fs.readFileSync(file("trace"), "utf8")).inputs[0].content).toBe(evidence);
+});
+
+test("cancellation summaries count a parallel group once after its members finish", async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([done])));
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  store.transitionRunWithEvent(id, { status: "running", allowedFrom: ["pending"], event: { type: "run.started" } });
+  for (const stepId of ["left", "right", "reviews"]) {
+    store.appendRunEvent(id, { type: "step.completed", stepId, payload: stepId === "reviews" ? {} : { parentStepId: "reviews" } });
+  }
+  expect((await cli("cancel", id)).code).toBe(0);
+  expect(store.readArtifact(id, "final-summary.md").content.toString().split("\n").filter(line => line.startsWith("- "))).toEqual(["- reviews"]);
 });

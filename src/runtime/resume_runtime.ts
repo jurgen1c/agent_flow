@@ -8,7 +8,7 @@ import { createAgentFlowFixtureSessionProvider, type AgentFlowSessionProviderRes
 import { createAgentFlowConfiguredProviderRegistry } from "./provider_drivers";
 import { loadAgentFlowProviderCatalog } from "./provider_config";
 import { createAgentFlowWorkflowRegistry, createAgentFlowWorkflowRegistryFromSnapshot, type AgentFlowWorkflowRegistry } from "./recovery";
-import { disagreementReview, isReviewBoundary, workflowReviewCycleStepIds, parseAgentFlowDisagreementPolicy, type AgentFlowDisagreementDecision } from "./disagreement";
+import { executionReachability, disagreementReview, isReviewBoundary, workflowReviewCycleStepIds, parseAgentFlowDisagreementPolicy, type AgentFlowDisagreementDecision } from "./disagreement";
 
 interface ResolutionError { exitCode: number; stderr?: string }
 
@@ -29,6 +29,20 @@ function inheritedFixturePath(run: AgentFlowRunRecord, store: AgentFlowRunStateS
     if (typeof current.context.cliFixturePath === "string") return current.context.cliFixturePath;
     visited.add(current.id);
     current = current.parentRunId ? store.getRun(current.parentRunId) : null;
+  }
+  return undefined;
+}
+
+export function missingDirectMcp(workflows: AgentFlowWorkflow[], mcpCalls?: AgentFlowMcpCallRegistry) {
+  for (const workflow of workflows) {
+    const missing = collectWorkflowSteps(workflow.steps).filter(step =>
+      String(step.type ?? "").trim() === "mcp_call"
+      && (step.via === undefined || String(step.via).trim() === "direct")
+      && !(typeof step.server === "string" && step.server.trim() && mcpCalls?.get(step.server.trim())));
+    if (!missing.length) continue;
+    const { reachable } = executionReachability(workflow.steps);
+    const step = missing.find(step => reachable.has(String(step.id).trim()));
+    if (step) return { workflow, step };
   }
   return undefined;
 }
@@ -54,11 +68,7 @@ export function resolveResumeRuntime(
     workflowRegistryName
   );
   const registeredWorkflows = workflows.names().map((name) => workflows.get(name)!);
-  const directMcp = registeredWorkflows.flatMap((registeredWorkflow) =>
-    collectWorkflowSteps(registeredWorkflow.steps).map((step) => ({ workflow: registeredWorkflow, step }))
-  ).find(({ step }) => String(step.type ?? "").trim() === "mcp_call"
-    && (step.via === undefined || String(step.via).trim() === "direct")
-    && !(typeof step.server === "string" && step.server.trim() && mcpCalls?.get(step.server.trim())));
+  const directMcp = missingDirectMcp(registeredWorkflows, mcpCalls);
   if (directMcp !== undefined) {
     return {
       exitCode: 1,
