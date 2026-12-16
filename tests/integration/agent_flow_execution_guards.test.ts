@@ -997,6 +997,7 @@ test("async child approvals acknowledge the parent receipt while the child runs"
   createAgentFlowLifecycleRun(store, { id, workflow: parent });
   await executeAgentFlowCommandPipeline(store, id, parent, undefined, undefined, undefined, undefined, workflows);
   const server = await startAgentFlowRunInspectionApi({ cwd, port: 0, actionRuntime: { workflows } });
+  let shutdown: Promise<void> | undefined;
   try {
     const response = await fetch(server.url + "/api/run/actions", { method: "POST",
       headers: { "x-agent-flow-token": server.token, "x-agent-flow-run-id": id, "content-type": "application/json", prefer: "respond-async" },
@@ -1004,10 +1005,12 @@ test("async child approvals acknowledge the parent receipt while the child runs"
     expect(response.status).toBe(202);
     const { receiptId } = await response.json();
     expect(store.receipt(id, receiptId)?.status).toBe("running");
-    for (let i = 0; i < 100 && store.receipt(id, receiptId)?.status === "running"; i++) await Bun.sleep(20);
+    shutdown = server.close();
+    await shutdown;
     expect(store.receipt(id, receiptId)?.status).toBe("completed");
+    expect(store.getRun(snapshot().waiting!.childRunId!)?.currentStepId).toBe("save");
   } finally {
-    await server.close();
+    await (shutdown ?? server.close());
   }
 });
 

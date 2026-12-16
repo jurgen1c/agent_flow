@@ -108,8 +108,14 @@ export async function startAgentFlowRunInspectionApi(
     readOnly: options.readOnly,
     actionRuntime: options.actionRuntime
   };
+  const actions = new Set<Promise<void>>();
   const server = http.createServer((request, response) => {
-    void handleInspectionRequest(request, response, requestContext);
+    const pending = handleInspectionRequest(request, response, requestContext);
+    if (request.method === "POST") {
+      actions.add(pending);
+      const settled = () => actions.delete(pending);
+      void pending.then(settled, settled);
+    }
   });
   const listeningPort = await listenOnAvailablePort(server, host, port);
 
@@ -120,9 +126,13 @@ export async function startAgentFlowRunInspectionApi(
     url,
     uiUrl: `${url}/#token=${encodeURIComponent(token)}`,
     token,
-    close: () => new Promise((resolve, reject) => {
-      server.close((error) => error === undefined ? resolve() : reject(error));
-    })
+    async close() {
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => error === undefined ? resolve() : reject(error));
+      });
+      // A 202 ends the HTTP exchange before the executor releases its lease.
+      await Promise.allSettled(actions);
+    }
   };
 }
 

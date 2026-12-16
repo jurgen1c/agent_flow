@@ -422,6 +422,9 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
   var searchTimer;
   elements.filter.addEventListener("input", function () {
     clearTimeout(searchTimer);
+    state.listRequestId += 1;
+    state.listMessage = "Loading runs…";
+    renderRunList();
     searchTimer = setTimeout(function () { void loadRuns(null, true); }, 200);
   });
   ["all-runs", "review-runs"].forEach(function (id) {
@@ -580,7 +583,11 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
     try {
       var params = new URLSearchParams({ q: elements.filter.value.trim(), review: state.review ? "1" : "0" });
       var query = params.toString();
-      if (query !== state.listQuery) cursor = null;
+      if (query !== state.listQuery) {
+        cursor = null;
+        state.listMessage = "Loading runs…";
+        renderRunList();
+      }
       // Rebuild the loaded range on poll. Runs can enter or leave a filter
       // anywhere in the list, so publish only after all pages have arrived.
       var limit = query === state.listQuery ? state.listLimit : 50;
@@ -595,6 +602,7 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
         cursor = body.nextCursor;
       } while (cursor && runs.length < limit && body.runs.length);
       state.runs = runs;
+      state.listMessage = null;
       state.listQuery = query;
       state.listLimit = limit;
       state.nextCursor = cursor;
@@ -617,8 +625,9 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
         return;
       }
       setConnection("Load failed", "failed");
+      state.listMessage = "Could not load runs. Refresh to retry.";
+      renderRunList();
       if (railOnly) return;
-      renderRailState("Could not load runs.");
       renderError(error, function () { void loadRuns(); });
     }
   }
@@ -632,6 +641,7 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
   }
 
   function renderRunList() {
+    if (state.listMessage) return renderRailState(state.listMessage);
     var scroll = elements.runList.scrollTop;
     var focus = elements.runList.contains(document.activeElement) ? document.activeElement.dataset.runId : null;
     elements.runList.replaceChildren();
