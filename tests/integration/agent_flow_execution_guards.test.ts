@@ -4004,3 +4004,75 @@ for (const field of ["branches", "steps"]) test("normalized parallel review grap
   }));
   expect((await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers)).status).toBe("completed");
 });
+
+test("standalone provider factory honors the isolated binding", async () => {
+  const { loadAgentFlowProviderCatalog, createAgentFlowConfiguredProviderAdapter } = await import("../../src/runtime");
+  const program = file("isolated");
+  write(".agent-flow.yml", { version: 1, providers: { writer: { target: "model", kind: "frontier" } }, integrations: { writer: "wrap" } });
+  write("installer.yml", { version: 1, targets: { model: { driver: "codex-cli", kind: "frontier", model: "test", enabled: true } },
+    integration_targets: { wrap: { driver: "isolated", program } } });
+  fs.writeFileSync(program, '#!/bin/sh\ncat > "' + file("trace") + '"\necho \'{"outputs":{"plan.md":"isolated"}}\'\n', { mode: 0o700 });
+  const catalog = loadAgentFlowProviderCatalog({ cwd, configPath: file("installer.yml") });
+  const adapter = createAgentFlowConfiguredProviderAdapter(catalog.bindings.writer!, { env: { PATH: file("empty") } });
+  const request = { runId: id, stepId: "write", sessionId: "author", provider: "writer", resume: false,
+    prompt: { path: "draft.md", content: "Write", checksum: "test" }, inputs: [], outputs: ["plan.md"],
+    signal: new AbortController().signal };
+  adapter.preflight?.(request);
+  expect((await adapter(request)).outputs).toEqual({ "plan.md": "isolated" });
+  expect(JSON.parse(fs.readFileSync(file("trace"), "utf8")).model).toBe("test");
+});
+
+for (const phase of ["receipt", "finalization"]) test("receipt recovery after a local write error in " + phase, async () => {
+  const { AgentFlowRunStateError } = await import("../../src/runtime");
+  const program = `exec node -e '
+    const fs = require("node:fs");
+    const { mode, idempotencyKey } = JSON.parse(fs.readFileSync(0, "utf8"));
+    fs.appendFileSync("trace", mode + "\\n");
+    console.log(JSON.stringify({ id: "one", verified: true, idempotencyKey }));
+  '`;
+  expect((await delivery("message.md", "deny", program)).code).toBe(3);
+  const runtime = { config: { configPath: file("installer.yml") } };
+  await executeAgentFlowRunAction(store, id, { action: "provide_input", guard: snapshot().guard, answer: "hello" }, runtime);
+  const settle = store.settleExternalReceipt.bind(store);
+  const append = store.appendRunEvent.bind(store);
+  if (phase === "receipt") store.settleExternalReceipt = async () => { throw new Error("local I/O error"); };
+  else store.appendRunEvent = (runId, event) => {
+    if (event.type === "step.completed" && event.stepId === "send")
+      throw new AgentFlowRunStateError("write failed", "AGENT_FLOW_RUN_STATE_WRITE");
+    return append(runId, event);
+  };
+  const result = await executeAgentFlowRunAction(store, id, { action: "approve", guard: snapshot().guard }, runtime);
+  store.settleExternalReceipt = settle;
+  store.appendRunEvent = append;
+  expect(result.status).toBe("paused");
+  expect(store.getArtifact(id, "sent.json")).toBeNull();
+  expect(store.recentReceipts(id)[0]?.status).toBe(phase === "receipt" ? "running" : "completed");
+  expect((await executeAgentFlowRunAction(store, id, { action: "resume", guard: snapshot().guard }, runtime)).status).toBe("completed");
+  expect(store.getArtifact(id, "sent.json")).not.toBeNull();
+  expect(fs.readFileSync(file("trace"), "utf8")).toBe(phase === "receipt" ? "execute\nreconcile\n" : "execute\n");
+});
+
+test("parent inspector uses the child's fixture override only for the child", async () => {
+  const writeStep = (id: string, output: string) => ({ id, type: "session_request", session: "writer",
+    prompt: "prompt.md", inputs: [], context: { task: "write" }, outputs: [output] });
+  const sessions = { writer: { provider: "fixture" } };
+  const child = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([gate("a"), gate("b"), writeStep("draft", "x.md")],
+    { name: "child", sessions })));
+  const parent = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "call", type: "workflow", workflow: "child", inputs: {}, outputs: ["x.md"] }, writeStep("finish", "y.md")
+  ], { sessions })));
+  const workflows = createAgentFlowWorkflowRegistry().register(parent.name, parent).register(child.name, child);
+  for (const name of ["parent", "child"]) write(name + ".json", { steps: {
+    draft: { outputs: { "x.md": name } }, finish: { outputs: { "y.md": name } }
+  } });
+  fs.writeFileSync(file("prompt.md"), "Write.");
+  createAgentFlowLifecycleRun(store, { id, workflow: parent, context: { cliFixturePath: file("parent.json") } });
+  await executeAgentFlowCommandPipeline(store, id, parent, undefined, undefined, undefined, undefined, workflows);
+  const childId = snapshot().waiting!.childRunId!;
+  const direct = await cli("resume", childId, "--outcome", "approve", "--fixture", file("child.json"));
+  expect(direct.code, direct.output).toBe(3);
+  expect(store.getRun(childId)?.context.cliFixturePath).toBe(file("child.json"));
+  expect((await executeAgentFlowRunAction(store, id, { action: "approve", guard: snapshot().guard })).status).toBe("completed");
+  expect(store.readArtifact(id, "x.md").content.toString().trim()).toBe("child");
+  expect(store.readArtifact(id, "y.md").content.toString().trim()).toBe("parent");
+});

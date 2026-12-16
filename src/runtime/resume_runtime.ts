@@ -75,7 +75,34 @@ export function resolveResumeRuntime(
       stderr: `Stock Agent Flow CLI cannot execute direct MCP step ${String(directMcp.step.id)} in workflow ${directMcp.workflow.name}; use via: codex with a named Codex session or run through a host that registers MCP adapters.`
     };
   }
+  const fixtures = new Map<string, Exclude<ReturnType<typeof readRunFixture>, ResolutionError>>();
   if (fixture !== null) {
+    fixtures.set(runId, fixture);
+    const childArrays = new Map<string, Set<string>>();
+    // A child can be resumed directly with a different fixture and pause
+    // again. Validate those overrides before consuming a parent decision.
+    let current = run;
+    const visited = new Set<string>();
+    while (!visited.has(current.id)) {
+      visited.add(current.id);
+      const waiting = current.context.waiting;
+      if (!waiting || typeof waiting !== "object" || Array.isArray(waiting) ||
+        waiting.kind !== "workflow" || typeof waiting.childRunId !== "string") break;
+      const child = store.getRun(waiting.childRunId);
+      if (!child || child.parentRunId !== current.id || child.status !== "paused") break;
+      current = child;
+      if (typeof child.context.cliFixturePath !== "string") continue;
+      const override = readRunFixture(child.context.cliFixturePath, options.cwd);
+      if ("exitCode" in override) return override;
+      fixtures.set(child.id, override);
+      if (override.arrayOutputSteps.size) {
+        for (const name of reachableWorkflowRegistry(workflows, String(waiting.workflowName)).names()) {
+          const steps = childArrays.get(name) ?? new Set<string>();
+          for (const stepId of override.arrayOutputSteps) steps.add(stepId);
+          childArrays.set(name, steps);
+        }
+      }
+    }
     const sessionRequestSteps = workflows.names().flatMap((registryName) => {
       const registeredWorkflow = workflows.get(registryName)!;
       return collectSessionRequestSteps(registeredWorkflow.steps)
@@ -88,10 +115,11 @@ export function resolveResumeRuntime(
         stderr: `Run fixture step ID ${JSON.stringify(duplicateFixtureStep.stepId)} is used by multiple reachable workflows (${duplicateFixtureStep.workflows.join(", ")}); fixture-backed session step IDs must be unique across the reachable workflow registry.`
       };
     }
-    const unsupportedOutputStep = sessionRequestSteps.find(({ workflow: registeredWorkflow, step }) =>
-      fixture.arrayOutputSteps.has(String(step.id ?? "").trim())
-      && providerForSessionRequestStep(registeredWorkflow, step) === "fixture"
-    );
+    const unsupportedOutputStep = sessionRequestSteps.find(({ registryName, workflow: registeredWorkflow, step }) => {
+      const id = String(step.id ?? "").trim();
+      return (fixture.arrayOutputSteps.has(id) || childArrays.get(registryName)?.has(id))
+        && providerForSessionRequestStep(registeredWorkflow, step) === "fixture";
+    });
     if (unsupportedOutputStep !== undefined) {
       return {
         exitCode: 2,
@@ -114,11 +142,21 @@ export function resolveResumeRuntime(
   });
   const providers = createAgentFlowConfiguredProviderRegistry(catalog, { env: options.env });
   if (fixture !== null) {
-    providers.register("fixture", createAgentFlowFixtureSessionProvider(
-      fixture.responses,
-      fixture.outcomes,
-      fixture.disagreements, store
-    ));
+    const adapters = new Map(Array.from(fixtures, ([id, source]) => [id, createAgentFlowFixtureSessionProvider(
+      source.responses, source.outcomes, source.disagreements, store
+    )]));
+    providers.register("fixture", request => {
+      // Descendants started during this continuation inherit the nearest override.
+      let id: string | null | undefined = request.runId;
+      const visited = new Set<string>();
+      while (id && !visited.has(id)) {
+        const adapter = adapters.get(id);
+        if (adapter) return adapter(request);
+        visited.add(id);
+        id = store.getRun(id)?.parentRunId;
+      }
+      throw new Error("Cannot resolve fixture for run " + request.runId);
+    });
   }
   return { providers, workflows, persistedWorkflow, usesFixtureProvider };
 }

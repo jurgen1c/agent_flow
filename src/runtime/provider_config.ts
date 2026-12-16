@@ -40,6 +40,7 @@ export interface AgentFlowResolvedProviderBinding extends AgentFlowProviderAlias
   alias: string;
   target: string;
   config: AgentFlowConfiguredTarget;
+  isolation?: Targets[string];
   fingerprint: string;
 }
 
@@ -152,7 +153,8 @@ export function loadAgentFlowProviderCatalog(
         `Alias kind ${definition.kind} cannot resolve to ${config.kind} target ${JSON.stringify(targetName)}.`
       );
     }
-    if (integrations[alias]?.driver === "isolated" && config.driver !== "codex-cli" && config.driver !== "claude-code") {
+    const isolation = integrations[alias]?.driver === "isolated" ? integrations[alias] : undefined;
+    if (isolation && config.driver !== "codex-cli" && config.driver !== "claude-code") {
       throw configError(repoConfigPath, `integrations.${alias}`,
         "An isolated adapter requires a native codex-cli or claude-code provider target.");
     }
@@ -161,6 +163,7 @@ export function loadAgentFlowProviderCatalog(
       target: targetName,
       kind: definition.kind,
       config,
+      ...(isolation ? { isolation: Object.freeze(isolation) } : {}),
       fingerprint: fingerprintTarget(config, integrations[alias])
     });
   }
@@ -255,7 +258,7 @@ export function doctorAgentFlowProviderCatalog(
   const lines = Object.values(catalog.bindings)
     .sort((left, right) => left.alias.localeCompare(right.alias))
     .map((binding) => {
-      const target = catalog.integrations?.[binding.alias];
+      const target = binding.isolation ?? catalog.integrations?.[binding.alias];
       if (target?.driver === "isolated") {
         if (ready(target, env)) return `${binding.alias}: ready (isolated ${binding.config.driver})`;
         ok = false;

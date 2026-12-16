@@ -1340,10 +1340,11 @@ async function runAgentFlowCommandPipeline(
         }
         const receipt = operation && store.receipt(runId, operation.key);
         // A local storage failure must not strand a pending or confirmed effect.
-        const receiptConflict = stepType === "external_action" && error instanceof AgentFlowRunStateError &&
-          (error.code === "AGENT_FLOW_ARTIFACT_STALE" || error.code === "AGENT_FLOW_ARTIFACT_COLLISION" ||
-            (receipt && (error.code === "AGENT_FLOW_ARTIFACT_PATH" || error.code === "AGENT_FLOW_ARTIFACT_WRITE" ||
-              error.code === "AGENT_FLOW_CONCURRENT_MUTATION")));
+        const receiptConflict = stepType === "external_action" && (
+          (receipt && receipt.status !== "failed") ||
+          (error instanceof AgentFlowRunStateError &&
+            (error.code === "AGENT_FLOW_ARTIFACT_STALE" || error.code === "AGENT_FLOW_ARTIFACT_COLLISION"))
+        );
         const paused = error instanceof UncertainDelivery || receiptConflict ||
           ((stepType === "parallel" || stepType === "handoff") && failureThen(step) === "pause");
         const outcome = paused ? "pause" : "fail";

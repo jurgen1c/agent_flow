@@ -47,12 +47,11 @@ export function createAgentFlowConfiguredProviderRegistry(
   const registry = createAgentFlowSessionProviderRegistry();
   const apiKeys = new Map<string, string>();
   for (const binding of Object.values(catalog.bindings)) {
-    const target = catalog.integrations?.[binding.alias];
-    const adapter = target?.driver === "isolated"
-      ? isolatedAdapter(target, binding.config)
-      : createAgentFlowConfiguredProviderAdapter(binding, options);
-    if (target?.driver === "isolated") adapter.preflight = assertUtf8Inputs;
-    else if (binding.config.api_key_env) apiKeys.set(binding.alias, binding.config.api_key_env);
+    const target = binding.isolation ?? catalog.integrations?.[binding.alias];
+    const adapter = createAgentFlowConfiguredProviderAdapter(
+      target?.driver === "isolated" ? { ...binding, isolation: target } : binding, options
+    );
+    if (target?.driver !== "isolated" && binding.config.api_key_env) apiKeys.set(binding.alias, binding.config.api_key_env);
     registry.registerConfigured({
       name: binding.alias,
       kind: binding.kind,
@@ -100,6 +99,11 @@ export function createAgentFlowConfiguredProviderAdapter(
   binding: AgentFlowResolvedProviderBinding,
   options: CreateAgentFlowConfiguredProviderRegistryOptions = {}
 ): AgentFlowSessionProviderAdapter {
+  if (binding.isolation) {
+    const adapter = isolatedAdapter(binding.isolation, binding.config);
+    adapter.preflight = assertUtf8Inputs;
+    return adapter;
+  }
   const env = options.env ?? process.env;
   let adapter: AgentFlowSessionProviderAdapter;
   if (binding.config.driver === "openai-responses") {
