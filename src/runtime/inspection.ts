@@ -146,10 +146,10 @@ export function buildAgentFlowWorkflowGraph(workflow: AgentFlowWorkflow): AgentF
   const edges: AgentFlowWorkflowGraphEdge[] = [];
   const locatedSteps: LocatedStep[] = [];
 
-  collectStepList(workflow.steps, "steps", nodes, edges, locatedSteps);
+  const execution = executionReachability(workflow.steps);
+  collectStepList(workflow.steps, "steps", nodes, edges, locatedSteps, execution.reachable);
 
   const stepIds = new Set(locatedSteps.map(({ step }) => nonEmptyString(step.id)).filter(isString));
-  let execution: ReturnType<typeof executionReachability> | undefined;
   for (const { step, nextId } of locatedSteps) {
     const source = nonEmptyString(step.id);
     if (source === undefined) {
@@ -158,7 +158,6 @@ export function buildAgentFlowWorkflowGraph(workflow: AgentFlowWorkflow): AgentF
 
     const type = nonEmptyString(step.type);
     if (type === "loop") {
-      execution ??= executionReachability(workflow.steps);
       if (!loopCanCompleteNormally(step) || (execution.reachable.has(source) && !execution.completingLoops.has(source))) continue;
     }
     const targets = explicitTargets(step);
@@ -288,6 +287,7 @@ function collectStepList(
   nodes: AgentFlowWorkflowGraphNode[],
   edges: AgentFlowWorkflowGraphEdge[],
   locatedSteps: LocatedStep[],
+  reachable: ReadonlySet<string>,
   parent?: { id: string; label: string; kind?: string },
   indexOffset = 0
 ): void {
@@ -306,6 +306,16 @@ function collectStepList(
     }
 
     nodes.push({ id, type, path: stepPath, ...(stepLabel(step) === undefined ? {} : { label: stepLabel(step) }) });
+    // Direct entry bypasses the fork and join. The executor advances
+    // between these members like siblings in any other step list.
+    if (type === "parallel" && !reachable.has(id) && isReviewBoundary(step)) {
+      const members = reviewMembers(step);
+      if (members.some(member => reachable.has(String(member.id).trim()))) {
+        const field = step.steps ? "steps" : "branches";
+        collectStepList(members, stepPath + "." + field, nodes, edges, locatedSteps, reachable);
+        return;
+      }
+    }
     const nextId = ids.slice(index + 1).find(isString);
     locatedSteps.push({ step, path: stepPath, ...(nextId === undefined ? {} : { nextId }) });
     for (const field of ["body", "steps"] as const) {
@@ -314,7 +324,7 @@ function collectStepList(
           isReviewBoundary(step)) {
         nested.forEach((member, offset) => {
           const child = member as AgentFlowWorkflowStep;
-          collectStepList([child], stepPath + ".steps", nodes, edges, locatedSteps,
+          collectStepList([child], stepPath + ".steps", nodes, edges, locatedSteps, reachable,
             { id, label: String(child.reviewer), kind: "branch" }, offset);
         });
       } else if (Array.isArray(nested)) {
@@ -324,6 +334,7 @@ function collectStepList(
           nodes,
           edges,
           locatedSteps,
+          reachable,
           { id, label: type === "loop" ? `loop ${field}` : field }
         );
       }
@@ -345,6 +356,7 @@ function collectStepList(
             nodes,
             edges,
             locatedSteps,
+            reachable,
             { id, label: branchName, kind: "branch" },
             branchIndex
           );
@@ -362,6 +374,7 @@ function collectStepList(
               nodes,
               edges,
               locatedSteps,
+              reachable,
               { id: branchId, label: field }
             );
           }

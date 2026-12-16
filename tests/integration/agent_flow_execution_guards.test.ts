@@ -5552,3 +5552,41 @@ test("resolver fixture ownership follows the executing boundary, " + strategy + 
   });
   expect(duplicateFixtureSessionStep(entries)).toEqual(mode === "group" ? { stepId: "reviews", workflows: ["a", "b"] } : undefined);
 });
+
+for (const field of ["steps", "branches"]) for (const cycle of [false, true])
+test("direct review sequence preserves fallthrough and cycle limits, " + field + ", cycle=" + cycle, async () => {
+  const workflow = reviewCycle("cancel");
+  const members = workflow.steps[0]!.steps as typeof workflow.steps;
+  const resumable = { ...reviewer, resume: true };
+  workflow.sessions = { author, left: resumable, right: resumable };
+  workflow.steps = [
+    { id: "start", type: "command", command: "true", then: "left" },
+    { id: "reviews", type: "parallel", strategy: "fail_fast", [field]: members.map(member => ({
+      ...member, session: member.reviewer, ...(cycle && member.id === "right" ? { then: "left" } : {})
+    })) },
+    { id: "unreached", type: "result", status: "failed" }
+  ];
+  workflow.limits = { max_recovery_cycles: 3 };
+  workflow.collaboration = { enabled: true, max_review_cycles: 1, on_disagreement: { strategy: "fail" } };
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const approved = { status: "approved", findings: [] };
+  const simulation = simulateAgentFlowWorkflow(workflow, { artifacts: { "patch.md": "diff" }, steps: {
+    left: { outputs: { "left.json": approved } }, right: { outputs: { "right.json": approved } }
+  } });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  store.writeArtifact({ id: "patch", runId: id, path: "patch.md", kind: "fixture", contentType: "text/plain", content: "diff" });
+  const calls: string[] = [];
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", request => {
+    calls.push(request.stepId);
+    return { outputs: { [request.outputs[0]!]: JSON.stringify(approved) } };
+  });
+  const result = await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers);
+  expect(simulation.visitedSteps.map(step => step.id)).toEqual(["start", "left", "right"]);
+  expect(calls).toEqual(["left", "right"]);
+  expect(result.status).toBe(cycle ? "failed" : "completed");
+  expect(simulation.status).toBe(result.status);
+  const { edges } = buildAgentFlowWorkflowGraph(workflow);
+  expect(edges).toContainEqual({ from: "left", to: "right", kind: "next" });
+  expect(edges.some(edge => edge.kind === "join" || edge.kind === "branch")).toBe(false);
+  expect(edges.some(edge => edge.from === "right" && edge.to === "left")).toBe(cycle);
+});

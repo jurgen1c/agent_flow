@@ -361,19 +361,22 @@ function collectReviewCycleGraph(steps: AgentFlowWorkflowStep[]): {
     .filter(([, location]) => isReviewBoundary(location.steps[location.index]!))
     .map(([id]) => id);
   if (!reviewIds.length) return { graph: new Map<string, Set<string>>(), reviewIds };
-  const { graph } = executionGraph(steps, locations);
+  const { graph, reachable } = executionGraph(steps, locations);
   for (const [id, location] of locations) {
     const group = location.steps[location.index]!;
     const members = group.steps ?? group.branches;
     if (nonEmptyString(group.type) !== "parallel" || !Array.isArray(members) || !isReviewBoundary(group)) continue;
     const after = graph.get(id)!;
     const children = (members as AgentFlowWorkflowStep[]).flatMap(member => nonEmptyString(member.id) ?? []);
+    // A jump into a member runs that list sequentially. Only a visit to
+    // the container substitutes a concurrent fork and join for that list.
+    if (!reachable.has(id) && children.some(child => reachable.has(child))) continue;
     graph.set(id, new Set(children));
-    // Simulation-only branches may have their own routes. Keep these
-    // explicit edges without inserting fallthrough between peer reviewers.
     for (const member of members as AgentFlowWorkflowStep[]) {
       const child = nonEmptyString(member.id);
-      if (child) graph.set(child, new Set([...after, ...successRoutes(member).filter(target => locations.has(target))]));
+      if (!child) continue;
+      const routes = reachable.has(child) ? graph.get(child)! : successRoutes(member).filter(target => locations.has(target));
+      graph.set(child, new Set([...after, ...routes]));
     }
   }
   return { graph, reviewIds };
