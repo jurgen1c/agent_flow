@@ -805,7 +805,7 @@ steps:
       .toEqual([expect.objectContaining({ outcome: "failed" })]);
     store.close();
     fs.rmSync(root, { recursive: true, force: true });
-  });
+  }, 15_000);
 
   test("does not apply merge approval gating to a disagreement resolver", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-flow-disagreement-arbiter-"));

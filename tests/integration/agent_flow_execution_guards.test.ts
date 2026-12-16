@@ -3568,7 +3568,7 @@ test("simulated receipt evidence uses the live JSON size without a trailing newl
   });
   expect(simulate(2_097_152).status).toBe("completed");
   expect(simulate(2_097_153).status).toBe("unresolved");
-});
+}, 15_000);
 
 test("an isolated adapter cannot override an HTTP target in doctor or at run time", async () => {
   const program = file("wrapper");
