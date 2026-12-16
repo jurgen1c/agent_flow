@@ -505,7 +505,9 @@ export async function executeExternal(
   const controller = new AbortController();
   const stop = () => store.runLockInterruption() || store.getRun(runId)?.status !== "running";
   if (stop()) throw new Error("Executor stopped.");
-  const restartWorkspace = target.driver === "workspace" && existing?.status === "interrupted";
+  // Only local checks may restart after lease recovery. Remote effects must reconcile.
+  const restartWorkspace = target.driver === "workspace" &&
+    (existing?.status === "interrupted" || existing?.status === "uncertain") ? existing.status : undefined;
   let dispatched = !!existing && !restartWorkspace;
   const beforeDispatch = () => {
     if (

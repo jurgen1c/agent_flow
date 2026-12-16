@@ -1328,7 +1328,7 @@ test("a parallel provider error honors a group pause and publishes only the succ
   expect(store.getArtifact(id, "right.json")).not.toBeNull();
 });
 
-for (const stage of ["apply", "verify", "untracked", "oversized", "encoding", "large_diff", "unsafe_success", "unsafe_failure", "pause"]) test("workspace check settles the receipt at " + stage, async () => {
+for (const stage of ["apply", "verify", "untracked", "oversized", "encoding", "large_diff", "unsafe_success", "unsafe_failure", "pause", "abandoned"]) test("workspace check settles the receipt at " + stage, async () => {
   const { execFileSync } = await import("node:child_process");
   const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
   git("init", "-q");
@@ -1342,7 +1342,7 @@ for (const stage of ["apply", "verify", "untracked", "oversized", "encoding", "l
     git("config", "status.showUntrackedFiles", "no");
     fs.writeFileSync(file("check"), '#!/bin/sh\ncat >/dev/null\n' + (stage === "untracked" ? 'touch untracked\n' : '') + '\nprintf \'{"passed":true,"sha":"%s"}\\n\' "$(git rev-parse HEAD)"\n');
   }
-  if (stage === "pause") {
+  if (stage === "pause" || stage === "abandoned") {
     fs.writeFileSync(file("check"), `#!/usr/bin/env node
 const fs = require("node:fs");
 const req = JSON.parse(fs.readFileSync(0, "utf8"));
@@ -1375,12 +1375,24 @@ console.log(JSON.stringify({passed:${stage === "unsafe_success"},sha,diagnostic:
   await executeAgentFlowRunAction(store, id, { action: "provide_input", answer, guard: snapshot().guard }, runtime);
   try {
     const pending = executeAgentFlowRunAction(store, id, { action: "approve", guard: snapshot().guard }, runtime);
-    if (stage === "pause") {
+    if (stage === "pause" || stage === "abandoned") {
+      // Simulate a lost executor after the dispatch claim and before receipt settlement.
+      if (stage === "abandoned") store.settleExternalReceipt = async () => {};
       for (let n = 0; n < 200 && !fs.existsSync(file("checking")); n++) await Bun.sleep(10);
       expect(fs.existsSync(file("checking"))).toBe(true);
       await executeAgentFlowRunAction(store, id, { action: "pause", guard: snapshot().guard }, runtime);
       expect((await pending).status).toBe("paused");
       expect(store.getArtifact(id, "checked.json")).toBeNull();
+      if (stage === "abandoned") {
+        expect(store.recentReceipts(id)[0]?.status).toBe("running");
+        store.acquireRunLock(id, "run", { ttlMs: 60_000 });
+        store.close();
+        store = await openAgentFlowRunState({ cwd });
+        const lock = store.acquireRunLock(id, "run", { ttlMs: 60_000 });
+        store.recoverInterruptedRun(lock);
+        store.releaseRunLock(lock);
+        expect(store.recentReceipts(id)[0]?.status).toBe("uncertain");
+      }
       const resumed = await executeAgentFlowRunAction(store, id, { action: "resume", guard: snapshot().guard }, runtime);
       expect(resumed.status).toBe("completed");
       expect(store.recentReceipts(id)).toHaveLength(1);
@@ -3241,5 +3253,29 @@ test("lease recovery settles a resumed child after promotion without repeating i
   expect(store.listRuns()).toHaveLength(2);
   expect(store.listSteps(id)).toHaveLength(1);
   expect(store.readArtifact(id, "x.md").content.toString()).toBe("ready");
+  expect(fs.readFileSync(file("trace"), "utf8")).toBe("once\n");
+});
+
+test("unsafe loop classifications pause and recheck the same iteration on resume", async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "repeat", type: "loop", max_iterations: 1, until: 'artifacts.failure_classification.kind == "flake"',
+      body: [{ id: "work", type: "command", command: "echo once >> trace" }] }, done
+  ], { style: "recovery_pipeline" })));
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  const classify = (kind: string) => store.writeArtifact({
+    id: "classification", runId: id, path: "failure-classification.json", kind: "fixture",
+    contentType: "application/json", overwrite: true,
+    content: JSON.stringify({ kind, confidence: "low", summary: "Triage", recommended_owner: "user",
+      safe_to_retry: false, requires_user: true })
+  });
+  const resume = () => executeAgentFlowRunAction(store, id, { action: "resume", guard: snapshot().guard });
+  classify("unknown");
+  expect((await executeAgentFlowCommandPipeline(store, id, workflow)).status).toBe("paused");
+  expect(store.listFailures(id)[0]?.classification).toBe("failure_classification_unknown");
+  classify("invalid");
+  expect((await resume()).status).toBe("paused");
+  expect(store.listFailures(id).map(f => f.classification)).toContain("failure_classification_invalid");
+  classify("flake");
+  expect((await resume()).status).toBe("completed");
   expect(fs.readFileSync(file("trace"), "utf8")).toBe("once\n");
 });

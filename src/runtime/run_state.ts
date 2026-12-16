@@ -1261,14 +1261,14 @@ export class AgentFlowRunStateStore {
     }
   }
 
-  claimExternalReceipt(runId: string, id: string, action: string, restartWorkspace = false): void {
+  claimExternalReceipt(runId: string, id: string, action: string, restartWorkspace?: "interrupted" | "uncertain"): void {
     // Serialize the dispatch decision with cancellation and lease takeover.
     this.withRunStateTransaction(runId, () => {
       const active = this.requireExternalReceiptOwner(runId);
       if (active.status !== "running") throw new AgentFlowRunStateError("External dispatch interrupted.");
       if (restartWorkspace) {
-        if (this.receipt(runId, id)?.status !== "interrupted")
-          throw new AgentFlowRunStateError("Workspace receipt is no longer interrupted.");
+        if (this.receipt(runId, id)?.status !== restartWorkspace)
+          throw new AgentFlowRunStateError("Workspace receipt changed before restart.");
         this.database.run("UPDATE action_receipts SET status='running',updated_at=? WHERE run_id=? AND id=?",
           [currentTimestamp(this.now), runId, id]);
       } else {

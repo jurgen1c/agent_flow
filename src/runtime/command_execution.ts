@@ -2220,7 +2220,21 @@ async function advanceLoop(
   try {
     done = wakeAt === undefined && (step.until === undefined ? last : evaluateAgentFlowCondition(store, runId, String(step.until)));
   } catch (error) {
-    return fail(redactAgentFlowSensitiveText(error instanceof Error ? error.message : String(error)), false);
+    const message = redactAgentFlowSensitiveText(error instanceof Error ? error.message : String(error));
+    if (!(error instanceof AgentFlowFailureClassificationError)) return fail(message, false);
+    return store.withRunFinalizationTransaction(runId, () => {
+      // Leave the active frame intact so resume rechecks until without replaying the body.
+      checkpointExecutionRouting(store, runId, budget, stepId);
+      persistAgentFlowFailurePayload(store, {
+        id: `loop:${safeId(stepId)}:evaluation-${store.lastEventSequence(runId)}`,
+        runId, stepId, stepType: "loop", attempt, summary: message,
+        classification: error.code === "AGENT_FLOW_FAILURE_CLASSIFICATION_UNKNOWN"
+          ? "failure_classification_unknown" : "failure_classification_invalid",
+        retryable: false, outcome: "pause", indexPayload: { attempt, iteration, message, outcome: "pause" }
+      });
+      return { result: finishFailure(store, runId, completed, stepId, { exitCode: null, message, timedOut: false },
+        "paused", budget.terminalEffects) };
+    });
   }
   if (done) {
     const output = { attempt, iteration, termination: step.until === undefined ? "count" : "condition_met" };
