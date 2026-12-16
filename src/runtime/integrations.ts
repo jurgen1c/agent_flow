@@ -64,6 +64,40 @@ export function calendarInstant(value: string | undefined) {
   return time;
 }
 
+// Compare the approved decimal with the decimal sent on the wire, allowing
+// equivalent spellings (e.g. 0.10 and 1e-1) without rounding either one.
+function decimalValue(token: string): string {
+  const [mantissa, exponent] = token.toLowerCase().split("e");
+  const [whole, fraction = ""] = mantissa.replace("-", "").split(".");
+  const digits = (whole + fraction).replace(/^0+/, "");
+  if (!digits) return token.startsWith("-") ? "-0" : "0";
+  let end = digits.length;
+  while (digits[end - 1] === "0") end--;
+  const significant = digits.slice(0, end);
+  const power = Number(exponent ?? 0) - fraction.length + (digits.length - significant.length);
+  return (token.startsWith("-") ? "-" : "") + significant + "e" + power;
+}
+
+function checkJiraFieldTokens(source: string): void {
+  // JSON.parse has already checked the grammar. Inspect the original keys
+  // and numbers before duplicate keys and rounded values can be hidden.
+  const objects: Set<string>[] = [];
+  for (const [token, string, colon] of source.matchAll(/("(?:[^"\\]|\\.)*")\s*(:)?|[{}]|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g)) {
+    if (token === "{") objects.push(new Set());
+    else if (token === "}") objects.pop();
+    else if (colon) {
+      const key = JSON.parse(string);
+      const keys = objects.at(-1)!;
+      if (keys.has(key)) throw new Error("Jira fields cannot contain duplicate keys.");
+      keys.add(key);
+    } else if (!string) {
+      const value = Number(token);
+      if (!Number.isFinite(value) || decimalValue(token) !== decimalValue(String(value)))
+        throw new Error("Jira field number would change during serialization.");
+    }
+  }
+}
+
 export function validateDeliverySettings(target: Target): void {
   const { driver, settings } = target;
   if (driver === "calendar") {
@@ -84,6 +118,9 @@ export function validateDeliverySettings(target: Target): void {
     let fields: unknown;
     try { fields = JSON.parse(settings.fields); } catch { throw new Error("Invalid Jira fields JSON."); }
     if (!record(fields)) throw new Error("Jira fields must be a JSON object.");
+    checkJiraFieldTokens(settings.fields);
+    if (["project", "issuetype", "summary", "description"].some(key => Object.hasOwn(fields, key)))
+      throw new Error("Jira fields cannot override project, issuetype, summary or description.");
     if (!isSafeIntegrationJson(fields, settings.fields)) throw new Error("Sensitive Jira fields are not allowed.");
   }
   validateReconciliation(target);

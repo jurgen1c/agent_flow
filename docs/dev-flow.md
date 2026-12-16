@@ -82,7 +82,7 @@ and MCP steps, child workflows, transforms and notification rules.
 
 | Driver | Installer settings and evidence |
 |---|---|
-| `jira.create` | Set the HTTPS Jira API base as `endpoint`. Set `project`, issue type ID `type`, `summary` and optional `fields` as a JSON string. The intake becomes the description. Incomplete create metadata blocks creation. |
+| `jira.create` | Set the HTTPS Jira API base as `endpoint`. Set `project`, issue type ID `type`, `summary` and optional `fields` as a JSON string. Use unique keys and numbers that survive JSON serialization. Keep `project`, `issuetype`, `summary` and `description` out of `fields` because the adapter sets them. The intake becomes the description. Incomplete create metadata blocks creation. |
 | `jira.update`, `jira.comment` | Set `endpoint` and `issue`. The first replaces the description. The second adds a comment. |
 | `github.pr` | Set `repository`, `head`, `base` and `title`. Supply the published SHA in a JSON receipt. The second artifact supplies the PR body. |
 | `github.merge` | Supply the PR receipt and set `repository`, `base` and merge `method`. A separate `staging_consent` must precede the merge gate. Wait for independent reviews and successful CI. |

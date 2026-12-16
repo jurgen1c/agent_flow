@@ -728,7 +728,7 @@ async function runLifecycleCommand(
       };
     }
 
-    const runId = args[0];
+    const runId = args[0].trim();
     if (command === "status") {
       const run = requireRun(store, runId);
       return { exitCode: 0, stdout: renderRunStatus(run) };

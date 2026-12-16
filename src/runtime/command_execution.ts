@@ -242,6 +242,7 @@ export async function executeAgentFlowCommandPipeline(
   beforeSuccessfulFinalization?: (resultStatus?: string) => void
 ): Promise<AgentFlowCommandPipelineResult> {
   return store.withRunLock(runId, "run", (lock) => {
+    runId = lock.runId;
     // Check enclosing timers before a plain resume callback can mark the run
     // pending. The callback checks the inspector guard before identity checks.
     const current = (beforeRecovery || prepareExecution) ? store.getRun(runId) : null;
@@ -281,6 +282,7 @@ export async function resumeAgentFlowCommandPipeline(
   beforeSuccessfulFinalization?: (resultStatus?: string) => void
 ): Promise<AgentFlowCommandPipelineResult> {
   return store.withRunLock(runId, "resume", (lock) => {
+    runId = lock.runId;
     prepareResume?.();
     let run = assertPersistedWorkflowIdentity(store, runId, workflow);
     assertAncestorLoopDeadlines(store, run);

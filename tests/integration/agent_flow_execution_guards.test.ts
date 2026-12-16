@@ -235,6 +235,8 @@ test("plain resume restores an installer override to reconcile without resending
   expect((await cli("resume", id, ...config, "--answer", "hello")).code).toBe(3);
   expect((await cli("resume", id, "--outcome", "approve", ...config)).code).toBe(3);
   const original = JSON.parse(fs.readFileSync(file("trace"), "utf8")).idempotencyKey;
+  expect(store.externalDispatchCount(" check ", " send ")).toBe(1);
+  expect(store.recentReceipts(" check ")).toEqual(store.recentReceipts(id));
   fs.mkdirSync(receiptPath());
   expect((await cli("resume", id, ...config)).code).toBe(3);
   expect(store.recentReceipts(id)[0]?.status).toBe("uncertain");
@@ -246,7 +248,7 @@ test("plain resume restores an installer override to reconcile without resending
     expect(store.getArtifact(id, "sent.json")).toBeNull();
   }
   fs.writeFileSync(file("proof"), original);
-  const result = await cli("resume", id, ...config);
+  const result = await cli("resume", " check ", ...config);
   expect(result.code, result.output).toBe(0);
   const requests = fs.readFileSync(file("trace"), "utf8").trim().split("\n").map(line => JSON.parse(line));
   expect(requests.map(r => r.mode)).toEqual(["execute", "reconcile", "reconcile", "reconcile"]);
@@ -453,6 +455,9 @@ for (const target of ["continue", "ignore"]) test("parallel rejection via " + ta
     outputs: { [request.outputs[0]!]: JSON.stringify({ status: "approved", findings: [] }) }
   }));
   expect((await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers)).status).toBe("paused");
+  expect(store.completedReviewCycles(" check ", " reviews ")).toBe(1);
+  expect(store.consumedAttempts(" check ")).toEqual(store.consumedAttempts(id));
+  expect(store.completedStepIds(" check ")).toEqual(["reviews"]);
   const result = await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "reject", reason: "Revise" },
     { sessionProviders: providers });
   expect(result.snapshot.waiting).toMatchObject({ kind: "disagreement", stepId: "reviews" });

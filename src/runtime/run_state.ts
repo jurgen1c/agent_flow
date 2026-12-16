@@ -937,6 +937,8 @@ export class AgentFlowRunStateStore {
 
   completedReviewCycles(runId: string, stepId: string): number {
     this.assertOpen();
+    runId = requiredString(runId, "Run ID");
+    stepId = requiredString(stepId, "Step ID");
     return this.database.get<{ count: number }>(
       `SELECT COUNT(*) AS count FROM run_steps WHERE run_id = ? AND step_id = ? AND status = 'completed'
        AND (json_extract(input_json, '$.type') IN ('review', 'parallel')
@@ -946,6 +948,8 @@ export class AgentFlowRunStateStore {
 
   externalDispatchCount(runId: string, stepId: string): number {
     this.assertOpen();
+    runId = requiredString(runId, "Run ID");
+    stepId = requiredString(stepId, "Step ID");
     return this.database.get<{ count: number }>(
       `SELECT COUNT(*) AS count FROM action_receipts
        WHERE run_id = ? AND action = ? AND id GLOB 'external:*'`, [runId, stepId]
@@ -954,6 +958,7 @@ export class AgentFlowRunStateStore {
 
   consumedAttempts(runId: string): Record<string, number> {
     this.assertOpen();
+    runId = requiredString(runId, "Run ID");
     return Object.fromEntries(this.database.all<{ step_id: string; attempt: number }>(
       `SELECT step_id, MAX(attempt) AS attempt FROM (
         SELECT step_id, attempt FROM run_steps WHERE run_id = ?
@@ -969,6 +974,7 @@ export class AgentFlowRunStateStore {
 
   completedStepIds(runId: string): string[] {
     this.assertOpen();
+    runId = requiredString(runId, "Run ID");
     return this.database.all<{ step_id: string }>(
       `SELECT step_id FROM events WHERE run_id = ? AND type = 'step.completed'
        AND step_id IS NOT NULL AND json_type(payload_json, '$.parentStepId') IS NULL ORDER BY sequence`, [runId]
@@ -977,6 +983,7 @@ export class AgentFlowRunStateStore {
 
   childRunIds(parentId: string): string[] {
     this.assertOpen();
+    parentId = requiredString(parentId, "Run ID");
     return this.database.all<{ id: string }>(
       "SELECT id FROM runs WHERE parent_run_id = ? ORDER BY id", [parentId]
     ).map(({ id }) => id);
@@ -984,6 +991,7 @@ export class AgentFlowRunStateStore {
 
   latestPromotedChildren(runId: string): string[] {
     this.assertOpen();
+    runId = requiredString(runId, "Run ID");
     // SQLite returns the other columns from the row with the unique maximum sequence.
     return this.database.all<{ child: string }>(
       `SELECT trim(json_extract(payload_json, '$.childRunId')) AS child, MAX(sequence)
@@ -1040,6 +1048,7 @@ export class AgentFlowRunStateStore {
 
   lastEventSequence(runId: string): number {
     this.assertOpen();
+    runId = requiredString(runId, "Run ID");
     return this.database.get<{ sequence: number }>(
       "SELECT sequence FROM events WHERE run_id = ? ORDER BY sequence DESC LIMIT 1", [runId]
     )?.sequence ?? 0;
@@ -1047,6 +1056,7 @@ export class AgentFlowRunStateStore {
 
   latestStepStatuses(runId: string): { stepId: string; attempt: number; status: AgentFlowStepStatus }[] {
     this.assertOpen();
+    runId = requiredString(runId, "Run ID");
     return this.database.all(
       "SELECT step_id AS stepId, MAX(attempt) AS attempt, status FROM run_steps WHERE run_id = ? GROUP BY step_id", [runId]
     );
@@ -1217,11 +1227,13 @@ export class AgentFlowRunStateStore {
   }
 
   receipt(runId: string, id: string) {
+    runId = requiredString(runId, "Run ID");
     return this.database.get<{ status: string; result: string | null }>(
       "SELECT status, result FROM action_receipts WHERE run_id=? AND id=?", [runId, id]);
   }
 
   recentReceipts(runId: string) {
+    runId = requiredString(runId, "Run ID");
     return this.database.all<{ id: string; action: string; status: string; updated_at: string }>(
       "SELECT id, action, status, updated_at FROM action_receipts WHERE run_id=? ORDER BY updated_at DESC LIMIT 20", [runId]);
   }
@@ -1241,6 +1253,7 @@ export class AgentFlowRunStateStore {
   async settleExternalReceipt(
     runId: string, id: string, status: "completed" | "uncertain" | "failed" | "interrupted", result?: string
   ): Promise<void> {
+    runId = requiredString(runId, "Run ID");
     // Only retry the local transaction, never the dispatched effect.
     for (let attempt = 1; ; attempt++) {
       const interruption = this.runLockInterruption();
@@ -1262,6 +1275,7 @@ export class AgentFlowRunStateStore {
   }
 
   claimExternalReceipt(runId: string, id: string, action: string, restartWorkspace?: "interrupted" | "uncertain" | "running"): void {
+    runId = requiredString(runId, "Run ID");
     // Serialize the dispatch decision with cancellation and lease takeover.
     this.withRunStateTransaction(runId, () => {
       const active = this.requireExternalReceiptOwner(runId);
@@ -1278,11 +1292,13 @@ export class AgentFlowRunStateStore {
   }
 
   beginReceipt(runId: string, id: string, action: string, executorRunId?: string) {
+    runId = requiredString(runId, "Run ID");
     this.database.run("INSERT INTO action_receipts(run_id,id,action,status,updated_at,result) VALUES (?,?,?,'running',?,?)",
       [runId, id, action, currentTimestamp(this.now), executorRunId ? `executor:${executorRunId}` : null]);
   }
 
   finishReceipt(runId: string, id: string, status: "completed" | "failed" | "uncertain" | "interrupted", result?: string) {
+    runId = requiredString(runId, "Run ID");
     // A pause is durably acknowledged at the transition. Only the owning
     // inspector request may correct it if required finalization then fails.
     const correctPause = status === "failed" && this.actionRequest?.runId === runId
@@ -2326,6 +2342,7 @@ export class AgentFlowRunStateStore {
 
   fixtureInvocationCounts(runId: string) {
     this.assertOpen();
+    runId = requiredString(runId, "Run ID");
     return this.database.all<{ stepId: string; kind: string; count: number }>(
       `SELECT step_id AS stepId, json_extract(payload_json, '$.kind') AS kind, COUNT(*) AS count
        FROM events WHERE run_id = ? AND type = 'fixture.invoked' AND step_id IS NOT NULL
@@ -2447,6 +2464,7 @@ export class AgentFlowRunStateStore {
 
   runningStepProviders(runId: string): Map<string, string> {
     this.assertOpen();
+    runId = requiredString(runId, "Run ID");
     const rows = this.database.all<{ step_id: string; provider: string }>(
       `SELECT step_id, provider FROM sessions WHERE run_id = ? AND step_id IS NOT NULL AND status = 'running'
        AND json_extract(state_json, '$.providerResponded') IS NOT 1

@@ -454,6 +454,20 @@ test("HTTP confirmations stop reading oversized streams", async () => {
   expect(mail.count()).toBe(1);
 });
 
+test("Jira custom fields preserve numeric values and unique nested keys", async () => {
+  const settings = { project: "EX", type: "1", summary: "task" };
+  const configure = (fields: string) => integrationTargets({ jira: { driver: "jira.create", token_env: "TOKEN",
+    endpoint: "https://example.invalid", settings: { ...settings, fields } } });
+  expect(() => configure('{"a":[0.1,1.00,2.5e-2,{"id":"9007199254740993"}],"b":{"id":3}}')).not.toThrow();
+  for (const fields of ['{"a":9007199254740993}', '{"a":[0.10000000000000001]}', '{"a":1e-400}', '{"a":1e400}',
+    '{"a":1,"a":2}', '{"a":[{"id":"first","\\u0069d":"second"}]}', '{"summary":"overridden"}']) {
+    expect(() => configure(fields), fields).toThrow();
+    const jira = mock("jira.create", { ...settings, fields }, []);
+    await expect(jira.send()).rejects.toThrow();
+    expect(jira.requests).toHaveLength(0);
+  }
+});
+
 test("Jira rejects sensitive nested settings before rendering the proposal", () => {
   const configure = (fields: object) => integrationTargets({ jira: { driver: "jira.create", token_env: "TOKEN",
     endpoint: "https://example.invalid", settings: { project: "EX", type: "1", summary: "task", fields: JSON.stringify(fields) } } });
