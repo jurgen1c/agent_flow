@@ -160,6 +160,8 @@ import {
   manualGateOutcomeTarget,
   canReplaceReviewOutput,
   collectAgentFlowReviewCyclePathReviewIds,
+  advancesBoundedReviewCycle,
+  recordReviewPathVisit,
   workflowReviewCycleStepIds,
   disagreementEpisodeLimit,
   defaultAgentFlowDisagreementOutputPath,
@@ -952,6 +954,7 @@ async function runAgentFlowCommandPipeline(
         // checkpoint. A settled checkpoint already includes this visit.
         if ((routingBudget.disagreementRounds.get(stepId) ?? 0) > 0) {
           routingBudget.visits.set(stepId, (routingBudget.visits.get(stepId) ?? 0) + 1);
+          recordReviewPathVisit(routingBudget, stepId);
         }
         routingBudget.disagreementRounds.set(stepId, 0);
         routingBudget.attempts.set(stepId, Math.max(
@@ -1107,6 +1110,7 @@ async function runAgentFlowCommandPipeline(
     pendingExecutionCursor = false;
     if ((!resumedVisit && recoveredRetryAttemptIndex === undefined) || !routingBudget.visits.get(stepId)) {
       routingBudget.visits.set(stepId, (routingBudget.visits.get(stepId) ?? 0) + 1);
+      recordReviewPathVisit(routingBudget, stepId);
       checkpointExecutionRouting(store, runId, routingBudget, stepId);
     }
     if (stepType === "loop") {
@@ -2376,6 +2380,7 @@ interface SuccessfulRoutingBudget {
   maxReviewCycles?: number;
   stepAttemptLimits: Map<string, number>;
   reviewCyclePathReviewIds: Map<string, Set<string>>;
+  reviewVisitOrder: Set<string>;
   reviewCycleStepIds: Set<string>;
   visits: Map<string, number>;
   recoveryCycles: Map<string, number>;
@@ -2395,6 +2400,7 @@ interface SerializedSuccessfulRoutingBudget {
   maxRecoveryCycles?: number;
   maxReviewCycles?: number;
   stepAttemptLimits: Record<string, number>;
+  reviewVisitOrder?: string[];
   visits: Record<string, number>;
   recoveryCycles: Record<string, number>;
   recoveryInvocations: Record<string, number>;
@@ -2843,8 +2849,10 @@ function completeReviewDisagreementResolution(
   const settled = {
     disagreementRounds: new Map(routingBudget.disagreementRounds).set(stepId, 0),
     attempts: new Map(routingBudget.attempts).set(stepId, attempt),
-    visits: new Map(routingBudget.visits).set(stepId, (routingBudget.visits.get(stepId) ?? 0) + 1)
+    visits: new Map(routingBudget.visits).set(stepId, (routingBudget.visits.get(stepId) ?? 0) + 1),
+    reviewVisitOrder: new Set(routingBudget.reviewVisitOrder)
   };
+  recordReviewPathVisit({ ...routingBudget, ...settled }, stepId);
   store.withRunFinalizationTransaction(runId, () => {
     checkDeadline();
     publishReviewDisagreementDecision(
@@ -3660,6 +3668,7 @@ function persistWaitingStepResume(
       };
     }
     routingBudget.visits.set(waiting.stepId, (routingBudget.visits.get(waiting.stepId) ?? 0) + 1);
+    recordReviewPathVisit(routingBudget, waiting.stepId);
     // A human resolution bypasses normal step entry. If its outgoing route
     // pauses, resume from the committed choice instead of asking again.
     checkpointExecutionRouting(store, runId, routingBudget, waiting.stepId, waiting.attempt - 1);
@@ -3906,6 +3915,7 @@ function serializeRoutingBudget(budget: SuccessfulRoutingBudget): SerializedSucc
     ...(budget.maxRecoveryCycles === undefined ? {} : { maxRecoveryCycles: budget.maxRecoveryCycles }),
     ...(budget.maxReviewCycles === undefined ? {} : { maxReviewCycles: budget.maxReviewCycles }),
     stepAttemptLimits: Object.fromEntries([...budget.stepAttemptLimits].sort(([left], [right]) => left.localeCompare(right))),
+    ...(budget.reviewVisitOrder.size ? { reviewVisitOrder: [...budget.reviewVisitOrder] } : {}),
     visits: Object.fromEntries([...budget.visits].sort(([left], [right]) => left.localeCompare(right))),
     recoveryCycles: Object.fromEntries([...budget.recoveryCycles].sort(([left], [right]) => left.localeCompare(right))),
     recoveryInvocations: Object.fromEntries([...budget.recoveryInvocations].sort(([left], [right]) => left.localeCompare(right))),
@@ -4208,6 +4218,7 @@ function deserializeRoutingBudget(
     stepAttemptLimits: configured.stepAttemptLimits,
     reviewCyclePathReviewIds: configured.reviewCyclePathReviewIds,
     reviewCycleStepIds: configured.reviewCycleStepIds,
+    reviewVisitOrder: new Set(serialized.reviewVisitOrder),
     visits: new Map(Object.entries(serialized.visits)),
     recoveryCycles: new Map(Object.entries(serialized.recoveryCycles)),
     recoveryInvocations: new Map(Object.entries(serialized.recoveryInvocations)),
@@ -4366,8 +4377,13 @@ function parseSerializedRoutingBudget(value: AgentFlowYamlMapping): SerializedSu
       : parseMap("disagreementRounds", (entry) => Number.isSafeInteger(entry) && (entry as number) >= 0),
     attempts: parseMap("attempts", (entry) => Number.isSafeInteger(entry) && (entry as number) >= 0)
   };
+  const order = value.reviewVisitOrder;
+  if (order !== undefined && (!Array.isArray(order) || !order.every(entry => typeof entry === "string"))) {
+    throw new AgentFlowRunStateError("Invalid persisted review visit order.", "AGENT_FLOW_RESUME_STATE");
+  }
   return {
     ...parsed,
+    ...(order === undefined ? {} : { reviewVisitOrder: order }),
     ...(Number.isSafeInteger(value.maxRecoveryCycles) && (value.maxRecoveryCycles as number) > 0
       ? { maxRecoveryCycles: value.maxRecoveryCycles as number }
       : {}),
@@ -7572,7 +7588,7 @@ function successfulTransitionFailure(
     }, budget, "max_step_attempts");
   }
   const staysWithinBoundedReviewCycle = budget.maxReviewCycles !== undefined
-    && advancesBoundedReviewCycle(stepId, target, budget);
+    && advancesBoundedReviewCycle(stepId, target, budget, budget.visits);
   if (staysWithinBoundedReviewCycle) return undefined;
   if ((budget.visits.get(target) ?? 0) === 0) return undefined;
   if (budget.maxRecoveryCycles === undefined) {
@@ -7590,19 +7606,6 @@ function successfulTransitionFailure(
     timedOut: false,
     message: `Step ${stepId} exceeded limits.max_recovery_cycles ${budget.maxRecoveryCycles} while routing to ${target}.`
   }, budget, "max_recovery_cycles");
-}
-
-function advancesBoundedReviewCycle(
-  stepId: string,
-  target: string,
-  budget: SuccessfulRoutingBudget
-): boolean {
-  const sourceReviewIds = budget.reviewCyclePathReviewIds.get(stepId);
-  const targetReviewIds = budget.reviewCyclePathReviewIds.get(target);
-  if (sourceReviewIds === undefined || targetReviewIds === undefined) return false;
-  return [...sourceReviewIds].some((reviewId) => targetReviewIds.has(reviewId)
-    && (target === reviewId
-      || (budget.visits.get(target) ?? 0) < (budget.visits.get(reviewId) ?? 0)));
 }
 
 function recoveryInvocationBudgetFailure(
@@ -7725,6 +7728,7 @@ function createSuccessfulRoutingBudget(
     stepAttemptLimits,
     reviewCyclePathReviewIds,
     reviewCycleStepIds,
+    reviewVisitOrder: new Set(),
     visits: new Map(),
     recoveryCycles: new Map(),
     recoveryInvocations: new Map(),

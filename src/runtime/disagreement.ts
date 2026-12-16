@@ -262,6 +262,36 @@ export function collectAgentFlowReviewCyclePathReviewIds(
   return reviewIdsByPathStep;
 }
 
+interface ReviewPathState {
+  reviewCyclePathReviewIds: Map<string, Set<string>>;
+  reviewVisitOrder: Set<string>;
+}
+
+// Keep only the last visit to each step in a review cycle. Equal counters
+// cannot distinguish preparation before review from a detour after review.
+export function recordReviewPathVisit(state: ReviewPathState, id: string): void {
+  if (!state.reviewCyclePathReviewIds.has(id)) return;
+  state.reviewVisitOrder.delete(id);
+  state.reviewVisitOrder.add(id);
+}
+
+export function advancesBoundedReviewCycle(
+  source: string, target: string, state: ReviewPathState, visits: Map<string, number>
+): boolean {
+  const from = state.reviewCyclePathReviewIds.get(source);
+  const to = state.reviewCyclePathReviewIds.get(target);
+  if (!from || !to) return false;
+  if (from.has(target) && to.has(target)) return true;
+  let advanced: boolean | undefined;
+  for (const step of state.reviewVisitOrder) {
+    if (step === target) advanced = false;
+    else if (from.has(step) && to.has(step)) advanced = true;
+  }
+  // Older checkpoints persisted counters without visit order.
+  return advanced ?? [...from].some(review => to.has(review) &&
+    (visits.get(target) ?? 0) < (visits.get(review) ?? 0));
+}
+
 export function manualGateOutcomeTarget(step: AgentFlowWorkflowStep, outcome: string): string | undefined {
   if (outcome === "approve") return normalizedTarget(step.on_approve);
   if (outcome === "reject") return normalizedTarget(step.on_reject) ?? "cancel";

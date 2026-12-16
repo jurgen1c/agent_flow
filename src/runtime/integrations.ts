@@ -361,11 +361,11 @@ export function bindIntegrations(
   runtimes.set(registry, { targets, env, apiKeys });
 }
 
-function feedsDeployment(
-  routes: ReturnType<typeof executionReachability>, producer: AgentFlowWorkflowStep, deployment: AgentFlowWorkflowStep
+function feedsAction(
+  routes: ReturnType<typeof executionReachability>, producer: AgentFlowWorkflowStep, action: AgentFlowWorkflowStep
 ) {
   const source = stepRef(producer.id);
-  return routes.reachable.has(source) && reachableFrom(source, routes.graph).has(stepRef(deployment.id));
+  return routes.reachable.has(source) && reachableFrom(source, routes.graph).has(stepRef(action.id));
 }
 
 function matchesDeploymentVerifier(verifier: Target | undefined, deployment: Target) {
@@ -402,7 +402,7 @@ export function checkBoundaries(
           const paths = routes ??= executionReachability(workflow.steps);
           if (paths.reachable.has(stepRef(step.id))) {
             const producers = steps.filter(s => stepRef(s.type) === "external_action" && Array.isArray(step.artifacts) &&
-              s.output === step.artifacts[0] && feedsDeployment(paths, s, step));
+              s.output === step.artifacts[0] && feedsAction(paths, s, step));
             if (!producers.length || !producers.every(s => matchesDeploymentVerifier(runtime.targets[String(s.integration)], t)))
               throw new Error("Deployment requires a configured environment verifier receipt.");
           }
@@ -492,12 +492,14 @@ function proposal(
       const producers = workflow.steps.filter(s => stepRef(s.type) === "external_action" && s.output === path);
       const producer = producers.find(s => stepRef(s.id) === artifact.producerStepId);
       const workspace = (s: AgentFlowWorkflowStep) => runtime.targets[String(s.integration)]?.driver === "workspace";
-      if ((target.driver === "github.deploy" || producers.some(workspace)) &&
+      let routes: ReturnType<typeof executionReachability> | undefined;
+      const upstream = (s: AgentFlowWorkflowStep) => feedsAction(routes ??= executionReachability(workflow.steps), s, step);
+      if ((target.driver === "github.deploy" || producers.some(s => workspace(s) && upstream(s))) &&
           (!producer || artifact.kind !== "action_receipt" || artifact.id !== "receipt:" + stepRef(producer.id)))
         throw new Error("Expected the original verification receipt.");
       if (target.driver === "github.deploy" && (!producer ||
           !matchesDeploymentVerifier(runtime.targets[String(producer.integration)], target) ||
-          !feedsDeployment(executionReachability(workflow.steps), producer, step)))
+          !upstream(producer)))
         throw new Error("Expected a receipt from the configured environment verifier for this deployment.");
       publication = target.driver === "program" && !!producer && workspace(producer);
     }

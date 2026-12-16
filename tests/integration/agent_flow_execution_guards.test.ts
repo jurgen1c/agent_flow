@@ -5236,3 +5236,56 @@ test("missing shared review evidence fails before allocating reviewer attempts",
   expect(sim.visitedSteps.map(step => step.id)).toEqual(["reviews"]);
   expect(sim.missingArtifacts).toEqual([{ stepId: "reviews", artifact: "patch.md", kind: "input" }]);
 });
+
+test("bounded reviews revisit preparation once per completed round", async () => {
+  const workflow = reviewCycle("prepare");
+  workflow.collaboration!.max_review_cycles = 2;
+  workflow.steps = [
+    { id: "prepare", type: "command", command: "echo prepare >> trace" },
+    workflow.steps[0]!,
+    { ...gate("decide"), options: ["approve", "reject"], on_approve: "complete", on_reject: "prepare" }
+  ];
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const review = { status: "approved", findings: [] };
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  store.writeArtifact({ id: "patch", runId: id, path: "patch.md", kind: "fixture", content: "diff", contentType: "text/plain" });
+  const sessionProviders = createAgentFlowSessionProviderRegistry().register("fixture", request => ({
+    outputs: { [request.outputs[0]!]: JSON.stringify(review) }
+  }));
+  await executeAgentFlowCommandPipeline(store, id, workflow, undefined, sessionProviders);
+  const choose = (action: "approve" | "reject") => executeAgentFlowRunAction(store, id,
+    { guard: snapshot().guard, action }, { sessionProviders });
+  expect((await choose("reject")).snapshot.waiting?.stepId).toBe("decide");
+  expect((await choose("approve")).status).toBe("completed");
+  expect(fs.readFileSync(file("trace"), "utf8")).toBe("prepare\nprepare\n");
+  const sim = simulateAgentFlowWorkflow(workflow, { artifacts: { "patch.md": "diff" }, steps: {
+    left: { outputs: { "left.json": review } }, right: { outputs: { "right.json": review } },
+    decide: { choice: ["reject", "approve"] }
+  } });
+  expect(sim.status).toBe("completed");
+  expect(sim.visitedSteps.filter(step => step.id === "prepare")).toHaveLength(2);
+});
+
+for (const connected of [false, true]) test("workspace checks apply only to downstream programs, connected=" + connected, () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "choose", type: "condition", if: "inputs.patch == true", then: "check", else: "ask" },
+    { id: "check", type: "approval", reviewer: "human", on_approve: "verify", artifacts: ["change.diff"] },
+    { id: "verify", type: "external_action", approval: "check", integration: "verify", artifacts: ["change.diff"],
+      output: "report.json", then: connected ? "confirm" : "complete" },
+    { id: "ask", type: "input_request", question: "Report?", save_as: "report.json", overwrite: true },
+    { id: "confirm", type: "approval", reviewer: "human", on_approve: "send", artifacts: ["report.json"] },
+    { id: "send", type: "external_action", approval: "confirm", integration: "post", artifacts: ["report.json"] }
+  ], { inputs: { patch: { type: "boolean" } } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const providers = createAgentFlowSessionProviderRegistry();
+  const targets: Targets = { post: { driver: "program", program: process.execPath, settings: {} },
+    verify: { driver: "workspace", program: process.execPath, settings: { base_sha: "a".repeat(40), message: "check" } } };
+  bindIntegrations(providers, targets, {}, new Map());
+  checkBoundaries(workflow, providers, integrationPin(targets));
+  createAgentFlowLifecycleRun(store, { id, workflow, inputs: { patch: false } });
+  store.writeArtifact({ runId: id, id: "answer", stepId: "ask", path: "report.json", kind: "input",
+    contentType: "application/json", content: "{}" });
+  const proposal = () => describeAction(store, id, workflow, workflow.steps[4]!, providers);
+  if (connected) expect(proposal).toThrow(/original verification receipt/);
+  else expect(proposal()).toContain("send");
+});

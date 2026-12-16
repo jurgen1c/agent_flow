@@ -74,6 +74,8 @@ import {
   reviewMembers,
   manualGateOutcomeTarget,
   collectAgentFlowReviewCyclePathReviewIds,
+  advancesBoundedReviewCycle,
+  recordReviewPathVisit,
   workflowReviewCycleStepIds,
   disagreementEpisodeLimit,
   defaultAgentFlowDisagreementOutputPath,
@@ -190,6 +192,7 @@ interface SimulationState {
   maxRecoveryCycles?: number;
   maxReviewCycles?: number;
   reviewCyclePathReviewIds: Map<string, Set<string>>;
+  reviewVisitOrder: Set<string>;
   reviewCycleStepIds: Set<string>;
   disagreementEpisodes: Map<string, number>;
   disagreementFixturePositions: Map<string, number>;
@@ -328,6 +331,7 @@ export function simulateAgentFlowWorkflow(
     unresolvedBranches: [],
     terminalStates: [],
     missingInputs: requiredWorkflowInputs(workflow).filter((name) => !Object.hasOwn(fixture.inputs ?? {}, name)),
+    reviewVisitOrder: new Set(),
     visits: new Map(),
     providerInvocations: new Map(),
     routingVisits: new Map(),
@@ -586,6 +590,7 @@ function* runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoo
   const visit = priorVisits;
   state.visits.set(id, visit + 1);
   state.routingVisits.set(id, (state.routingVisits.get(id) ?? 0) + 1);
+  recordReviewPathVisit(state, id);
   const sessionStep = ["challenge", "consult", "review", "session_request"].includes(type)
     || (type === "approval" && nonEmptyString(step.reviewer) !== "human");
   // Session fixtures are consumed only when preflight permits a provider call.
@@ -1096,6 +1101,7 @@ function publishSimulationReviewDecision(
   }
   state.visits.set(stepId, (state.visits.get(stepId) ?? 0) + 1);
   state.routingVisits.set(stepId, (state.routingVisits.get(stepId) ?? 0) + 1);
+  recordReviewPathVisit(state, stepId);
   for (const output of declaredOutputArtifacts(step)) {
     markArtifactProduced(state, output, stepId, {
       status: decision,
@@ -3001,7 +3007,7 @@ function checkTargetBudget(control: Extract<SequenceControl, { kind: "target" }>
   }
   const staysWithinBoundedReviewCycle = state.maxReviewCycles !== undefined
     && control.reviewCycleSource !== undefined
-    && advancesSimulatedReviewCycle(control.reviewCycleSource, control.target, state);
+    && advancesBoundedReviewCycle(control.reviewCycleSource, control.target, state, state.routingVisits);
   if (staysWithinBoundedReviewCycle) {
     return { ...control, budgetChecked: true };
   }
@@ -3022,15 +3028,6 @@ function checkTargetBudget(control: Extract<SequenceControl, { kind: "target" }>
   const status = simulationRecoveryLimitStatus(state);
   state.terminalStates.push({ stepId: control.target, status });
   return { kind: "terminal", status };
-}
-
-function advancesSimulatedReviewCycle(stepId: string, target: string, state: SimulationState): boolean {
-  const sourceReviewIds = state.reviewCyclePathReviewIds.get(stepId);
-  const targetReviewIds = state.reviewCyclePathReviewIds.get(target);
-  if (sourceReviewIds === undefined || targetReviewIds === undefined) return false;
-  return [...sourceReviewIds].some((reviewId) => targetReviewIds.has(reviewId)
-    && (target === reviewId
-      || (state.routingVisits.get(target) ?? 0) < (state.routingVisits.get(reviewId) ?? 0)));
 }
 
 function simulationRecoveryLimitStatus(state: SimulationState): "failed" | "paused" {
