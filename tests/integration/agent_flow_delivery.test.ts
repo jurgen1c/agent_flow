@@ -298,6 +298,14 @@ test("invalid pinned delivery settings are rejected before running live", () => 
     settings: { project: "EX", type: "1", summary: "title", fields: "not-json" } } })).toThrow();
 });
 
+test("integration endpoints must be strings before pinning", () => {
+  const configure = (endpoint: unknown) => integrationTargets({
+    chat: { driver: "slack", token_env: "KEY", endpoint, settings: { channel: "team" } }
+  }, { send: "chat" });
+  expect(() => configure("https://example.invalid")).not.toThrow();
+  expect(() => configure(["https://example.invalid"])).toThrow();
+});
+
 test("rejects literal credentials, insecure endpoints and inline repository executables", () => {
   expect(() => integrationTargets({ bad: { driver: "program", program: "/opt/check", settings: { environment: "prod" } } })).toThrow();
   expect(() => integrationTargets({ bad: { driver: "gmail", token: "secret" } })).toThrow();

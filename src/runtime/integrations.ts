@@ -127,6 +127,7 @@ export function integrationTargets(global: unknown = {}, repo: unknown = {}, ali
     if (!isSafeIntegrationJson(settings, JSON.stringify(settings)))
       throw new Error("Sensitive integration settings are not allowed.");
     if (target.endpoint !== undefined) {
+      if (typeof target.endpoint !== "string") throw new Error("Expected HTTPS integration base URL.");
       const url = new URL(target.endpoint);
       if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash)
         throw new Error("Expected HTTPS integration base URL.");

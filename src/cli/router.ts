@@ -777,7 +777,7 @@ async function runLifecycleCommand(
         ? { outcome: resumeArgs.responseValue, reason: resumeArgs.reason }
         : resumeArgs.responseKind === "answer"
           ? { answer: parseCliAnswer(resumeArgs.responseValue) }
-          : { resetSession: resumeArgs.responseValue };
+          : resumeArgs.responseKind === "resume" ? undefined : { resetSession: resumeArgs.responseValue };
       const resolved = resolveResumeRuntime(run, { ...options, ...resumeArgs }, store);
       if ("exitCode" in resolved) return resolved;
       const { providers, workflows, persistedWorkflow, usesFixtureProvider } = resolved;
@@ -787,7 +787,8 @@ async function runLifecycleCommand(
           terminalNotifications.push(notification.message);
         }
       });
-      const execution = resumeArgs.responseKind === "resume"
+      const interrupted = run.status === "running" || (run.status === "pending" && run.currentStepId !== null);
+      const execution = response === undefined && !interrupted
         ? await executeAgentFlowRunAction(store, runId, {
             action: "resume", guard: buildAgentFlowRunActionSnapshot(store, runId).guard
           }, { sessionProviders: providers, workflows, notifications })

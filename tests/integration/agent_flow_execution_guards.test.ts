@@ -3663,3 +3663,37 @@ test("serial reviewers awaiting atomic publication are excluded from active prov
   expect(observed).toEqual(["first", "second"]);
   expect(store.getArtifact(id, "left.json")).not.toBeNull();
 });
+
+test("plain resume recovers an abandoned delivery lease and rejects an active executor", async () => {
+  const program = `exec node -e '
+    const fs = require("node:fs");
+    const {mode, idempotencyKey} = JSON.parse(fs.readFileSync(0, "utf8"));
+    fs.appendFileSync("trace", mode + "\\n");
+    console.log(JSON.stringify({ id: "one", verified: true, idempotencyKey }));
+  '`;
+  const configPath = file("installer.yml");
+  expect((await delivery("message.md", "deny", program)).code).toBe(3);
+  expect((await cli("resume", id, "--config", configPath, "--answer", "hello")).code).toBe(3);
+  // Lose the executor between the remote effect and the local receipt commit.
+  store.settleExternalReceipt = async () => {
+    const lost = Object.assign(new Error("interrupted"), { code: "AGENT_FLOW_RUN_LOCK_LOST" });
+    store.runLockInterruption = () => { throw lost; };
+    throw lost;
+  };
+  await expect(executeAgentFlowRunAction(store, id, { action: "approve", guard: snapshot().guard },
+    { config: { configPath } })).rejects.toThrow("interrupted");
+  expect(store.getRun(id)?.status).toBe("running");
+  expect(store.recentReceipts(id)[0]?.status).toBe("running");
+  store.acquireRunLock(id, "run", { ttlMs: 60_000 });
+  const resume = () => cli("resume", id, "--config", configPath);
+  const blocked = await resume();
+  expect(blocked.output).toContain("locked");
+  expect(fs.readFileSync(file("trace"), "utf8")).toBe("execute\n");
+  store.close();
+  store = await openAgentFlowRunState({ cwd });
+  const recovered = await resume();
+  expect(recovered.code, recovered.output).toBe(0);
+  expect(fs.readFileSync(file("trace"), "utf8")).toBe("execute\nreconcile\n");
+  expect(store.recentReceipts(id)[0]?.status).toBe("completed");
+  expect(store.getArtifact(id, "sent.json")).not.toBeNull();
+});

@@ -271,7 +271,7 @@ export async function resumeAgentFlowCommandPipeline(
   store: AgentFlowRunStateStore,
   runId: string,
   workflow: AgentFlowWorkflow,
-  response: AgentFlowPipelineResumeInput,
+  response: AgentFlowPipelineResumeInput | undefined,
   transforms: AgentFlowArtifactTransformRegistry = createAgentFlowArtifactTransformRegistry(),
   sessionProviders: AgentFlowSessionProviderRegistry = createAgentFlowSessionProviderRegistry(),
   mcpCalls: AgentFlowMcpCallRegistry = createAgentFlowMcpCallRegistry(),
@@ -287,6 +287,11 @@ export async function resumeAgentFlowCommandPipeline(
     ({ run, workflow, workflows } = pinnedWorkflowRegistry(store, run, workflow, workflows, sessionProviders));
     assertOrPersistConfiguredProviderBindings(store, run, workflow, sessionProviders, workflows);
     const recoveredExecution = recoverInterruptedExecution(store, lock);
+    // A response-free resume is only for reclaiming an interrupted executor.
+    // Never start a fresh run or answer an interaction if the state changed.
+    if (!response && !recoveredExecution) {
+      throw new AgentFlowRunStateError("No interrupted execution to resume.", "AGENT_FLOW_RUN_TRANSITION");
+    }
     const effectiveResponse = recoveredExecution === undefined ? response : undefined;
     const finalization = beforeSuccessfulFinalization
       ?? linkedParentWorkflowPromotion(store, run, workflow);
