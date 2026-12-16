@@ -2080,8 +2080,12 @@ test("operator-paused parent resumes the existing child within its one attempt",
     { action: "provide_input", answer: "yes", guard: snapshot().guard }, { workflows })).status).toBe("completed");
 });
 
-test("operator-paused parent still bounds a direct child resume without a waiting record", async () => {
+for (const status of ["paused", "pending"] as const)
+test("interrupted parent bounds a direct child resume without a waiting record, status=" + status, async () => {
   const { workflows, childId } = await interruptParent();
+  if (status === "pending") {
+    store.transitionRunWithEvent(id, { status, allowedFrom: ["paused"], event: { type: "run.resume" } });
+  }
   const { waiting: _waiting, ...context } = store.getRun(id)!.context;
   store.updateRun(id, { context });
   store.upsertStep({ runId: id, stepId: "timer", attempt: 1, status: "running",
@@ -4090,7 +4094,7 @@ for (const phase of ["receipt", "finalization"]) test("receipt recovery after a 
   expect(fs.readFileSync(file("trace"), "utf8")).toBe(phase === "receipt" ? "execute\nreconcile\n" : "execute\n");
 });
 
-for (const interrupted of [false, true, "running"]) test("parent restores the child fixture override, interrupted=" + interrupted, async () => {
+for (const interrupted of [false, true, "running", "paused"]) test("parent restores the child fixture override, interrupted=" + interrupted, async () => {
   const writeStep = (id: string, output: string) => ({ id, type: "session_request", session: "writer",
     prompt: "prompt.md", inputs: [], context: { task: "write" }, outputs: [output] });
   const sessions = { writer: { provider: "fixture" } };
@@ -4116,11 +4120,15 @@ for (const interrupted of [false, true, "running"]) test("parent restores the ch
     store.updateRun(id, { context, currentStepId: "call" });
     store.upsertStep({ runId: id, stepId: "call", attempt: 1, status: "paused", output: { childRunId: childId } });
     expect(store.getRun(childId)?.context.waiting).toBeUndefined();
-    if (interrupted === "running") {
+    if (interrupted === "running" || interrupted === "paused") {
       store.acquireRunLock(childId, "run", { ttlMs: 60_000 });
       store.transitionRunWithEvent(childId, { status: "running", allowedFrom: ["paused"], event: { type: "run.resume" } });
       store.updateRun(childId, { currentStepId: "draft" });
       store.upsertStep({ runId: childId, stepId: "draft", attempt: 1, status: "running" });
+      store.claimSession({ runId: childId, id: "writer", stepId: "draft", status: "running", provider: "fixture" });
+      if (interrupted === "paused") {
+        store.transitionRunWithEvent(childId, { status: "paused", allowedFrom: ["running"], event: { type: "run.pause" } });
+      }
       store.close();
       store = await openAgentFlowRunState({ cwd });
     }
@@ -4834,4 +4842,15 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) test("inspector CLI drains 
     if (child.exitCode === null) child.kill("SIGKILL");
     await child.exited;
   }
+});
+
+for (const then of ["pause", "back", undefined]) test("duration-only loop cannot create a cycle via " + then, () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "start", type: "command", command: "true" },
+    { id: "poll", type: "loop", max_duration_seconds: 1, then, body: [{ id: "tick", type: "command", command: "true" }] },
+    { id: "back", type: "command", command: "true", then: "start" }
+  ])));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  workflow.steps[1]!.body = [{ id: "tick", type: "command", command: "true", then: "back" }];
+  expect(validateAgentFlowWorkflow(workflow).errors.map(error => error.code)).toContain("workflow.control_flow.cycle.unbounded");
 });

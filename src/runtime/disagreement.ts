@@ -360,7 +360,11 @@ export function executionReachability(steps: AgentFlowWorkflowStep[]) {
 
 export function stepControlRoutes(step: AgentFlowWorkflowStep, locations: { has(id: string): boolean }) {
   const type = nonEmptyString(step.type);
-  if (type === "result") return { targets: [], canAdvance: false };
+  // Duration-only loops may exit through explicit body jumps, never via
+  // the header's success route or its implicit sibling.
+  if (type === "result" || (type === "loop" && !loopCanCompleteNormally(step))) {
+    return { targets: [], canAdvance: false };
+  }
   const targets = successRoutes(step);
   // Successful pauses advance on resume. Recovery pauses retry this step.
   const resumesAtSibling = !locations.has("pause") && targets.some(target => nonEmptyString(target) === "pause");

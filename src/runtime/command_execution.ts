@@ -7776,7 +7776,8 @@ export function assertAncestorLoopDeadlines(store: AgentFlowRunStateStore, run: 
       if (!source?.stepId) throw new AgentFlowRunStateError("Invalid recovery workflow link.", "AGENT_FLOW_RESUME_STATE");
       stepId = source.stepId;
       if (typeof child.context.recoveryDeadline === "number") deadline = Math.min(deadline, child.context.recoveryDeadline);
-    } else if (!stepId && parent.status === "paused" && parent.currentStepId && !waiting) {
+    } else if (!stepId && (parent.status === "paused" || parent.status === "pending") &&
+        parent.currentStepId && !waiting) {
       const interrupted = interruptedWorkflowChild(store, parent.id, parent.currentStepId);
       if (interrupted?.childRunId === child.id) stepId = parent.currentStepId;
     }
@@ -9987,6 +9988,9 @@ async function restartPlainPausedNestedWorkflow(
     mcpCalls,
     notifications,
     workflows,
+    undefined,
+    // Make a paused child's interrupted workers eligible for stale-lease
+    // recovery before the executor tries to claim their sessions again.
     () => {
       store.withRunStateTransaction(childRunId, () => {
         prepareResume?.();
@@ -10007,7 +10011,6 @@ async function restartPlainPausedNestedWorkflow(
         });
       });
     },
-    undefined,
     beforeSuccessfulFinalization
   );
 }
