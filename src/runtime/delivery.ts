@@ -375,14 +375,18 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
   }
   if (driver === "github.pr") {
     const head = key("head");
-    if ((await github(prefix + "/commits/" + encodeURIComponent(head))).sha !== sha) throw new Error("Branch moved.");
+    const parts = head.split("/");
+    if (parts.some(part => !part || part === "." || part === "..")) throw new Error("Invalid head branch.");
+    const branch = await github(prefix + "/git/ref/heads/" + parts.map(encodeURIComponent).join("/"));
+    if (branch.ref !== "refs/heads/" + head || branch.object?.type !== "commit" || branch.object.sha !== sha)
+      throw new Error("Branch moved.");
     const pr = await github(prefix + "/pulls", {
       head,
       base: key("base"),
       title: key("title"),
       body: d.inputs[1]?.text
     });
-    if (pr.head.sha !== sha) throw new Error("PR head changed.");
+    if (pr.head.ref !== head || pr.head.sha !== sha) throw new Error("PR head changed.");
     return { id: String(pullRequestNumber(pr.number)), url: required(pr.html_url), sha, base: revision(pr.base.sha), repository: repo };
   }
   if (driver === "github.merge") {

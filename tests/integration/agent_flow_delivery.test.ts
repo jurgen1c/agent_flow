@@ -457,3 +457,25 @@ test("blank Jira text never claims an action or requests metadata", async () => 
     }
   }
 });
+
+test("GitHub PR checks the exact branch reference and verifies the resulting head", async () => {
+  const head = "feature/my-change";
+  const branch = { ref: "refs/heads/" + head, object: { type: "commit", sha } };
+  const pr = { number: 17, html_url: "https://example.invalid/pr", head: { ref: head, sha }, base: { sha: base } };
+  const adapter = (ref: object, response = pr) => mock("github.pr", { repository, head, base: "main", title: "Change" },
+    [ref, response], JSON.stringify({ sha }));
+  for (const ref of [{ sha }, { ...branch, ref: "refs/tags/" + head },
+    { ...branch, object: { type: "tag", sha } }, { ...branch, object: { type: "commit", sha: base } }]) {
+    const github = adapter(ref);
+    await expect(github.send()).rejects.toThrow();
+    expect(github.count()).toBe(0);
+    expect(github.requests[0]?.url).toEndWith("/git/ref/heads/feature/my-change");
+  }
+  const github = adapter(branch);
+  expect(await github.send()).toMatchObject({ id: "17", sha, repository });
+  expect(github.count()).toBe(1);
+  expect(github.requests[1]?.body).toMatchObject({ head });
+  const moved = adapter(branch, { ...pr, head: { ref: head, sha: base } });
+  await expect(moved.send()).rejects.toThrow("PR head changed");
+  expect(moved.count()).toBe(1);
+});

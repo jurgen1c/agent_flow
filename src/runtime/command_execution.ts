@@ -784,6 +784,7 @@ async function runAgentFlowCommandPipeline(
   let currentSteps = workflow.steps;
   let stepIndex = 0;
   let pausedRouteStepId: string | undefined;
+  let resumeFailedRoute = recoveredExecution?.interruptedRecoveryCursor === true;
   let recoveredCompletedCursorPayload: AgentFlowRunStateValue | undefined;
   let pendingExecutionCursor = recoveredExecution?.pendingExecutionCursor === true;
   let pendingRetryAttemptIndex = recoveredExecution?.pendingRetryAttemptIndex;
@@ -833,10 +834,18 @@ async function runAgentFlowCommandPipeline(
           recoveredCompletedCursorPayload = recoveredExecution?.completedCursorPayload;
           // A guard can pause a new visit before its execution checkpoint is written.
           const priorAttempts = executionCheckpointCompletedAttempts(existing.context.executionCheckpoint, cursorStepId);
-          if (recoveredExecution === undefined && latest?.status === "completed"
-              && priorAttempts !== undefined && latest.attempt > priorAttempts
-              && priorOutput?.resultStatus !== "blocked") {
-            recoveredCompletedCursorPayload = latest.output;
+          if (recoveredExecution === undefined && latest && priorAttempts !== undefined && latest.attempt > priorAttempts) {
+            const step = cursor.steps[cursor.index]!;
+            if (latest.status === "completed") {
+              const retryConsult = priorOutput?.resultStatus === "blocked" && normalizedTarget(step.type) === "consult"
+                && recoveredConsultWasBlocked(store, runId, mapping(latest.output));
+              if (!retryConsult) recoveredCompletedCursorPayload = latest.output;
+            } else if (latest.status === "failed" && failureContinues(step)) {
+              // A later routing-limit pause does not undo the durable continuation
+              // decision on this attempt. Retry the transition, not the command.
+              resumeFailedRoute = store.listFailures(runId).some(failure =>
+                failure.stepId === cursorStepId && failure.attempt === latest.attempt && failure.outcome === "continue");
+            }
           }
         }
       }
@@ -941,7 +950,7 @@ async function runAgentFlowCommandPipeline(
     stepIndex = routed.nextIndex;
   }
 
-  if (recoveredExecution?.interruptedRecoveryCursor === true) {
+  if (resumeFailedRoute) {
     const step = currentSteps[stepIndex]!;
     const stepId = requiredStepId(step);
     const recoveryRoute = await routeAfterFailedStep(

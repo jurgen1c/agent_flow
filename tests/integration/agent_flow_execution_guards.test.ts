@@ -3499,3 +3499,56 @@ test("an isolated adapter cannot override an HTTP target in doctor or at run tim
   expect(run.output).toMatch(/isolated.*native/i);
   expect(store.getRun(id)).toBeNull();
 });
+
+test("a paused fallthrough never repeats the allowed failure it consumed", async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "loop", type: "loop", max_iterations: 2, body: [
+      { id: "first", type: "command", command: "echo once >> trace; exit 1", on_failure: { then: "continue", allowed: true } },
+      { id: "second", type: "command", command: "true" }
+    ] }, done
+  ], { style: "recovery_pipeline", limits: { max_step_attempts: { second: 1 } } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  expect((await executeAgentFlowCommandPipeline(store, id, workflow)).status).toBe("paused");
+  expect(store.listFailures(id).at(-1)?.classification).toBe("routing_limit");
+  for (let n = 0; n < 2; n++) {
+    expect((await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "resume" })).status).toBe("paused");
+    expect(fs.readFileSync(file("trace"), "utf8")).toBe("once\nonce\n");
+    expect(store.latestStepRecoveryState(id, "first")?.attempt).toBe(2);
+  }
+});
+
+test("retried blocking consultation does not replay a later completed command", async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "consult", type: "consult", from: "author", to: "designer", question: "Does this patch handle empty and failure states?", blocking: true,
+      artifacts: ["patch.md"], output: "advice.json" },
+    { id: "work", type: "command", command: "echo once >> trace" }, done
+  ], { style: "collaborative", collaboration: { enabled: true }, sessions: {
+    author, designer: { provider: "fixture", role: "designer", authority: { can_block: true } }
+  } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  store.writeArtifact({ id: "patch", runId: id, path: "patch.md", kind: "fixture", contentType: "text/plain", content: "diff" });
+  let requests = 0;
+  const sessionProviders = createAgentFlowSessionProviderRegistry().register("fixture", () => {
+    const blocking = ++requests === 1;
+    return { outputs: { "advice.json": JSON.stringify({
+      status: blocking ? "blocked" : "advice", blocking, summary: "Check", recommendations: []
+    }) } };
+  });
+  expect(await executeAgentFlowCommandPipeline(store, id, workflow, undefined, sessionProviders)).toMatchObject({ resultStatus: "blocked" });
+  const append = store.appendRunEvent.bind(store);
+  store.appendRunEvent = (run, event) => {
+    append(run, event);
+    if (event.type === "step.completed" && event.stepId === "work") {
+      store.appendRunEvent = append;
+      store.transitionRunWithEvent(run, { status: "paused", allowedFrom: ["running"], event: { type: "run.paused" } });
+    }
+  };
+  const resume = () => executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "resume" }, { sessionProviders });
+  expect((await resume()).status).toBe("paused");
+  expect(store.latestStepRecoveryState(id, "work")?.status).toBe("completed");
+  expect((await resume()).status).toBe("completed");
+  expect(requests).toBe(2);
+  expect(fs.readFileSync(file("trace"), "utf8")).toBe("once\n");
+});
