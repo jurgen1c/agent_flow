@@ -44,7 +44,7 @@ async function workspace(d: Delivery) {
   const git = (cwd: string, ...args: string[]) => new Promise<Buffer>((resolve, reject) => {
     const child = spawn("git", ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", ...args], {
       cwd, signal: d.signal, timeout: 30000, stdio: ["ignore", "pipe", "ignore"],
-      env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null" }
+      env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null", GIT_NO_REPLACE_OBJECTS: "1" }
     });
     const chunks: Buffer[] = [];
     let bytes = 0;
@@ -67,6 +67,9 @@ async function workspace(d: Delivery) {
   });
   const tree = path.join(dir, "checkout");
   await git(d.root, "worktree", "add", "--detach", tree, base);
+  // Worktree add peels tag objects. Require the exact approved commit.
+  if ((await git(tree, "rev-parse", "HEAD")).toString("ascii").trim() !== base)
+    throw new WorkspaceVerificationFailure("Workspace base is not the approved commit.", { stage: "base", tree, base });
   const patch = path.join(dir, "change.patch");
   fs.writeFileSync(patch, d.inputs[0]!.text, { flag: "wx" });
   try {
@@ -95,7 +98,10 @@ async function workspace(d: Delivery) {
     "-m",
     required(d.target.settings.message)
   );
-  const sha = revision((await git(tree, "rev-parse", "HEAD")).toString("ascii").trim());
+  const [head, parent] = (await git(tree, "rev-parse", "HEAD", "HEAD^")).toString("ascii").trim().split("\n");
+  const sha = revision(head);
+  if (parent !== base)
+    throw new WorkspaceVerificationFailure("Workspace commit parent changed.", { stage: "base", tree, base, sha });
   const report = JSON.parse(await program(d.target.program!, { sha, tree, base, mode: "check" }, tree, d.signal));
   if (
     report.sha !== sha ||

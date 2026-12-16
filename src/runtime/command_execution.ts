@@ -866,11 +866,6 @@ async function runAgentFlowCommandPipeline(
       }
       checkpointExecutionRouting(store, runId, routingBudget);
     });
-    if (pausedRouteStepId !== undefined) {
-      const routed = fallthroughAfterStep(store, runId, completedSteps, pausedRouteStepId, currentSteps, stepIndex, routingBudget);
-      if ("result" in routed) return routed.result;
-      stepIndex = routed.nextIndex;
-    }
   } else {
     const waitingRecord = mapping(existing.context.waiting);
     const resumed = waitingRecord?.kind === "workflow"
@@ -1025,6 +1020,14 @@ async function runAgentFlowCommandPipeline(
         stepIndex = route.nextIndex;
         continue;
       }
+    }
+    // Settle expired frames before a continuation can pause on a routing limit.
+    if (pausedRouteStepId !== undefined) {
+      const routed = fallthroughAfterStep(store, runId, completedSteps, pausedRouteStepId, currentSteps, stepIndex, routingBudget);
+      if ("result" in routed) return routed.result;
+      pausedRouteStepId = undefined;
+      stepIndex = routed.nextIndex;
+      continue;
     }
     if (stepIndex >= currentSteps.length) break;
     const step = currentSteps[stepIndex]!;

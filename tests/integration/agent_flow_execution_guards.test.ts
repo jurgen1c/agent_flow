@@ -1342,7 +1342,7 @@ test("a parallel provider error honors a group pause and publishes only the succ
   expect(store.getArtifact(id, "right.json")).not.toBeNull();
 });
 
-for (const stage of ["apply", "verify", "untracked", "oversized", "encoding", "large_diff", "unsafe_success", "unsafe_failure", "pause", "abandoned", "busy"]) test("workspace check settles the receipt at " + stage, async () => {
+for (const stage of ["base", "apply", "verify", "untracked", "oversized", "encoding", "large_diff", "unsafe_success", "unsafe_failure", "pause", "abandoned", "busy"]) test("workspace check settles the receipt at " + stage, async () => {
   const { execFileSync } = await import("node:child_process");
   const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
   git("init", "-q");
@@ -1350,7 +1350,8 @@ for (const stage of ["apply", "verify", "untracked", "oversized", "encoding", "l
   fs.writeFileSync(file("file"), original, "latin1");
   git("add", "file");
   git("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base");
-  const base = git("rev-parse", "HEAD");
+  if (stage === "base") git("-c", "user.name=test", "-c", "user.email=test@example.invalid", "tag", "-a", "tagged", "-m", "base");
+  const base = git("rev-parse", stage === "base" ? "refs/tags/tagged" : "HEAD");
   fs.writeFileSync(file("check"), "#!/bin/sh\ncat >/dev/null\necho '{\"passed\":false,\"diagnostic\":\"lint failed\"}'\n", { mode: 0o700 });
   if (stage === "untracked" || stage === "encoding" || stage === "busy") {
     git("config", "status.showUntrackedFiles", "no");
@@ -1439,6 +1440,10 @@ console.log(JSON.stringify({passed:${stage === "unsafe_success"},sha,diagnostic:
       return;
     }
     expect(details.stage).toBe(stage === "untracked" ? "verify" : stage === "large_diff" ? "oversized" : stage);
+    if (stage === "base") {
+      expect(details.base).toBe(base);
+      expect(fs.readFileSync(path.join(details.tree, "file"), "utf8")).toBe(original);
+    }
     if (stage === "oversized" || stage === "large_diff") {
       expect(details.limit).toBe(2_097_152);
       expect(details.bytes).toBeGreaterThan(2_097_152);
@@ -3774,4 +3779,25 @@ test("preflight follows jumps into loops under nested parallel branches before a
   expect(fs.existsSync(file("first"))).toBe(false);
   workflow.steps[0]!.then = "complete";
   expect(executionBlockers(workflow)).toEqual([]);
+});
+
+test("expired successful pause settles the enclosing loop before charging the next step", async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "repeat", type: "loop", max_iterations: 2, max_duration_seconds: 60, body: [
+      { id: "gate", type: "manual_gate", message: "Proceed?", options: ["yes", "cancel"], then: "pause" },
+      { id: "again", type: "result", status: "continue" }
+    ] }, done
+  ], { style: "recovery_pipeline", limits: { max_step_attempts: { again: 1 } } })));
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  expect((await executeAgentFlowCommandPipeline(store, id, workflow)).status).toBe("paused");
+  const choose = () => executeAgentFlowRunAction(store, id, { action: "choose", outcome: "yes", guard: snapshot().guard });
+  const resume = () => executeAgentFlowRunAction(store, id, { action: "resume", guard: snapshot().guard });
+  expect((await choose()).status).toBe("paused");
+  expect((await resume()).snapshot.waiting?.stepId).toBe("gate");
+  expect((await choose()).status).toBe("paused");
+  store.upsertStep({ runId: id, stepId: "repeat", attempt: 1, status: "running",
+    input: { type: "loop" }, output: { iteration: 2, startedAt: Date.now() - 90_000 } });
+  expect((await resume()).status).toBe("failed");
+  expect(store.listFailures(id).map(entry => entry.classification)).toEqual(["loop_limit"]);
+  expect(store.latestStepRecoveryState(id, "again")?.attempt).toBe(1);
 });
