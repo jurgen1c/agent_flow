@@ -495,12 +495,17 @@ function runSequence(
   return { kind: "done" };
 }
 
-function simulatedInputText(value: AgentFlowYamlValue): string {
-  return typeof value === "string" ? value : `${JSON.stringify(value)}\n`;
+function simulatedInputText(state: SimulationState, artifact: string, value: AgentFlowYamlValue): string {
+  if (typeof value === "string") return value;
+  const producer = state.artifactProducers.get(artifact);
+  const location = producer === undefined ? undefined : state.stepLocations.get(producer);
+  const receipt = location && nonEmptyString(location.steps[location.index]?.type) === "external_action";
+  return JSON.stringify(value) + (receipt ? "" : "\n");
 }
 
-function simulatedArtifactChecksum(value: AgentFlowYamlValue | undefined): string | undefined {
-  return value === undefined ? undefined : createHash("sha256").update(simulatedInputText(value)).digest("hex");
+function simulatedArtifactChecksum(state: SimulationState, artifact: string): string | undefined {
+  const value = state.artifactValues.get(artifact);
+  return value === undefined ? undefined : createHash("sha256").update(simulatedInputText(state, artifact, value)).digest("hex");
 }
 
 function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop: boolean): SequenceControl {
@@ -581,7 +586,7 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
         const path = canonicalArtifactName(String(entry));
         const value = state.artifactValues.get(path);
         if (value === undefined) preflightAgentFlowTextInputPath(state.workflow, "External action evidence", path);
-        else total = checkExternalEvidence(state.workflow, path, simulatedInputText(value), total);
+        else total = checkExternalEvidence(state.workflow, path, simulatedInputText(state, path, value), total);
       }
     } catch {
       state.visitedSteps.at(-1)!.outcome = "failed";
@@ -662,7 +667,7 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
     const paths = step.artifacts.flatMap(item => artifactName(item, state));
     const oversized = paths.some(path => {
       const value = state.artifactValues.get(path);
-      return value !== undefined && Buffer.byteLength(simulatedInputText(value)) > MAX_AGENT_FLOW_SESSION_INPUT_BYTES;
+      return value !== undefined && Buffer.byteLength(simulatedInputText(state, path, value)) > MAX_AGENT_FLOW_SESSION_INPUT_BYTES;
     });
     if (outcome === "failed" || missingStepInputs.length || oversized || state.handoffs.has(recipient)) {
       missingStepInputs.forEach(entry => state.handledMissingArtifacts.add(missingArtifactKey(entry)));
@@ -671,7 +676,7 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
       state.terminalStates.push({ stepId: id, status });
       return { kind: "terminal", status };
     }
-    state.handoffs.set(recipient, new Map(paths.map(path => [path, simulatedArtifactChecksum(state.artifactValues.get(path))])));
+    state.handoffs.set(recipient, new Map(paths.map(path => [path, simulatedArtifactChecksum(state, path)])));
   }
 
   if (outcome === "failed") {
@@ -1366,7 +1371,7 @@ function addHandoffInputs(state: SimulationState, sessionId: string, inputs: str
   const handoff = state.handoffs.get(sessionId);
   if (!handoff) return;
   for (const [path, checksum] of handoff) {
-    if (!state.artifacts.has(path) || simulatedArtifactChecksum(state.artifactValues.get(path)) !== checksum)
+    if (!state.artifacts.has(path) || simulatedArtifactChecksum(state, path) !== checksum)
       throw new Error(`Handoff evidence changed: ${path}.`);
     if (!inputs.includes(path)) inputs.push(path);
   }
@@ -1766,7 +1771,7 @@ function preflightSimulationSessionInput(
     );
     return { sourceBytes: 0, securedBytes: secured.value.byteLength };
   }
-  const source = Buffer.from(simulatedInputText(value), "utf8");
+  const source = Buffer.from(simulatedInputText(state, artifact, value), "utf8");
   if (enforceSizeLimits && source.byteLength > MAX_AGENT_FLOW_SESSION_INPUT_BYTES) {
     throw new Error(
       `Session request ${stepId} input ${artifact} exceeds the ${MAX_AGENT_FLOW_SESSION_INPUT_BYTES}-byte input limit.`
@@ -1978,7 +1983,7 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
       const pending = state.handoffs.get(nonEmptyString(member.reviewer) ?? "");
       const evidence = Array.isArray(member.artifacts) ? member.artifacts : [];
       if (pending && [...pending].some(([path, checksum]) => !evidence.includes(path) || !state.artifacts.has(path)
-          || simulatedArtifactChecksum(state.artifactValues.get(path)) !== checksum)) {
+          || simulatedArtifactChecksum(state, path) !== checksum)) {
         state.visitedSteps.at(-1)!.outcome = "failed";
         return reviewGroupFailure(step, nonEmptyString(step.id)!, state);
       }
@@ -2959,15 +2964,14 @@ function markArtifactProduced(
 ): void {
   const existed = state.artifacts.has(artifact);
   const previouslyHadValue = state.artifactValues.has(artifact);
-  const previousValue = state.artifactValues.get(artifact);
-  const changed = !existed || existed && !hasValue || previouslyHadValue !== hasValue
-    || hasValue && simulatedArtifactChecksum(previousValue) !== simulatedArtifactChecksum(value);
+  const previousChecksum = hasValue ? simulatedArtifactChecksum(state, artifact) : undefined;
   state.artifacts.add(artifact);
   if (hasValue) state.artifactValues.set(artifact, value!);
   else state.artifactValues.delete(artifact);
   state.producedArtifacts.set(artifact, (state.producedArtifacts.get(artifact) ?? 0) + 1);
   state.artifactProducers.set(artifact, stepId);
-  if (changed) invalidateSimulationApprovals(state, artifact);
+  if (!existed || !hasValue || !previouslyHadValue || previousChecksum !== simulatedArtifactChecksum(state, artifact))
+    invalidateSimulationApprovals(state, artifact);
 }
 
 function invalidateSimulationApprovals(state: SimulationState, changedArtifact: string): void {

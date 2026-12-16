@@ -429,3 +429,12 @@ test("Slack confirmation must identify the approved thread", async () => {
     await expect(reply.send()).rejects.toThrow("Message unconfirmed");
   }
 });
+
+test("blank Slack messages are rejected without a delivery claim", async () => {
+  for (const text of ["", " \n\t", "\uFEFF"]) {
+    const slack = mock("slack", { channel: "C1" }, [], text);
+    await expect(slack.send()).rejects.toThrow(/empty/i);
+    expect(slack.count()).toBe(0);
+    expect(slack.requests).toHaveLength(0);
+  }
+});

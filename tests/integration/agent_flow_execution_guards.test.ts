@@ -3416,3 +3416,61 @@ test("expiry during session output publication rolls back the response", async (
   expect(store.latestStepRecoveryState(id, "draft")?.status).toBe("cancelled");
   expect(store.getSession(id, "writer")?.status).toBe("cancelled");
 });
+
+for (const phase of ["direct", "codex", "publication"]) test("MCP respects loop expiry during " + phase, async () => {
+  const { createAgentFlowMcpCallRegistry } = await import("../../src/runtime/mcp_call");
+  const mediated = phase !== "direct";
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "timer", type: "loop", max_duration_seconds: 0.2, max_iterations: 1, body: [
+      { id: "fetch", type: "mcp_call", server: "sample", tool: "read", arguments: {}, outputs: ["out.json"],
+        ...(mediated ? { via: "codex", session: "agent" } : {}) }
+    ] }, done
+  ], { sessions: { agent: { provider: "codex", resume: true } }, limits: { max_frontier_calls: 1 } })));
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  const patch = store.writeArtifact({ id: "patch", runId: id, path: "patch.md", kind: "fixture", contentType: "text/plain", content: "diff" });
+  const handoffs = { agent: { evidence: [{ path: "patch.md", checksum: patch.checksum }] } };
+  store.updateRun(id, { context: { ...store.getRun(id)!.context, handoffs } });
+  let aborted = false;
+  const adapter = async ({ signal }: { signal: AbortSignal }) => {
+    if (phase !== "publication") await new Promise<void>(resolve => {
+      const timer = setTimeout(resolve, 500);
+      signal.addEventListener("abort", () => { clearTimeout(timer); aborted = true; resolve(); });
+    });
+    return { externalSessionId: "thread", outputs: { "out.json": "{}" }, metadata: { mcpCalls: [
+      { server: "sample", tool: "read", arguments: {}, status: "completed", resultHash: "sha256:" + createHash("sha256").update("{}").digest("hex") }
+    ] } };
+  };
+  const providers = createAgentFlowSessionProviderRegistry().register("codex", adapter);
+  const mcp = createAgentFlowMcpCallRegistry().register("sample", adapter);
+  const append = store.appendRunEvent.bind(store);
+  let publishing = false;
+  store.appendRunEvent = (run, event) => {
+    append(run, event);
+    if (phase === "publication" && event.type === "step.completed" && event.stepId === "fetch") {
+      publishing = true;
+      Bun.sleepSync(250);
+    }
+  };
+  const result = await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers, mcp);
+  expect(result).toMatchObject({ status: "failed", timedOut: true });
+  expect(phase === "publication" ? publishing : aborted).toBe(true);
+  expect(store.getArtifact(id, "out.json")).toBeNull();
+  expect(store.getRun(id)?.context.handoffs).toEqual(handoffs);
+  expect(store.latestStepRecoveryState(id, "fetch")?.status).toBe("cancelled");
+  if (mediated) expect(store.getSession(id, "agent")?.status).toBe("cancelled");
+});
+
+test("simulated receipt evidence uses the live JSON size without a trailing newline", () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "consent", type: "approval", reviewer: "human", artifacts: ["message.md"], on_approve: "send" },
+    { id: "send", type: "external_action", integration: "post", artifacts: ["message.md"], approval: "consent", output: "sent.json" },
+    { id: "review", type: "approval", reviewer: "human", artifacts: ["sent.json"], on_approve: "publish" },
+    { id: "publish", type: "external_action", integration: "post", artifacts: ["sent.json"], approval: "review" }, done
+  ])));
+  const simulate = (size: number) => simulateAgentFlowWorkflow(workflow, {
+    artifacts: { "message.md": "hello" }, steps: { consent: { input: "approve" }, review: { input: "approve" },
+      send: { outputs: { "sent.json": { id: "x".repeat(size - 9) } } } }
+  });
+  expect(simulate(2_097_152).status).toBe("completed");
+  expect(simulate(2_097_153).status).toBe("unresolved");
+});

@@ -1439,18 +1439,18 @@ async function runAgentFlowCommandPipeline(
           const handoff = normalizedTarget(step.via) === "codex"
             ? pendingHandoff(store, runId, normalizedTarget(step.session)!) : undefined;
           const effectiveMcpCalls = handoff
-            ? codexMcpCallRegistry(store, runId, workflow, step, sessionProviders, handoff)
+            ? codexMcpCallRegistry(store, runId, workflow, step, sessionProviders, handoff, workerStopStatus)
             : mcpCalls;
           await executeAgentFlowMcpCall(store, runId, workflow, step, effectiveMcpCalls, {
             attempt,
             // These are the source digests verified before redaction, not the provider-facing bytes.
             requiredArtifacts: handoff && Array.from(handoff.paths, ([path, checksum]) => ({ path, checksum })),
-            stopStatus: () => activeStopStatus(store, runId),
+            stopStatus: workerStopStatus,
             interruptError: () => store.runLockInterruption(),
             beforePublish: () => {
               const lockError = store.runLockInterruption();
               if (lockError !== undefined) throw lockError;
-              const status = activeStopStatus(store, runId);
+              const status = workerStopStatus();
               if (status !== undefined) throw new AgentFlowMcpCallInterruptedError(status);
             },
             finalize: (result) => {
@@ -1464,6 +1464,7 @@ async function runAgentFlowCommandPipeline(
               };
               store.upsertStep({ runId, stepId, attempt, status: "completed", output });
               store.appendRunEvent(runId, { type: "step.completed", stepId, payload: output });
+              if (Date.now() >= deadline) throw new AgentFlowMcpCallInterruptedError("cancelled");
             }
           });
           const lockError = store.runLockInterruption();
@@ -1474,15 +1475,11 @@ async function runAgentFlowCommandPipeline(
         } catch (error) {
           const lockError = store.runLockInterruption();
           if (lockError !== undefined) throw lockError;
-          if (error instanceof AgentFlowMcpCallInterruptedError) {
-            persistCodexMcpSessionInterruption(store, runId, workflow, step, error.status);
-            persistMcpCallInterruption(store, runId, stepId, attempt, error.status);
-            return interruptedPipelineResult(store, runId, completedSteps, error.status);
-          }
-          const stopped = activeStopStatus(store, runId);
+          const stopped = workerStopStatus();
           if (stopped !== undefined) {
             persistCodexMcpSessionInterruption(store, runId, workflow, step, stopped);
             persistMcpCallInterruption(store, runId, stepId, attempt, stopped);
+            if (!activeStopStatus(store, runId)) continue execution;
             return interruptedPipelineResult(store, runId, completedSteps, stopped);
           }
           if (normalizedTarget(step.via) === "codex" && error instanceof AgentFlowSessionPolicyError) {
@@ -9953,7 +9950,8 @@ function codexMcpCallRegistry(
   workflow: AgentFlowWorkflow,
   step: AgentFlowWorkflowStep,
   providers: AgentFlowSessionProviderRegistry,
-  handoff: ReturnType<typeof pendingHandoff>
+  handoff: ReturnType<typeof pendingHandoff>,
+  stopStatus: () => AgentFlowRunStopStatus | undefined
 ): AgentFlowMcpCallRegistry {
   const server = normalizedTarget(step.server)!;
   const registry = createAgentFlowMcpCallRegistry();
@@ -10087,7 +10085,7 @@ function codexMcpCallRegistry(
       response = await invokeAgentFlowSessionProvider(
         adapter,
         providerRequest,
-        () => activeStopStatus(store, runId),
+        stopStatus,
         () => mcpRequest.signal.aborted
           ? mcpRequest.signal.reason instanceof Error
             ? mcpRequest.signal.reason

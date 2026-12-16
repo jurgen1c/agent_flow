@@ -274,6 +274,7 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
     return workspace(d);
   }
   if (driver === "slack") {
+    if (!text.trim()) throw new Error("Slack message cannot be empty.");
     // Slack counts Unicode characters, not UTF-16 code units.
     if (text.length > 40_000) {
       let characters = 0;
