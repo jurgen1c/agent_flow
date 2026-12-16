@@ -3755,3 +3755,23 @@ test("inspector returns a retryable conflict when the approval runtime is unavai
     await server.close();
   }
 });
+
+test("preflight follows jumps into loops under nested parallel branches before any effects", async () => {
+  const { executionBlockers } = await import("../../src/runtime/validation");
+  const unsupported = { id: "split", type: "parallel", strategy: "fail_fast",
+    steps: [{ id: "worker", type: "command", command: "true" }] };
+  const loop = { id: "repeat", type: "loop", session: "worker", max_iterations: 1, body: [unsupported] };
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "start", type: "command", command: "touch first", then: "repeat" },
+    { id: "outer", type: "parallel", strategy: "fail_fast", branches: [
+      { id: "inner", type: "parallel", session: "worker", strategy: "fail_fast", branches: [loop] }
+    ] }
+  ], { sessions: { worker: { provider: "fixture" } } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  expect(executionBlockers(workflow)).toEqual(["Workflow guard-check step split (parallel) is simulation-only."]);
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  await expect(executeAgentFlowCommandPipeline(store, id, workflow)).rejects.toMatchObject({ code: "AGENT_FLOW_EXECUTION_UNSUPPORTED" });
+  expect(fs.existsSync(file("first"))).toBe(false);
+  workflow.steps[0]!.then = "complete";
+  expect(executionBlockers(workflow)).toEqual([]);
+});

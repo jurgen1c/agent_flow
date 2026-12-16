@@ -1392,20 +1392,12 @@ function nestedStepLists(
     }
   }
 
-  if (step.type === "parallel" && Array.isArray(step.branches)) {
+  if (nonEmptyString(step.type) === "parallel" && Array.isArray(step.branches)) {
     step.branches.forEach((branch, branchIndex) => {
-      if (!isRecord(branch)) {
-        return;
-      }
-
-      for (const field of ["body", "steps"]) {
-        if (Array.isArray(branch[field])) {
-          lists.push({
-            entries: branch[field] as AgentFlowYamlValue[],
-            path: `${stepPath}.branches[${branchIndex}].${field}`
-          });
-        }
-      }
+      if (!isRecord(branch)) return;
+      // Branch entries can themselves be parallel steps. Include their
+      // nested lists at every depth, even on a direct jump past the group.
+      lists.push(...nestedStepLists(branch as AgentFlowWorkflowStep, `${stepPath}.branches[${branchIndex}]`));
     });
   }
 
