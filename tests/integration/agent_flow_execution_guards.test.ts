@@ -2091,7 +2091,9 @@ test("interrupted parent bounds a direct child resume without a waiting record, 
   store.updateRun(id, { context });
   store.upsertStep({ runId: id, stepId: "timer", attempt: 1, status: "running",
     input: { type: "loop" }, output: { iteration: 1, startedAt: Date.now() - 90_000 } });
-  const guard = buildAgentFlowRunActionSnapshot(store, childId).guard;
+  const childSnapshot = buildAgentFlowRunActionSnapshot(store, childId);
+  expect(childSnapshot.warnings.some(w => /loop.*deadline/i.test(w.message))).toBe(true);
+  const guard = childSnapshot.guard;
   await expect(executeAgentFlowRunAction(store, childId, { action: "resume", guard }, { workflows })).rejects.toThrow(/loop.*deadline/i);
   expect(store.latestStepRecoveryState(childId, "save")).toBeNull();
 });
@@ -3958,13 +3960,18 @@ test("isolated reviewers receive only losslessly decodable UTF-8 evidence", asyn
   fs.writeFileSync(program, '#!/bin/sh\ncat > "' + file("trace") + '"\necho \'{"outputs":{}}\'\n', { mode: 0o700 });
   const adapter = isolatedAdapter({ driver: "isolated", program, settings: {} },
     { kind: "frontier", driver: "codex-cli", enabled: true, model: "test" });
-  const send = async (content: Buffer) => adapter({
+  let serialized = false;
+  const send = async (content: Buffer, assertActive?: () => void) => adapter({
+    assertActive,
     runId: id, stepId: "review", sessionId: "reader", provider: "model", kind: "review", resume: false,
     prompt: { path: "review.md", content: "Check", checksum: "example" }, signal: new AbortController().signal,
     inputs: [{ path: "plan.md", content, checksum: createHash("sha256").update(content).digest("hex"), contentType: "text/plain" }],
-    outputs: []
+    outputs: Object.assign([] as string[], { toJSON() { serialized = true; return []; } })
   });
   await expect(send(Buffer.from([0xc3, 0x28]))).rejects.toThrow();
+  await expect(send(Buffer.from("valid"), () => {
+    if (serialized) throw new Error("deadline expired");
+  })).rejects.toThrow("deadline expired");
   expect(fs.existsSync(file("trace"))).toBe(false);
   const evidence = "\uFEFFcafé";
   await send(Buffer.from(evidence));
@@ -5483,4 +5490,16 @@ for (const variant of ["simple", "nested", "skip", "continue"]) test("handoff li
   expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
   const warnings = lintAgentFlowWorkflow(workflow).warnings.filter(warning => warning.code === "workflow.lint.artifact.read_before_write");
   expect(warnings.map(warning => warning.stepId)).toEqual(variant === "skip" ? ["pass"] : []);
+});
+
+for (const terminal of [true, false]) test("cycle validation follows only possible paused loop exits, terminal=" + terminal, () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "choice", type: "condition", if: "inputs.ok == true", then: "loop", else: "after" },
+    { id: "loop", type: "loop", max_iterations: 1, then: "pause", body: [
+      terminal ? done : { id: "pass", type: "command", command: "true" }
+    ] },
+    { id: "after", type: "command", command: "true", then: "loop" }
+  ], { inputs: { ok: { type: "boolean" } } })));
+  const result = validateAgentFlowWorkflow(workflow);
+  expect(result.errors.map(error => error.code)).toEqual(terminal ? [] : ["workflow.control_flow.cycle.unbounded"]);
 });

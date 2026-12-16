@@ -252,12 +252,15 @@ export function program(
   input: unknown,
   cwd: string,
   signal: AbortSignal,
-  token?: string
+  token?: string,
+  assertActive?: () => void
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     signal.throwIfAborted();
     const payload = JSON.stringify(input);
     const detached = process.platform !== "win32";
+    assertActive?.();
+    signal.throwIfAborted();
     const child = spawn(executable, [], {
       cwd,
       detached,
@@ -328,7 +331,9 @@ export function isolatedAdapter(target: Target, config: AgentFlowConfiguredTarge
         settings: target.settings
       },
       "/",
-      request.signal
+      request.signal,
+      undefined,
+      request.assertActive
     );
     const response = parseIntegrationJson(raw);
     if (request.kind === "recovery" && record(response) && Object.hasOwn(response, "recovery_status")) {

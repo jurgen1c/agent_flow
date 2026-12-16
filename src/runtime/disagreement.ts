@@ -383,8 +383,8 @@ export function loopCanCompleteNormally(loop: AgentFlowWorkflowStep): boolean {
   return loop.until !== undefined || loop.max_iterations !== undefined;
 }
 
-export function executionReachability(steps: AgentFlowWorkflowStep[]) {
-  return executionGraph(steps, collectStepLocations(steps), true);
+export function executionReachability(steps: AgentFlowWorkflowStep[], options?: { includeIterations: boolean }) {
+  return executionGraph(steps, collectStepLocations(steps), options?.includeIterations ?? true);
 }
 
 export function stepControlRoutes(step: AgentFlowWorkflowStep, locations: { has(id: string): boolean }) {

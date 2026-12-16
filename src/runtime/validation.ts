@@ -1718,7 +1718,10 @@ function validateControlFlowCycles(
   contexts: StepContext[],
   errors: AgentFlowWorkflowIssue[]
 ): void {
-  const graph = buildControlFlowGraph(contexts);
+  // A bounded iteration is not an explicit cycle, but completing the loop
+  // can still route back into it through another step.
+  const graph = buildControlFlowGraph(contexts, contexts.some(context => context.type === "loop")
+    ? executionReachability(workflow.steps, { includeIterations: false }) : undefined);
   const cyclicContexts = contexts.filter((context) => context.id !== undefined && nodeParticipatesInCycle(context.id, graph));
   const components = cyclicComponents(cyclicContexts, graph).filter((component) =>
     !(workflow.style === "collaborative" && component.some((context) => isReviewBoundary(context.step)))
@@ -3559,7 +3562,7 @@ function buildControlFlowGraph(
       const id = first === undefined ? undefined : nonEmptyString(first.id);
       return id !== undefined && ids.has(id) ? [id] : [];
     });
-    // For linting, use actual loop body exits. Keep the structural entries
+    // Use actual loop body exits. Keep the structural entries
     // for parallel branches without their own independent execution route.
     if (execution?.reachable.has(context.id)) {
       const edges = execution.graph.get(context.id)!;

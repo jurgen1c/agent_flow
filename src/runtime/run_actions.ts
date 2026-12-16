@@ -404,9 +404,18 @@ export function buildAgentFlowRunActionSnapshot(
       assertAncestorLoopDeadlines(store, run);
     } catch (error) {
       const reason = error instanceof Error ? error.message : "Cannot verify the enclosing loop deadline.";
+      warnings.push({ code: "action.loop.deadline", message: reason, severity: "danger" });
       for (const action of actions) {
         if (action.action !== "cancel") Object.assign(action, { enabled: false, reason });
       }
+    }
+  }
+  // Recovery instructions must remain visible even when the inspector
+  // omits disabled controls or serves a read-only action snapshot.
+  if (run.status === "paused" && (interactionKind === "provider_session" || interactionKind === undefined)) {
+    const resume = actions.find(action => action.action === "resume");
+    if (!resume?.enabled && resume?.reason && !warnings.some(warning => warning.message === resume.reason)) {
+      warnings.push({ code: "action.resume.unavailable", message: resume.reason, severity: "warning" });
     }
   }
   const guardPayload = {
@@ -923,7 +932,7 @@ function actionAvailability(
       ? waiting?.childStatus === "paused" ? "Resume child"
         : waiting.childStatus === "running" || waiting.childStatus === "pending" ? "Recover child" : "Settle child"
       : "Resume", canResume, unavailable ?? (staleApprovalBlocksResume ? outcomeReason! : waiting === null
-      ? "Only a paused run can resume."
+      ? run.status === "paused" ? "The paused run has no unambiguous continuation." : "Only a paused run can resume."
       : pausedChildBlocked ? "The paused child has no unambiguous continuation."
       : canContinueWorkflow
         ? "The linked child workflow cannot be continued."
