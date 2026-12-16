@@ -62,6 +62,14 @@ test("merge requires current head, base, review, resolved conversations and succ
     expect(api.requests).toHaveLength(0);
     expect(api.count()).toBe(0);
   }
+  for (const invalid of [undefined, null, "abc", "z".repeat(40)]) {
+    const api = mock("github.merge", { repository, base: "release", method: "squash" },
+      [{ data: { repository: { pullRequest: { ...pr, baseRefOid: invalid } } } }, { merged: true, sha: base }],
+      JSON.stringify({ repository, id: "1", sha, base: invalid }));
+    await expect(api.send()).rejects.toThrow();
+    expect(api.requests).toHaveLength(0);
+    expect(api.count()).toBe(0);
+  }
   const unconfirmed = mock("github.merge", { repository, base: "release", method: "squash" },
     [{ data: { repository: { pullRequest: pr } } }, { merged: "false", sha: base }],
     JSON.stringify({ repository, id: "1", sha, base }));
@@ -72,6 +80,7 @@ test("merge requires current head, base, review, resolved conversations and succ
     { reviewThreads: { nodes: [{ isResolved: "false" }], pageInfo: { hasNextPage: false } } },
     { headRefOid: base },
     { baseRefOid: sha },
+    { baseRefOid: undefined },
     { reviewDecision: "REVIEW_REQUIRED" },
     { reviewThreads: { nodes: [{ isResolved: false }], pageInfo: { hasNextPage: false } } },
     { mergeStateStatus: "BLOCKED" },
@@ -376,6 +385,22 @@ test("Slack requires explicit boolean confirmation", async () => {
   for (const ok of ["false", "true", 1]) {
     const adapter = mock("slack", { channel: "C1" }, [{ ok, channel: "C1", ts: "111.222" }]);
     await expect(adapter.send()).rejects.toThrow("Message unconfirmed");
+  }
+});
+
+test("Calendar rejects unsupported Meet settings before sending invitations", async () => {
+  const settings = { calendar: "team", subject: "Hello", to: "one@example.invalid",
+    start: "2028-02-29T12:00:00Z", end: "2028-02-29T13:00:00Z" };
+  const configure = (meet: string) => integrationTargets({ event: {
+    driver: "calendar", token_env: "TOKEN", settings: { ...settings, meet }
+  } });
+  for (const meet of ["true", "false"]) expect(() => configure(meet)).not.toThrow();
+  for (const meet of ["True", "FALSE", "", "1", "true "]) {
+    expect(() => configure(meet)).toThrow(/meet/i);
+    const api = mock("calendar", { ...settings, meet }, []);
+    await expect(api.send()).rejects.toThrow(/meet/i);
+    expect(api.requests).toHaveLength(0);
+    expect(api.count()).toBe(0);
   }
 });
 

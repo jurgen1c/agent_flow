@@ -66,8 +66,12 @@ export function calendarInstant(value: string | undefined) {
 
 export function validateDeliverySettings(target: Target): void {
   const { driver, settings } = target;
-  if (driver === "calendar" && calendarInstant(settings.end) <= calendarInstant(settings.start))
-    throw new Error("Calendar end must be later than start.");
+  if (driver === "calendar") {
+    if (calendarInstant(settings.end) <= calendarInstant(settings.start))
+      throw new Error("Calendar end must be later than start.");
+    if (settings.meet !== undefined && settings.meet !== "true" && settings.meet !== "false")
+      throw new Error('Calendar meet must be "true" or "false".');
+  }
   if (driver === "workspace" && !/^[a-f0-9]{40}$/.test(settings.base_sha ?? ""))
     throw new Error("Workspace base_sha requires a full commit SHA.");
   if (driver.startsWith("github.") && !/^[\w.-]+\/[\w.-]+$/.test(settings.repository ?? ""))

@@ -392,6 +392,7 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
   if (driver === "github.merge") {
     const number = pullRequestNumber(receipt.id);
     if (receipt.repository !== repo) throw new Error("Invalid PR.");
+    const approvedBase = revision(receipt.base);
     const [owner, name] = repo.split("/");
     const state = await github("/graphql", {
       variables: { owner, name, number },
@@ -405,7 +406,7 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
       pr.state !== "OPEN" ||
       pr.isDraft !== false ||
       pr.baseRefName !== key("base") ||
-      pr.baseRefOid !== receipt.base ||
+      pr.baseRefOid !== approvedBase ||
       pr.headRefOid !== sha ||
       commit.oid !== sha ||
       commit.statusCheckRollup?.state !== "SUCCESS" ||

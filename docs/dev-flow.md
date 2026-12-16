@@ -89,7 +89,7 @@ and MCP steps, child workflows, transforms and notification rules.
 | `github.deploy` | Supply the verified staging report. Configure the workflow, ref, environment names and expected revision input. |
 | `slack` | Set the channel ID and optional parent timestamp `thread`. |
 | `gmail` | Set `to` and `subject`. The first artifact is plain text. |
-| `calendar` | Set `calendar`, `to`, `subject`, RFC 3339 `start` and `end` with explicit offsets or `Z`. The end must be later than the start. Set `meet: "true"` for a conference. Invites notify the attendees. Confirmation checks the subject, agenda, attendees and start and end instants, including during reconciliation. |
+| `calendar` | Set `calendar`, `to`, `subject`, RFC 3339 `start` and `end` with explicit offsets or `Z`. The end must be later than the start. Set `meet: "true"` for a conference. Omit `meet` or use `meet: "false"` to skip it. Invites notify the attendees. Confirmation checks the subject, agenda, attendees and start and end instants, including during reconciliation. |
 
 Agent Flow rejects Slack messages above [Slack's 40,000-character limit](https://docs.slack.dev/reference/methods/chat.postMessage/)
 before sending. A truncation warning leaves delivery unconfirmed.
