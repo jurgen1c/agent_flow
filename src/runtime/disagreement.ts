@@ -470,7 +470,11 @@ function executionGraph(steps: AgentFlowWorkflowStep[], locations: Map<string, S
     // Retain the original step as the source of loop completion edges.
     // Bounded iterations themselves do not introduce review cycles.
     if (frame !== null && (fallsThrough.has(id) || (type === "result" && nonEmptyString(step.status) === "continue"))) {
-      exit(frame, { id: frame, from: from ?? id });
+      const header = locations.get(frame)!;
+      const loop = header.steps[header.index]!;
+      // Duration alone can only time out. Explicit body jumps were followed above.
+      if (loop.until !== undefined || loop.max_iterations !== undefined)
+        exit(frame, { id: frame, from: from ?? id });
     }
   }
   // Keep disconnected routes available to definition-time cycle checks.

@@ -538,7 +538,8 @@ export function reachableProviderBindingWorkflows(
     if (visited.has(candidate)) return;
     visited.add(candidate);
     reachable.push(candidate);
-    for (const { name, recovery } of referencedRuntimeWorkflowReferences(candidate.steps)) {
+    // Persist the entire declared registry, but preflight only calls that can execute.
+    for (const { name, recovery } of referencedRuntimeWorkflowReferences(candidate.steps, true)) {
       const referenced = workflows.get(name);
       if (referenced === undefined) {
         throw new AgentFlowRunStateError(
@@ -554,18 +555,21 @@ export function reachableProviderBindingWorkflows(
 }
 
 function referencedRuntimeWorkflowReferences(
-  steps: AgentFlowWorkflowStep[]
+  steps: AgentFlowWorkflowStep[], executionOnly = false
 ): Array<{ name: string; recovery: boolean }> {
   const references = new Map<string, boolean>();
+  let reachable: Set<string> | undefined;
+  const canCall = (step: AgentFlowWorkflowStep) => !executionOnly ||
+    (reachable ??= executionReachability(steps).reachable).has(requiredStepId(step));
   const visit = (step: AgentFlowWorkflowStep): void => {
     if (normalizedTarget(step.type) === "workflow") {
       const name = normalizedTarget(step.workflow);
-      if (name !== undefined) references.set(name, false);
+      if (name !== undefined && canCall(step)) references.set(name, false);
     }
     const onFailure = mapping(step.on_failure);
     const route = mapping(onFailure?.route_to);
     const recoveryWorkflow = normalizedTarget(route?.workflow);
-    if (recoveryWorkflow !== undefined && !references.has(recoveryWorkflow)) {
+    if (recoveryWorkflow !== undefined && !references.has(recoveryWorkflow) && canCall(step)) {
       references.set(recoveryWorkflow, true);
     }
     for (const field of ["body", "steps", "branches"] as const) {

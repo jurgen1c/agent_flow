@@ -4122,3 +4122,36 @@ test("runtime skips unavailable adapters for unreachable recovery sessions", asy
   const reachable = await cli("run", "reachable.yml", "--id", "other");
   expect(reachable.output).toContain("--fixture");
 });
+
+const simulationOnlyGroup = { id: "split", type: "parallel", strategy: "fail_fast",
+  steps: [{ id: "worker", type: "command", command: "true" }] };
+
+test("the CLI and runtime restrict child execution blockers to reachable calls", async () => {
+  const child = definition([simulationOnlyGroup, { id: "emit", type: "command", command: "echo hi", outputs: ["result.md"] }, done], { name: "child" });
+  const entry = { id: "start", type: "command", command: "echo ran >> trace", then: "complete" };
+  const parent = definition([entry, { id: "call", type: "workflow", workflow: "child", inputs: {}, outputs: ["result.md"] }, done]);
+  write("child.yml", child);
+  write("parent.yml", parent);
+  const start = await cli("run", "parent.yml", "--id", id);
+  expect(start.code, start.output).toBe(0);
+  expect(store.getRun(id)?.context.workflowRegistry).toHaveProperty("child");
+  entry.then = "call";
+  write("parent.yml", parent);
+  const blocked = await cli("run", "parent.yml", "--id", "blocked");
+  expect(blocked.output).toContain("split (parallel) is simulation-only");
+  expect(fs.readFileSync(file("trace"), "utf8")).toBe("ran\n");
+});
+
+test("duration-only loop continuations need an explicit body exit", async () => {
+  const { executionBlockers } = await import("../../src/runtime/validation");
+  const loop = { id: "timer", type: "loop", max_duration_seconds: 2,
+    body: [{ id: "work", type: "command", command: "true" }] };
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([loop, simulationOnlyGroup, done])));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  expect(executionBlockers(workflow)).toEqual([]);
+  const sim = simulateAgentFlowWorkflow(workflow, { steps: { timer: { iterations: 1, loop_termination: "max_duration" } } });
+  expect(sim.status).toBe("timed_out");
+  expect(sim.executionBlockers ?? []).toEqual([]);
+  workflow.steps[0]!.body = [{ ...loop.body[0]!, then: "split" }];
+  expect(executionBlockers(workflow).join(" ")).toContain("split (parallel) is simulation-only");
+});

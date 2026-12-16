@@ -1,12 +1,12 @@
 import { integrationPin, ready, checkBoundaries } from "../runtime/integrations";
-import { hasInterruptedExecution } from "../runtime/command_execution";
+import { hasInterruptedExecution, reachableProviderBindingWorkflows } from "../runtime/command_execution";
 import { executionBlockers } from "../runtime/validation";
 import {
   resolveResumeRuntime,
   missingDirectMcp,
   persistedProviderOverrides,
   readRunFixture,
-  collectSessionRequestSteps,
+  fixtureSessionSteps,
   collectRequiredWorkflowProviders,
   duplicateFixtureSessionStep,
   collectWorkflowSteps,
@@ -499,7 +499,7 @@ async function runLifecycleCommand(
         availableWorkflows,
         workflowRegistryName
       );
-      const registeredWorkflows = workflows.names().map((name) => workflows.get(name)!);
+      const registeredWorkflows = reachableProviderBindingWorkflows(workflows.get(workflowRegistryName)!, workflows);
       const directMcp = missingDirectMcp(registeredWorkflows);
       if (directMcp !== undefined) {
         return {
@@ -551,11 +551,7 @@ async function runLifecycleCommand(
       const inputs = existingRun?.inputs ?? providedInputs;
       const inputError = validateRunInputs(workflowResult!.workflow, inputs);
       if (inputError !== undefined) return { exitCode: 2, stderr: inputError };
-      const sessionRequestSteps = workflows.names().flatMap((registryName) => {
-        const registeredWorkflow = workflows.get(registryName)!;
-        return collectSessionRequestSteps(registeredWorkflow.steps)
-          .map((step) => ({ registryName, workflow: registeredWorkflow, step }));
-      });
+      const sessionRequestSteps = fixtureSessionSteps(workflows, registeredWorkflows);
       const live = existingRun ? existingRun.context.livePin !== undefined : runArgs.live;
       // Guarded preflight checks every declared session, including review subjects.
       const requiredProviders = registeredWorkflows.flatMap((registeredWorkflow) => live

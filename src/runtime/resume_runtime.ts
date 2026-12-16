@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { reachableProviderBindingWorkflows } from "./command_execution";
 import type { AgentFlowMcpCallRegistry } from "./mcp_call";
 import path from "node:path";
 import { AgentFlowRunStateError, normalizeAgentFlowArtifactPath, type AgentFlowRunRecord, type AgentFlowRunStateStore, type AgentFlowRunStateValue } from "./run_state";
@@ -67,7 +68,7 @@ export function resolveResumeRuntime(
     ),
     workflowRegistryName
   );
-  const registeredWorkflows = workflows.names().map((name) => workflows.get(name)!);
+  const registeredWorkflows = reachableProviderBindingWorkflows(workflows.get(workflowRegistryName)!, workflows);
   const directMcp = missingDirectMcp(registeredWorkflows, mcpCalls);
   if (directMcp !== undefined) {
     return {
@@ -103,11 +104,7 @@ export function resolveResumeRuntime(
         }
       }
     }
-    const sessionRequestSteps = workflows.names().flatMap((registryName) => {
-      const registeredWorkflow = workflows.get(registryName)!;
-      return collectSessionRequestSteps(registeredWorkflow.steps)
-        .map((step) => ({ registryName, workflow: registeredWorkflow, step }));
-    });
+    const sessionRequestSteps = fixtureSessionSteps(workflows, registeredWorkflows);
     const duplicateFixtureStep = duplicateFixtureSessionStep(sessionRequestSteps);
     if (duplicateFixtureStep !== undefined) {
       return {
@@ -284,6 +281,15 @@ function isSessionRequestStep(step: AgentFlowWorkflowStep): boolean {
 
 export function collectSessionRequestSteps(steps: AgentFlowWorkflowStep[]): AgentFlowWorkflowStep[] {
   return reachableProviderSteps(steps).filter(isSessionRequestStep);
+}
+
+export function fixtureSessionSteps(workflows: AgentFlowWorkflowRegistry, registeredWorkflows: AgentFlowWorkflow[]) {
+  const executable = new Set(registeredWorkflows);
+  return workflows.names().flatMap(registryName => {
+    const workflow = workflows.get(registryName)!;
+    if (!executable.has(workflow)) return [];
+    return collectSessionRequestSteps(workflow.steps).map(step => ({ registryName, workflow, step }));
+  });
 }
 
 export function collectRequiredWorkflowProviders(workflow: AgentFlowWorkflow): string[] {
