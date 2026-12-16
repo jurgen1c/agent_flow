@@ -1,0 +1,102 @@
+name: development
+version: 1
+style: collaborative
+maturity: experimental
+collaboration:
+  enabled: true
+  max_review_cycles: 3
+  on_disagreement: { strategy: ask_user }
+limits:
+  max_recovery_cycles: 3
+  # Plan, implementation, three rounds of four reviewers and up to three revisions.
+  max_model_calls: 17
+  max_frontier_calls: 17
+  max_step_attempts: { revise: 3, developer_revision: 3, developer: 4 }
+sessions:
+  planner: { provider: planner, role: planner, resume: false }
+  engineer: { provider: engineer, role: implementer, resume: false }
+  logic:
+    provider: reviewer
+    role: correctness
+    resume: false
+    authority: { can_approve: true, can_request_changes: true, can_modify_files: false }
+  database:
+    provider: reviewer
+    role: database_performance
+    resume: false
+    authority: { can_approve: true, can_request_changes: true, can_modify_files: false }
+  simplicity:
+    provider: reviewer
+    role: simplicity
+    resume: false
+    authority: { can_approve: true, can_request_changes: true, can_modify_files: false }
+  framework:
+    provider: reviewer
+    role: framework_idioms
+    resume: false
+    authority: { can_approve: true, can_request_changes: true, can_modify_files: false }
+steps:
+  - { id: intake, type: input_request, question: "Describe the request, affected users, reproduction and acceptance criteria.", save_as: ticket.md }
+  - { id: ticket_consent, type: approval, reviewer: human, artifacts: [ticket.md], on_approve: ticket, on_reject: cancel }
+  - { id: ticket, type: external_action, integration: ticket, approval: ticket_consent, artifacts: [ticket.md], output: issue.json }
+  - { id: context, type: input_request, question: "Provide source excerpts, base revision and any stakeholder decisions.", save_as: source.md }
+  - { id: plan, type: session_request, session: planner, prompt: examples/prompts/development-plan.md, inputs: [ticket.md, source.md], outputs: [plan.md] }
+  - { id: plan_review, type: approval, reviewer: human, artifacts: [ticket.md, source.md, plan.md], on_approve: pass_plan, on_reject: cancel }
+  - { id: pass_plan, type: handoff, from: planner, to: engineer, artifacts: [plan.md] }
+  - { id: implement, type: session_request, session: engineer, prompt: examples/dev-flow/patch.md, inputs: [ticket.md, source.md], outputs: [change.diff, summary.md] }
+  - { id: check_consent, type: approval, reviewer: human, artifacts: [change.diff], on_approve: checks, on_reject: cancel }
+  - { id: checks, type: external_action, integration: checks, approval: check_consent, artifacts: [change.diff], output: checked.json, overwrite: true }
+  - id: reviews
+    type: parallel
+    strategy: fail_fast
+    max_concurrency: 2
+    steps:
+      - { id: correctness, type: review, reviewer: logic, subject: engineer, artifacts: [ticket.md, plan.md, checked.json], outputs: [logic.json], overwrite: true }
+      - { id: performance, type: review, reviewer: database, subject: engineer, artifacts: [ticket.md, plan.md, checked.json], outputs: [database.json], overwrite: true }
+      - { id: complexity, type: review, reviewer: simplicity, subject: engineer, artifacts: [ticket.md, plan.md, checked.json], outputs: [simplicity.json], overwrite: true }
+      - { id: idioms, type: review, reviewer: framework, subject: engineer, artifacts: [ticket.md, plan.md, checked.json], outputs: [framework.json], overwrite: true }
+  - id: findings
+    type: condition
+    if: artifacts.logic.status == "approved" && artifacts.database.status == "approved" && artifacts.simplicity.status == "approved" && artifacts.framework.status == "approved"
+    then: developer
+    else: clarify
+  - { id: clarify, type: input_request, question: "Review findings and specify which changes or business rules apply.", save_as: direction.md, overwrite: true, then: revise }
+  - id: developer
+    type: approval
+    reviewer: human
+    require_change_reason: true
+    artifacts: [checked.json, summary.md, logic.json, database.json, simplicity.json, framework.json]
+    on_approve: push_consent
+    on_reject: developer_revision
+  - id: revise
+    type: session_request
+    session: engineer
+    inputs: [ticket.md, source.md, plan.md, change.diff, logic.json, database.json, simplicity.json, framework.json, direction.md]
+    prompt: examples/dev-flow/patch.md
+    outputs: [change.diff, summary.md]
+    overwrite: true
+    then: check_consent
+  - id: developer_revision
+    type: session_request
+    session: engineer
+    inputs: [ticket.md, source.md, plan.md, change.diff, logic.json, database.json, simplicity.json, framework.json, approvals/developer.json]
+    prompt: examples/dev-flow/patch.md
+    outputs: [change.diff, summary.md]
+    overwrite: true
+    then: check_consent
+  - { id: push_consent, type: approval, reviewer: human, artifacts: [checked.json], on_approve: push, on_reject: cancel }
+  - { id: push, type: external_action, integration: publish, approval: push_consent, artifacts: [checked.json], output: published.json }
+  - { id: pr_consent, type: approval, reviewer: human, artifacts: [published.json, summary.md], on_approve: pr, on_reject: cancel }
+  - { id: pr, type: external_action, integration: pull_request, approval: pr_consent, artifacts: [published.json, summary.md], output: pr.json }
+  - { id: staging_consent, type: approval, reviewer: human, message: "Allow automatic staging when this PR merges?", artifacts: [pr.json], on_approve: merge_consent, on_reject: cancel }
+  - { id: merge_consent, type: approval, reviewer: human, artifacts: [pr.json], on_approve: merge, on_reject: cancel }
+  - { id: merge, type: external_action, integration: merge, approval: merge_consent, staging_consent: staging_consent, artifacts: [pr.json], output: merged.json }
+  - { id: stage_health, type: approval, reviewer: human, artifacts: [merged.json], on_approve: stage, on_reject: cancel }
+  - { id: stage, type: external_action, integration: staging_checks, approval: stage_health, artifacts: [merged.json], output: staging.json }
+  - { id: production_consent, type: approval, reviewer: human, artifacts: [staging.json], on_approve: deploy, on_reject: cancel }
+  - { id: deploy, type: external_action, integration: production, approval: production_consent, artifacts: [staging.json], output: deployment.json }
+  - { id: health_consent, type: approval, reviewer: human, artifacts: [deployment.json], on_approve: health, on_reject: cancel }
+  - { id: health, type: external_action, integration: production_checks, approval: health_consent, artifacts: [deployment.json], output: health.json }
+  - { id: update, type: input_request, question: "Review health.json and draft the completion message.", save_as: update.md }
+  - { id: send_consent, type: approval, reviewer: human, artifacts: [update.md], on_approve: send, on_reject: cancel }
+  - { id: send, type: external_action, integration: completion, approval: send_consent, artifacts: [update.md], output: sent.json }

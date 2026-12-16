@@ -1,0 +1,27 @@
+{
+  "artifacts": {
+    "ticket.md": "Bug report. Staff see archived classes in the active class picker. Open the picker with one archived and one current class. Only the current class should appear. Preserve historical reports.",
+    "staging.md": "Fixture only. Check migration and data integrity, cluster health and a browser session with a test account. Verify historical reports still include archived classes.",
+    "release.md": "Fixture only. Verify the approved revision and production health, repeat browser checks, and monitor picker errors and query latency. Roll back on missing active classes. Draft a note for support."
+  },
+  "steps": {
+    "plan": { "outputs": { "plan.md": "Filter only the picker query. Leave report access and authorization unchanged. Cover both archive states. No schema migration. Roll back by reverting the query." } },
+    "implement": { "outputs": {
+      "implementation-summary.md": "Scoped the class picker to current records.",
+      "change.diff": "- picker = authorized_classes\n+ picker = authorized_classes.where(archived: false)\n",
+      "tests.json": { "passed": true, "fixture": true, "cases": ["current visible", "archived hidden"] }
+    } },
+    "logic_review": { "outputs": { "logic.json": { "status": "approved", "findings": [], "summary": "The change preserves the authorization scope and affects only the picker." } } },
+    "database_review": { "outputs": { "database.json": { "status": "approved", "findings": [], "summary": "The filter stays in a single query. Confirm the plan with realistic data before rollout." } } },
+    "revise": { "outputs": {
+      "implementation-summary.md": "Used the existing current scope and included historical report coverage.",
+      "change.diff": "- picker = authorized_classes\n+ picker = authorized_classes.current\n",
+      "tests.json": { "passed": true, "fixture": true, "cases": ["current visible", "archived hidden", "history preserved"] }
+    } },
+    "resolve_findings": { "outputs": {
+      "implementation-summary.md": "Kept report queries unchanged and covered history.",
+      "change.diff": "- picker = authorized_classes\n+ picker = authorized_classes.current\n",
+      "tests.json": { "passed": true, "fixture": true, "cases": ["current visible", "archived hidden", "history preserved"] }
+    } }
+  }
+}

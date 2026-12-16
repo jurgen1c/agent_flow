@@ -5,6 +5,7 @@ import type {
   AgentFlowYamlMapping,
   AgentFlowYamlValue
 } from "./workflow";
+import { executionReachability, isReviewBoundary, loopCanCompleteNormally, reviewMembers, manualGateOutcomeTarget, stepControlRoutes, successRoutes } from "./disagreement";
 import { assertAgentFlowSuccessTargetsAreUnambiguous } from "./success_routing";
 import { normalizeRepoPattern } from "./policy_utils";
 import { defaultAgentFlowApprovalOutputPath } from "./approval";
@@ -145,7 +146,8 @@ export function buildAgentFlowWorkflowGraph(workflow: AgentFlowWorkflow): AgentF
   const edges: AgentFlowWorkflowGraphEdge[] = [];
   const locatedSteps: LocatedStep[] = [];
 
-  collectStepList(workflow.steps, "steps", nodes, edges, locatedSteps);
+  const execution = executionReachability(workflow.steps);
+  collectStepList(workflow.steps, "steps", nodes, edges, locatedSteps, execution.reachable);
 
   const stepIds = new Set(locatedSteps.map(({ step }) => nonEmptyString(step.id)).filter(isString));
   for (const { step, nextId } of locatedSteps) {
@@ -154,43 +156,62 @@ export function buildAgentFlowWorkflowGraph(workflow: AgentFlowWorkflow): AgentF
       continue;
     }
 
+    const type = nonEmptyString(step.type);
+    if (type === "loop") {
+      if (!loopCanCompleteNormally(step) || (execution.reachable.has(source) && !execution.completingLoops.has(source))) continue;
+    }
     const targets = explicitTargets(step);
+    let success = stepControlRoutes(step, stepIds).canAdvance ? nextId : undefined;
+    if (success) edges.push({ from: source, to: success, kind: "next" });
+    if (type === "approval") {
+      if (!targets.some(target => target.kind === "on_reject")) targets.push({ to: "cancel", kind: "on_reject" });
+      if (nonEmptyString(step.reviewer) === "human" && !targets.some(target => target.kind === "on_cancel"))
+        targets.push({ to: "cancel", kind: "on_cancel" });
+    }
     for (const target of targets) {
-      if (stepIds.has(target.to)) {
+      const primary = target.kind === "then" || target.kind === "goto";
+      const policy = target.kind === "on_failure.then" && ["pause", "fail", "continue", "ignore"].includes(target.to);
+      if (!policy && stepIds.has(target.to)) {
+        if (primary) success = target.to;
         edges.push({ from: source, to: target.to, kind: target.kind, ...(target.label === undefined ? {} : { label: target.label }) });
       } else if (["continue", "ignore"].includes(target.to)) {
+        if (primary) success = nextId;
         if (nextId !== undefined) edges.push({ from: source, to: nextId, kind: "next" });
       } else if (isTerminalTarget(target.to)) {
         const terminalId = `terminal:${target.to}`;
+        if (primary) success = terminalId;
         nodes.push({ id: terminalId, type: "terminal", path: terminalId, label: target.to });
         edges.push({ from: source, to: terminalId, kind: target.kind, ...(target.label === undefined ? {} : { label: target.label }) });
       }
     }
 
-    if (step.type === "manual_gate") {
-      for (const option of stringValues(step.options)) {
-        if (option === "reject" && !targets.some((target) => target.kind === "on_reject")) {
-          const terminalId = "terminal:cancel";
-          nodes.push({ id: terminalId, type: "terminal", path: terminalId, label: "cancel" });
-          edges.push({ from: source, to: terminalId, kind: "option", label: option });
-          continue;
-        }
-        if (!isTerminalTarget(option) || targets.some((target) => target.to === option)) {
-          continue;
-        }
-        const terminalId = `terminal:${option}`;
-        nodes.push({ id: terminalId, type: "terminal", path: terminalId, label: option });
-        edges.push({ from: source, to: terminalId, kind: "option", label: option });
+    if (type === "parallel" && success && isReviewBoundary(step)) {
+      // Reuse the resolved success edge, including terminal nodes and named steps.
+      for (const member of reviewMembers(step)) {
+        const id = nonEmptyString(member.id);
+        if (id) edges.push({ from: id, to: success, kind: "join" });
       }
     }
-    if (step.type === "approval") {
-      if (!targets.some((target) => target.kind === "on_reject")) {
-        nodes.push({ id: "terminal:cancel", type: "terminal", path: "terminal:cancel", label: "cancel" });
-        edges.push({ from: source, to: "terminal:cancel", kind: "on_reject" });
-      }
-      if (nonEmptyString(step.reviewer) === "human" && !targets.some((target) => target.kind === "on_cancel")) {
-        nodes.push({ id: "terminal:cancel", type: "terminal", path: "terminal:cancel", label: "cancel" });
-        edges.push({ from: source, to: "terminal:cancel", kind: "on_cancel" });
+    if (type === "manual_gate") {
+      for (const choice of stringValues(step.options)) {
+        const option = choice.trim();
+        // Pause choices leave the gate open even if a step is named pause.
+        const paused = option === "pause" || option === "paused";
+        const destination = manualGateOutcomeTarget(step, option);
+        if (!paused) {
+          // Custom choices use the ordinary success route already rendered above.
+          if (!destination) continue;
+          const field = option === "cancelled" ? "on_cancel" : `on_${option}`;
+          if (targets.some(target => target.kind === field)) continue;
+          if (stepIds.has(destination)) {
+            edges.push({ from: source, to: destination, kind: "option", label: option });
+            continue;
+          }
+        }
+        const label = option === "reject" ? "cancel" : option;
+        const terminalId = `terminal:${label}`;
+        nodes.push({ id: terminalId, type: "terminal", path: terminalId, label });
+        edges.push({ from: source, to: terminalId, kind: "option", label: option });
       }
     }
   }
@@ -266,6 +287,7 @@ function collectStepList(
   nodes: AgentFlowWorkflowGraphNode[],
   edges: AgentFlowWorkflowGraphEdge[],
   locatedSteps: LocatedStep[],
+  reachable: ReadonlySet<string>,
   parent?: { id: string; label: string; kind?: string },
   indexOffset = 0
 ): void {
@@ -284,21 +306,35 @@ function collectStepList(
     }
 
     nodes.push({ id, type, path: stepPath, ...(stepLabel(step) === undefined ? {} : { label: stepLabel(step) }) });
+    // Direct entry bypasses the fork and join. The executor advances
+    // between these members like siblings in any other step list.
+    if (type === "parallel" && !reachable.has(id) && isReviewBoundary(step)) {
+      const members = reviewMembers(step);
+      if (members.some(member => reachable.has(String(member.id).trim()))) {
+        const field = step.steps ? "steps" : "branches";
+        collectStepList(members, stepPath + "." + field, nodes, edges, locatedSteps, reachable);
+        return;
+      }
+    }
     const nextId = ids.slice(index + 1).find(isString);
     locatedSteps.push({ step, path: stepPath, ...(nextId === undefined ? {} : { nextId }) });
-    if (nextId !== undefined && !hasPrimaryControlTarget(step) && type !== "result") {
-      edges.push({ from: id, to: nextId, kind: "next" });
-    }
-
     for (const field of ["body", "steps"] as const) {
       const nested = step[field];
-      if (Array.isArray(nested)) {
+      if (type === "parallel" && field === "steps" && Array.isArray(nested) &&
+          isReviewBoundary(step)) {
+        nested.forEach((member, offset) => {
+          const child = member as AgentFlowWorkflowStep;
+          collectStepList([child], stepPath + ".steps", nodes, edges, locatedSteps, reachable,
+            { id, label: String(child.reviewer), kind: "branch" }, offset);
+        });
+      } else if (Array.isArray(nested)) {
         collectStepList(
           nested.filter(isRecord) as AgentFlowWorkflowStep[],
           `${stepPath}.${field}`,
           nodes,
           edges,
           locatedSteps,
+          reachable,
           { id, label: type === "loop" ? `loop ${field}` : field }
         );
       }
@@ -320,6 +356,7 @@ function collectStepList(
             nodes,
             edges,
             locatedSteps,
+            reachable,
             { id, label: branchName, kind: "branch" },
             branchIndex
           );
@@ -337,6 +374,7 @@ function collectStepList(
               nodes,
               edges,
               locatedSteps,
+              reachable,
               { id: branchId, label: field }
             );
           }
@@ -399,6 +437,8 @@ function stepLabel(step: AgentFlowWorkflowStep): string | undefined {
     consult: ["from", "to"],
     decision_record: ["owner", "topic"],
     handoff: ["from", "to"],
+    external_action: ["integration", "approval"],
+    parallel: ["strategy", "max_concurrency"],
     manual_gate: ["message"],
     mcp_call: ["server", "tool"],
     review: ["reviewer", "subject"],
@@ -414,14 +454,18 @@ function stepLabel(step: AgentFlowWorkflowStep): string | undefined {
 
 function explicitTargets(step: AgentFlowWorkflowStep): Array<{ to: string; kind: string; label?: string }> {
   const targets: Array<{ to: string; kind: string; label?: string }> = [];
-  for (const field of ["then", "else", "goto", "on_approve", "on_cancel", "on_reject", "return_to"] as const) {
+  const routes = successRoutes(step);
+  for (const field of ["then", "else", "goto", "on_approve", "on_cancel", "on_reject"] as const) {
     const value = nonEmptyString(step[field]);
+    // Keep declared interaction options visible in the definition graph,
+    // including those on simulation-only parallel branches.
+    if (value && !field.startsWith("on_") && !routes.includes(value)) continue;
     if (value !== undefined && !isDynamic(value)) {
       targets.push({ to: value, kind: field });
     }
   }
 
-  if (Array.isArray(step.branches) && step.type !== "parallel") {
+  if (Array.isArray(step.branches) && nonEmptyString(step.type) !== "parallel") {
     step.branches.forEach((value) => {
       if (!isRecord(value)) {
         return;
@@ -460,23 +504,10 @@ function collectFailureTargets(
   }
 }
 
-function hasPrimaryControlTarget(step: AgentFlowWorkflowStep): boolean {
-  if (step.type === "condition") {
-    const hasElse = nonEmptyString(step.else) !== undefined;
-    const hasThen = nonEmptyString(step.then) !== undefined;
-    const hasBranches = Array.isArray(step.branches) && step.branches.length > 0 && step.branches.every((branch) =>
-      isRecord(branch) && nonEmptyString(branch.then) !== undefined
-    );
-    return hasElse && (hasThen || hasBranches);
-  }
-
-  return ["goto", "on_approve", "return_to", "then"].some((field) => nonEmptyString(step[field]) !== undefined);
-}
-
 function collectArtifacts(step: AgentFlowWorkflowStep, direction: "read" | "write"): string[] {
   const direct = collectDirectArtifacts(step, direction);
   const nested: string[] = [];
-  for (const field of ["body", "steps", ...(step.type === "parallel" ? ["branches"] : [])]) {
+  for (const field of ["body", "steps", ...(nonEmptyString(step.type) === "parallel" ? ["branches"] : [])]) {
     const values = step[field];
     if (Array.isArray(values)) {
       values.filter(isRecord).forEach((entry) => nested.push(...collectArtifacts(entry as AgentFlowWorkflowStep, direction)));
@@ -489,7 +520,7 @@ function collectDirectArtifacts(step: AgentFlowWorkflowStep, direction: "read" |
   if (direction === "read") {
     const input = nonEmptyString(step.input);
     const inputs = stringValues(step.inputs);
-    const artifacts = ["approval", "challenge", "consult", "decision_record", "review"].includes(String(step.type)) ? stringValues(step.artifacts) : [];
+    const artifacts = ["approval", "challenge", "consult", "decision_record", "review", "handoff", "external_action"].includes(String(step.type)) ? stringValues(step.artifacts) : [];
     return [...inputs, ...(input === undefined ? [] : [input]), ...artifacts];
   }
   const output = nonEmptyString(step.output);

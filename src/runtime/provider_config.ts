@@ -1,3 +1,4 @@
+import { integrationTargets, ready, type Targets } from "./integrations";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -39,10 +40,12 @@ export interface AgentFlowResolvedProviderBinding extends AgentFlowProviderAlias
   alias: string;
   target: string;
   config: AgentFlowConfiguredTarget;
+  isolation?: Targets[string];
   fingerprint: string;
 }
 
 export interface AgentFlowProviderCatalog {
+  integrations?: Targets;
   globalConfigPath: string;
   repoConfigPath: string;
   targets: Readonly<Record<string, AgentFlowConfiguredTarget>>;
@@ -57,6 +60,8 @@ export interface LoadAgentFlowProviderCatalogOptions {
   configPath?: string;
   overrides?: readonly string[];
   aliases?: readonly string[];
+  /** Live runs pin the entire integration catalog, even with a subset of providers. */
+  allIntegrations?: boolean;
 }
 
 export class AgentFlowProviderConfigError extends Error {
@@ -79,7 +84,7 @@ const TARGET_FIELDS = new Set([
   "kind", "driver", "model", "enabled", "base_url", "api_key_env", "max_output_tokens",
   "profile", "reasoning_effort"
 ]);
-const ROOT_FIELDS = new Set(["version", "workflows", "prompts", "templates", "runs", "targets", "providers"]);
+const ROOT_FIELDS = new Set(["version", "workflows", "prompts", "templates", "runs", "targets", "providers", "integration_targets", "integrations"]);
 const ALIAS_FIELDS = new Set(["kind", "target"]);
 const RESERVED_ALIASES = new Set(["fixture", "local", "frontier", "codex"]);
 const RESERVED_OBJECT_NAMES = new Set(["__proto__", "prototype", "constructor"]);
@@ -118,8 +123,13 @@ export function loadAgentFlowProviderCatalog(
   const selectedAliases = options.aliases === undefined
     ? Object.keys(providers)
     : [...new Set([...options.aliases, ...Object.keys(overrides)])];
-  const needsTargets = options.aliases === undefined || selectedAliases.length > 0;
+  if (repository?.integration_targets !== undefined) throw new Error("Integration targets belong in global config.");
+  const allIntegrations = options.aliases === undefined || options.allIntegrations === true;
+  const needsTargets = allIntegrations || selectedAliases.length > 0;
   const global = needsTargets ? readConfig(globalConfigPath, "global", globalConfigRequired) : undefined;
+  if (global?.integrations !== undefined) throw new Error("Integration aliases belong in repository config.");
+  const integrations = integrationTargets(global?.integration_targets, repository?.integrations,
+    allIntegrations ? undefined : new Set(selectedAliases));
   const targets = parseTargets(global, globalConfigPath);
   if (global !== undefined && Object.hasOwn(global, "providers")) {
     throw configError(globalConfigPath, "providers", "Provider aliases belong in the repository .agent-flow.yml file.");
@@ -143,17 +153,24 @@ export function loadAgentFlowProviderCatalog(
         `Alias kind ${definition.kind} cannot resolve to ${config.kind} target ${JSON.stringify(targetName)}.`
       );
     }
+    const isolation = integrations[alias]?.driver === "isolated" ? integrations[alias] : undefined;
+    if (isolation && config.driver !== "codex-cli" && config.driver !== "claude-code") {
+      throw configError(repoConfigPath, `integrations.${alias}`,
+        "An isolated adapter requires a native codex-cli or claude-code provider target.");
+    }
     bindings[alias] = Object.freeze({
       alias,
       target: targetName,
       kind: definition.kind,
       config,
-      fingerprint: fingerprintTarget(config)
+      ...(isolation ? { isolation: Object.freeze(isolation) } : {}),
+      fingerprint: fingerprintTarget(config, integrations[alias])
     });
   }
   return Object.freeze({
     globalConfigPath,
     repoConfigPath,
+    ...(Object.keys(integrations).length ? { integrations } : {}),
     targets: Object.freeze(targets),
     providers: Object.freeze(providers),
     bindings: Object.freeze(bindings)
@@ -241,6 +258,12 @@ export function doctorAgentFlowProviderCatalog(
   const lines = Object.values(catalog.bindings)
     .sort((left, right) => left.alias.localeCompare(right.alias))
     .map((binding) => {
+      const target = binding.isolation ?? catalog.integrations?.[binding.alias];
+      if (target?.driver === "isolated") {
+        if (ready(target, env)) return `${binding.alias}: ready (isolated ${binding.config.driver})`;
+        ok = false;
+        return `${binding.alias}: isolated model program is unavailable`;
+      }
       const keyName = binding.config.api_key_env;
       if (keyName !== undefined && !environmentValue(env, keyName)) {
         ok = false;
@@ -549,9 +572,19 @@ function parseOverrides(values: readonly string[]): Record<string, string> {
 }
 
 function fingerprintTarget(
-  target: AgentFlowConfiguredTarget
+  target: AgentFlowConfiguredTarget,
+  adapter?: Targets[string]
 ): string {
+  // The catalog supplies both the persisted binding and the adapter descriptor.
+  // Pin the effective isolation program without exposing paths or settings in run state.
   const stable = JSON.stringify({
+    ...(adapter?.driver === "isolated" ? {
+      isolation: {
+        driver: adapter.driver,
+        program: adapter.program,
+        settings: Object.keys(adapter.settings).sort().map(key => [key, adapter.settings[key]])
+      }
+    } : {}),
     kind: target.kind,
     driver: target.driver,
     model: target.model,

@@ -38,17 +38,26 @@ export class AgentFlowReviewError extends Error {
   }
 }
 
+export function reviewFocus(role: unknown, focus: unknown, transform: (value: string, field: string) => string): string {
+  if (focus !== undefined && (typeof focus !== "string" || !focus.trim()))
+    throw new AgentFlowReviewError("Review focus must be a non-empty string.");
+  return [role, focus].filter((value): value is string => typeof value === "string")
+    .map(value => transform(value, "focus")).join(" — ");
+}
+
 export function createAgentFlowReviewPrompt(
   stepId: string,
   reviewer: string,
   subject: string,
   artifacts: string[],
-  outputs: string[]
+  outputs: string[],
+  focus?: string
 ): ReviewPrompt {
   const path = `agent-flow/reviews/${safeSegment(stepId)}.md`;
   const content = [
     `Perform a formal review of session ${JSON.stringify(subject)} as reviewer ${JSON.stringify(reviewer)}.`,
     "",
+    ...(focus ? [focus, ""] : []),
     "Review these input artifacts:",
     ...artifacts.map((artifact) => `- ${artifact}`),
     "",

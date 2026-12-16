@@ -183,24 +183,23 @@ function cancelNonterminalChildRuns(
   notifications: AgentFlowNotificationRegistry,
   visited: Set<string> = new Set([parentRunId])
 ): void {
-  const children = store.listRuns().filter((run) => run.parentRunId === parentRunId);
-  for (const child of children) {
-    if (visited.has(child.id)) continue;
-    visited.add(child.id);
-    const current = store.getRun(child.id);
+  for (const childId of store.childRunIds(parentRunId)) {
+    if (visited.has(childId)) continue;
+    visited.add(childId);
+    const current = store.getRun(childId);
     if (current === null || ["completed", "failed", "cancelled"].includes(current.status)) {
-      cancelNonterminalChildRuns(store, child.id, notifications, visited);
+      cancelNonterminalChildRuns(store, childId, notifications, visited);
       continue;
     }
     try {
-      transitionAgentFlowLifecycleRun(store, child.id, "cancel", notifications);
+      transitionAgentFlowLifecycleRun(store, childId, "cancel", notifications);
     } catch (error) {
-      const settled = store.getRun(child.id);
+      const settled = store.getRun(childId);
       if (!(error instanceof AgentFlowRunStateError)
           || error.code !== "AGENT_FLOW_RUN_TRANSITION"
           || settled === null
           || !["completed", "failed", "cancelled"].includes(settled.status)) throw error;
-      cancelNonterminalChildRuns(store, child.id, notifications, visited);
+      cancelNonterminalChildRuns(store, childId, notifications, visited);
     }
   }
 }
@@ -441,14 +440,7 @@ function completedStepsFromRun(store: AgentFlowRunStateStore, run: AgentFlowRunR
       && Array.isArray(waiting.completedSteps)) {
     return waiting.completedSteps.filter((step): step is string => typeof step === "string");
   }
-  const completedSteps: string[] = [];
-  const seen = new Set<string>();
-  for (const event of store.listEvents(run.id)) {
-    if (event.type !== "step.completed" || event.stepId === null || seen.has(event.stepId)) continue;
-    seen.add(event.stepId);
-    completedSteps.push(event.stepId);
-  }
-  return completedSteps;
+  return store.completedStepIds(run.id);
 }
 
 function closeCancelledInteraction(

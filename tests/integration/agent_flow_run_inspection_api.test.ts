@@ -1578,7 +1578,7 @@ steps:
       expect(() => parseActionAnswer('{"nested":[1e400]}')).toThrow("Input answer JSON numbers must be finite.");
       expect(() => parseActionAnswer(`${"[".repeat(51)}null${"]".repeat(51)}`))
         .toThrow("Input answer JSON cannot exceed 50 nested levels.");
-      expect(javascript).toContain("async function loadSection(id)");
+      expect(javascript).toContain("async function loadSection(id, incremental)");
       expect(javascript).toContain("appendSectionPage(id, view");
       expect(javascript).not.toContain("model.events");
       expect(javascript).toContain("navigator.clipboard.writeText");
@@ -1846,7 +1846,7 @@ steps:
       expect(await response.json()).toMatchObject({ runs: [{ id: "legacy-database" }] });
       const migrated = new Database(databasePath, { readonly: true });
       expect(migrated.query("SELECT value FROM run_state_metadata WHERE key = 'schema_version'").get())
-        .toEqual({ value: "5" });
+        .toEqual({ value: "6" });
       migrated.close();
     } finally {
       await server.close();
@@ -2183,3 +2183,284 @@ function decodeChunkedBody(body: string): string {
   }
   return decoded;
 }
+
+test("inspector keeps loaded step pages when live polling refreshes the visible tab", async () => {
+  const { AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT: js } = await import("../../src/runtime/run_inspection_ui");
+  const run = { id: "live", status: "running" };
+  let records = [{ dataset: { record: "step-299" }, open: true }];
+  const view = { panel: { hidden: false, replaceChildren() { records = []; }, append() {}, querySelector() { return {}; },
+    querySelectorAll() { return records; } },
+    loaded: true, count: 300, nextOffset: 300, loading: false };
+  const snapshot = { status: run.status, receipts: [], actions: [] };
+  const state = { selectedRunId: run.id, model: { run, lastSequence: 1, actionSnapshot: snapshot },
+    lastList: Date.now(), token: "token", runs: [run], sectionViews: { steps: view } };
+  const rendered: number[] = [];
+  const poll = vm.runInNewContext(`(function () {
+    ${js.slice(js.indexOf("async function poll()"), js.indexOf("  if (state.token) {"))}
+    ${js.slice(js.indexOf("async function loadSection("), js.indexOf("function appendSectionItems("))}
+    return poll;
+  })()`, {
+    state, document: {}, elements: { tokenPanel: { hidden: true }, workspace: { querySelector: () => ({ replaceWith() {} }) } },
+    runHeader() {}, renderRunList() {}, setConnection() {}, RUN_ID_HEADER: "run", EVENT_PAGE_SIZE: 100,
+    loadingPanel() {}, sectionHeading() {}, node() {}, textNode: () => ({ addEventListener() {} }),
+    appendSectionItems: (_id: string, _container: unknown, items: number[]) => {
+      rendered.push(...items);
+      records.push(...items.map(value => ({ dataset: { record: "step-" + value }, open: false })));
+    },
+    api: async (url: string) => {
+      if (url.endsWith("overview")) return { run, lastSequence: 2 };
+      if (url.endsWith("actions")) return snapshot;
+      const params = new URL(url, "http://localhost").searchParams;
+      const offset = Number(params.get("offset"));
+      const limit = Number(params.get("limit"));
+      if (limit > 200) throw new Error("API page too large");
+      return { items: Array.from({ length: limit }, (_, i) => offset + i), nextOffset: offset + limit };
+    }
+  }) as () => Promise<void>;
+  await poll();
+  await Bun.sleep(0);
+  expect(rendered).toEqual(Array.from({ length: 300 }, (_, i) => i));
+  expect(records.filter(item => item.open).map(item => item.dataset.record)).toEqual(["step-299"]);
+  expect(view.count).toBe(300);
+  expect(view.nextOffset).toBe(300);
+});
+
+test("inspector refreshes loaded review pages without keeping resolved runs", async () => {
+  const { AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT: js } = await import("../../src/runtime/run_inspection_ui");
+  const state = { token: "token", review: true, listRequestId: 0, lastList: 0, runs: [] as number[], nextCursor: null };
+  const rows = Array.from({ length: 301 }, (_, index) => index);
+  const requests: URLSearchParams[] = [];
+  const { loadRuns, poll } = vm.runInNewContext(`(function () {
+    ${js.slice(js.indexOf("async function poll()"), js.indexOf("  if (state.token) {"))}
+    ${js.slice(js.indexOf("async function loadRuns("), js.indexOf("function requireToken("))}
+    return { loadRuns, poll };
+  })()`, {
+    state, document: {}, elements: { tokenPanel: { hidden: true }, filter: { value: "docs" } },
+    URLSearchParams, renderRunList() {}, setConnection() {},
+    api: async (url: string) => {
+      const params = new URL(url, "http://localhost").searchParams;
+      requests.push(params);
+      const start = Number(params.get("before"));
+      const end = start + Number(params.get("limit"));
+      return { runs: rows.slice(start, end), nextCursor: end < rows.length ? String(end) : null };
+    }
+  });
+  await loadRuns(null, true);
+  // Trigger an overdue poll before the pagination response is committed.
+  const nextPage = loadRuns(null, true, state.nextCursor);
+  state.lastList = 0;
+  await Promise.all([poll(), nextPage]);
+  expect(state.runs.length).toBe(100);
+  for (let i = 0; i < 3; i++) await loadRuns(null, true, state.nextCursor);
+  expect(state.runs.length).toBe(250);
+  rows.splice(224, 1);
+  rows.unshift(-1);
+  state.lastList = 0;
+  await poll();
+  expect(state.runs).toEqual(rows.slice(0, 250));
+  expect(state.nextCursor).toBe("250");
+  expect(requests.every(q => q.get("review") === "1" && q.get("q") === "docs" && Number(q.get("limit")) <= 200)).toBe(true);
+});
+
+test("inspector freezes elapsed time for interrupted attempts", async () => {
+  const { AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT: js } = await import("../../src/runtime/run_inspection_ui");
+  const duration = vm.runInNewContext(js.slice(js.indexOf("function duration("), js.indexOf("function activateTab(")) + "duration");
+  const step = { stepId: "worker", status: "paused", startedAt: "2025-01-01T00:00:00Z", updatedAt: "2025-01-01T00:00:07Z" };
+  expect(duration(step)).toBe("0m 7s");
+  expect(duration({ ...step, status: "running" })).not.toBe("0m 7s");
+});
+
+test("automatic timeline updates recover after a transient fetch failure", async () => {
+  const { AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT: js } = await import("../../src/runtime/run_inspection_ui");
+  const run = { id: "live", status: "running" };
+  const timeline = { panel: { hidden: true, append() {}, querySelector() { return {}; } }, container: {}, loaded: true, count: 5,
+    sequence: 5, nextOffset: null, loading: false };
+  const state = { selectedRunId: run.id, model: { run, lastSequence: 6, actionSnapshot: { receipts: [] } }, lastList: Date.now(), token: "token",
+    sectionViews: { timeline } };
+  let attempts = 0;
+  const { poll, activateTab } = vm.runInNewContext(`(function () {
+    ${js.slice(js.indexOf("async function poll()"), js.indexOf("  if (state.token) {"))}
+    ${js.slice(js.indexOf("function activateTab("), js.indexOf("function appendSectionItems("))}
+    return { poll, activateTab };
+  })()`, {
+    state, document: {}, elements: { tokenPanel: { hidden: true } }, setConnection() {}, RUN_ID_HEADER: "run",
+    EVENT_PAGE_SIZE: 100, sectionError: () => ({ remove() {} }), appendSectionItems() {},
+    api: async (url: string) => {
+      if (url.endsWith("overview")) return { run, lastSequence: 6 };
+      if (!url.includes("section=events&after=5")) throw new Error("unexpected URL");
+      if (++attempts === 1) throw new Error("offline");
+      return { items: [{ sequence: 6 }], lastSequence: 6, more: false };
+    }
+  });
+  await poll();
+  await Bun.sleep(0);
+  expect(attempts).toBe(0);
+  activateTab("timeline", { children: [] }, new Map([["timeline", timeline.panel]]));
+  await Bun.sleep(0);
+  expect(attempts).toBe(1);
+  await poll();
+  await Bun.sleep(0);
+  expect(attempts).toBe(2);
+  expect(timeline.sequence).toBe(6);
+  expect(timeline.count).toBe(6);
+});
+
+for (const stale of ["status", "updatedAt", "both reads"]) test("inspector withholds mismatched controls for " + stale, async () => {
+  const { AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT: js } = await import("../../src/runtime/run_inspection_ui");
+  const run = { id: "live", status: "completed", updatedAt: "new" };
+  const state = { detailRequestId: 0, token: "token", lastList: Date.now(), runs: [run],
+    model: null as { actionSnapshot: { actions: string[] } } | null };
+  const seen: string[][] = [];
+  let reads = 0;
+  const controls = (snapshot: { actions: string[] }) => { seen.push(snapshot.actions); };
+  const inspector = vm.runInNewContext(`(function () {
+    ${js.slice(js.indexOf("async function poll()"), js.indexOf("  if (state.token) {"))}
+    ${js.slice(js.indexOf("async function selectRun("), js.indexOf("function runHeader("))}
+    return { poll, selectRun };
+  })()`, {
+    state, document: {}, elements: { tokenPanel: { hidden: true }, loadingTemplate: { content: { cloneNode() {} } },
+      workspace: { replaceChildren() {}, querySelector: () => ({ replaceWith() {} }) } },
+    RUN_ID_HEADER: "run", renderRunList() {}, runHeader() {}, setConnection() {}, renderReceipts() {},
+    renderModel() { controls(state.model!.actionSnapshot); },
+    renderActionPanel: controls,
+    api: async (url: string) => {
+      if (url.endsWith("overview")) return { run, lastSequence: 2 };
+      const earlier = ++reads <= (stale === "both reads" ? 2 : 1);
+      return { runId: run.id, status: earlier && stale !== "updatedAt" ? "running" : run.status,
+        updatedAt: earlier && stale === "updatedAt" ? "old" : run.updatedAt,
+        actions: earlier ? ["pause"] : [], receipts: [], guard: earlier ? "old" : "new" };
+    }
+  });
+  await inspector.selectRun(run.id);
+  expect(seen).toEqual([[]]);
+  expect(reads).toBe(2);
+  await inspector.poll();
+  expect(reads).toBe(stale === "both reads" ? 3 : 2);
+});
+
+test("reopening a failed evidence preview retries once and replaces the error", async () => {
+  const { AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT: js } = await import("../../src/runtime/run_inspection_ui");
+  let attempts = 0;
+  const rows: Array<{ textContent: string }> = [];
+  const preview = vm.runInNewContext(js.slice(js.indexOf("function preview("), js.indexOf("function renderArtifacts(")) + "preview", {
+    RUN_ID_HEADER: "run", URLSearchParams,
+    node: () => ({ dataset: {}, classList: new Set<string>(), append(...items: Array<{ textContent: string }>) { rows.push(...items); } }),
+    textNode: (_tag: string, textContent: string) => ({ textContent, classList: new Set<string>() }),
+    api: async () => {
+      if (++attempts === 1) throw new Error("offline");
+      return { text: "checked" };
+    }
+  });
+  const details = preview("example", "patch.md", "digest", true);
+  await details.ontoggle();
+  expect(rows.at(-1)?.textContent).toContain("offline");
+  details.open = false;
+  await details.ontoggle();
+  details.open = true;
+  await Promise.all([details.ontoggle(), details.ontoggle()]);
+  await details.ontoggle();
+  expect(attempts).toBe(2);
+  expect(rows).toHaveLength(3);
+  expect(rows.at(-1)?.textContent).toBe("checked");
+});
+
+test("live child links and budget usage refresh without parent events", async () => {
+  const { AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT: js } = await import("../../src/runtime/run_inspection_ui");
+  const run = { id: "parent", status: "running" };
+  const overview = { run, lastSequence: 8, children: ["worker"], budgets: [{ kind: "model_calls", used: 2, limit: 3 }] };
+  const state = { token: "token", lastList: Date.now(), selectedRunId: run.id, sectionViews: {}, runs: [run],
+    model: { ...overview, children: [], budgets: [], actionSnapshot: { receipts: [] } } };
+  let headers = 0;
+  const poll = vm.runInNewContext(`(function () {
+    ${js.slice(js.indexOf("async function poll()"), js.indexOf("  if (state.token) {"))}
+    return poll;
+  })()`, {
+    state, document: {}, elements: { tokenPanel: { hidden: true }, workspace: { querySelector: () => ({ replaceWith() {} }) } },
+    RUN_ID_HEADER: "run", api: async () => overview, runHeader() { headers++; }, setConnection() {}
+  });
+  await poll();
+  expect(headers).toBe(1);
+  expect(state.model.children).toEqual(overview.children);
+  expect(state.model.budgets).toEqual(overview.budgets);
+});
+
+test("inspector drafts survive availability changes only for matching evidence", async () => {
+  const { AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT: js } = await import("../../src/runtime/run_inspection_ui");
+  const capture = vm.runInNewContext("(" + js.slice(js.indexOf("function pendingActionDraft("), js.indexOf("async function readRunDetails(")) + ")");
+  const waiting = { stepId: "gate", evidence: [{ path: "draft", checksum: "one" }] };
+  const before = { runId: "run", guard: "same", waiting, actions: [{ enabled: true }] };
+  const unavailable = { ...before, actions: [{ enabled: false }] };
+  const panel = { querySelector: (selector: string) => ({ value: selector.startsWith("#") ? "answer" : "note" }) };
+  const draft = capture(before, unavailable, panel);
+  expect(draft).toEqual({ answer: "answer", note: "note" });
+  expect(capture(unavailable, before, { querySelector: () => null }, draft)).toEqual(draft);
+  for (const change of [{ guard: "other" }, { runId: "other" }, { waiting: { ...waiting, evidence: [] } }, { readOnly: true }])
+    expect(capture(before, { ...before, ...change }, panel, draft)).toBeNull();
+});
+
+test("failed inspector filters stay visible through detail refreshes until the list recovers", async () => {
+  const { AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT: js } = await import("../../src/runtime/run_inspection_ui");
+  const state = { token: "token", review: true, listRequestId: 0, listQuery: "q=&review=0", runs: [{ id: "old" }],
+    selectedRunId: "old", model: { run: { id: "old" } } };
+  let workspaceErrors = 0;
+  let failed = true;
+  let rail = "";
+  const { loadRuns, renderRunList } = vm.runInNewContext(`(function () {
+    ${js.slice(js.indexOf("async function loadRuns("), js.indexOf("async function selectRun("))}
+    return { loadRuns, renderRunList };
+  })()`, {
+    state, document: {}, URLSearchParams, setConnection() {}, renderRailState(message: string) { rail = message; },
+    renderError() { workspaceErrors++; },
+    elements: { tokenPanel: { hidden: true }, filter: { value: "" }, runList: {
+      scrollTop: 0, contains() { return false; }, replaceChildren() { rail = ""; }, append() { rail = "run card"; }
+    } },
+    node: () => ({ dataset: {}, append() {}, addEventListener() {} }), statusBadge() {}, textNode() {}, formatDate() {},
+    api: async () => {
+      if (failed) throw new Error("offline");
+      return { runs: [], nextCursor: null };
+    }
+  });
+  await loadRuns(null, true);
+  expect(rail).toContain("Could not load runs");
+  renderRunList();
+  expect(rail).toContain("Could not load runs");
+  await loadRuns(state.selectedRunId);
+  expect(rail).toContain("Could not load runs");
+  expect(workspaceErrors).toBe(0);
+  failed = false;
+  await loadRuns(null, true);
+  expect(rail).toBe("No pending reviews.");
+});
+
+test("rail refresh superseding a full refresh preserves pending run details", async () => {
+  const { AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT: js } = await import("../../src/runtime/run_inspection_ui");
+  const state = { listRequestId: 0, detailRequestId: 0, model: null, review: false };
+  const run = { id: "pending" };
+  let finishDetails!: () => void;
+  let finishRefresh!: () => void;
+  const details = new Promise<void>(resolve => { finishDetails = resolve; });
+  const refresh = new Promise<void>(resolve => { finishRefresh = resolve; });
+  const { loadRuns, selectRun } = vm.runInNewContext(`(function () {
+    ${js.slice(js.indexOf("async function loadRuns("), js.indexOf("function requireToken("))}
+    ${js.slice(js.indexOf("async function selectRun("), js.indexOf("function runHeader("))}
+    return { loadRuns, selectRun };
+  })()`, {
+    state, URLSearchParams, RUN_ID_HEADER: "run", renderRunList() {}, renderRailState() {}, setConnection() {}, renderModel() {},
+    elements: { filter: { value: "" }, tokenPanel: { hidden: true }, loadingTemplate: { content: { cloneNode() {} } },
+      workspace: { replaceChildren() {} } },
+    async readRunDetails() { await details; return [{ run }, {}]; },
+    async api(url: string) {
+      if (url.includes("review=0")) await refresh;
+      return { runs: [run] };
+    }
+  });
+  const selection = selectRun(run.id);
+  const full = loadRuns(run.id);
+  state.review = true;
+  await loadRuns(null, true);
+  finishRefresh();
+  await full;
+  finishDetails();
+  await selection;
+  expect(state.model).toMatchObject({ run });
+});

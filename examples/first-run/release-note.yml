@@ -1,0 +1,18 @@
+name: release-note
+version: 1
+style: pipeline
+maturity: draft
+
+steps:
+  - id: draft
+    type: input_request
+    question: What changed for users?
+    save_as: note.md
+
+  - id: review
+    type: approval
+    reviewer: human
+    message: Is this note ready to share?
+    artifacts: [note.md]
+    on_approve: complete
+    on_reject: cancel

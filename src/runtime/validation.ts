@@ -1,3 +1,4 @@
+import { nestedExecutionFields } from "./step_traversal";
 import path from "node:path";
 import type {
   AgentFlowWorkflow,
@@ -12,7 +13,7 @@ import {
   policyGlobLayersHaveWritablePath,
   type AgentFlowProviderKindResolver
 } from "./policy_utils";
-import { normalizeAgentFlowArtifactPath } from "./run_state";
+import { isNormalizedStaticAgentFlowArtifactPath, normalizeAgentFlowArtifactPath } from "./run_state";
 import {
   MAX_AGENT_FLOW_SESSION_CONTEXT_ENTRIES,
   MAX_AGENT_FLOW_SESSION_INPUTS
@@ -25,7 +26,8 @@ import {
 import {
   AGENT_FLOW_AMBIGUOUS_SUCCESS_TARGET_CODE,
   agentFlowAmbiguousSuccessTargetMessage,
-  agentFlowStepHasAmbiguousSuccessTarget
+  agentFlowStepHasAmbiguousSuccessTarget,
+  normalizedTarget
 } from "./success_routing";
 import { validateAgentFlowNotifications } from "./notifications";
 import { agentFlowPathLooksSensitive } from "./execution_security";
@@ -35,7 +37,13 @@ import { defaultAgentFlowApprovalOutputPath } from "./approval";
 import { defaultAgentFlowDecisionRecordPath } from "./decision_record";
 import {
   AgentFlowDisagreementError,
-  collectAgentFlowReviewCycleStepIds,
+  stepControlRoutes,
+  successRoutes,
+  executionReachability,
+  reachableFrom,
+  isReviewBoundary,
+  reviewMembers,
+  workflowReviewCycleStepIds,
   defaultAgentFlowDisagreementOutputPath,
   parseAgentFlowDisagreementPolicy
 } from "./disagreement";
@@ -81,6 +89,7 @@ const STEP_TYPES = new Set([
   "condition",
   "consult",
   "decision_record",
+  "external_action",
   "handoff",
   "input_request",
   "loop",
@@ -168,6 +177,71 @@ export function validateAgentFlowWorkflow(
   validateApprovals(executableContexts, errors);
   validateApprovalInvalidation(workflow, executableContexts, errors);
   validateParallelContracts(workflow, executableContexts, errors);
+  const jumps = new Set(executableContexts.flatMap(c => directTargets(c.step)));
+  const receiptOwners = new Map<string, StepContext[]>();
+  for (const context of executableContexts) {
+    const { step, type } = context;
+    if (type === "loop" || (type === "parallel" && executableReviewGroup(workflow, step))) {
+      for (const field of ["output", "outputs"]) {
+        if (step[field] !== undefined) addStepIssue(errors, context, `workflow.${type}.outputs`, field,
+          "Declare outputs on the steps inside this container.");
+      }
+    }
+    if (type === "handoff") {
+      for (const field of ["output", "outputs"]) {
+        if (step[field] !== undefined) addStepIssue(errors, context, "workflow.handoff.outputs", field,
+          "Handoffs transfer existing evidence and cannot declare outputs.");
+      }
+      if (!supportedPauseOrFailPolicy(step)) addStepIssue(errors, context, "workflow.handoff.failure.unsupported", "on_failure",
+        "Handoffs support only on_failure.then set to pause or fail.");
+    }
+    if (type === "handoff" && step.from && step.to && (!Array.isArray(step.artifacts) || !step.artifacts.length ||
+        !step.artifacts.every(isNormalizedStaticAgentFlowArtifactPath) || !validHandoffSessions(workflow, step)))
+      addStepIssue(errors, context, "workflow.handoff.invalid", "artifacts", "Handoffs require distinct, statically named, declared sessions and normalized artifact paths.");
+    if (type === "parallel" && executableReviewGroup(workflow,step) &&
+        ((step.steps ?? step.branches) as AgentFlowWorkflowStep[]).some(child => jumps.has(String(child.id).trim())))
+      addStepIssue(errors, context, "workflow.parallel.branch.route", "steps", "Route to the review group instead of a single member.");
+    if (type === "external_action") {
+      if (step.on_failure !== undefined)
+        addStepIssue(errors, context, "workflow.external.on_failure", "on_failure", "External actions use receipt recovery and cannot declare on_failure.");
+      if (step.outputs !== undefined)
+        addStepIssue(errors, context, "workflow.external.outputs", "outputs", "Use output for the single action receipt.");
+      const consent = step.staging_consent === undefined ? undefined
+        : workflow.steps.find(candidate => nonEmptyString(candidate.id) === nonEmptyString(step.staging_consent));
+      if (step.staging_consent !== undefined) {
+        if (consent?.type !== "approval" || consent.reviewer !== "human" || nonEmptyString(consent.id) === nonEmptyString(step.approval) ||
+            nonEmptyString(consent.on_approve) !== nonEmptyString(step.approval) || JSON.stringify(consent.artifacts) !== JSON.stringify(step.artifacts)) {
+          addStepIssue(errors, context, "workflow.external.staging_consent", "staging_consent",
+            "Staging consent must be a separate human approval for the same evidence leading to the action approval.");
+        }
+      }
+      const gate = workflow.steps.find(candidate => nonEmptyString(candidate.id) === nonEmptyString(step.approval));
+      const receipt = nonEmptyString(step.output);
+      if (receipt && [gate, consent].some(approval => approval && stepOutputs(approval).includes(receipt))) {
+        addStepIssue(errors, context, "workflow.external.receipt_collision", "output",
+          "An action receipt cannot replace the decision from its approval or staging consent.");
+      } else if (receipt && context.id) {
+        const owners = receiptOwners.get(receipt) ?? [];
+        owners.push(context);
+        receiptOwners.set(receipt, owners);
+      }
+      if (context.depth !== 0 || gate?.type !== "approval" || gate.reviewer !== "human" || nonEmptyString(gate.on_approve) !== nonEmptyString(step.id) ||
+          JSON.stringify(gate.artifacts) !== JSON.stringify(step.artifacts) ||
+          (step.output !== undefined && (!isNormalizedStaticAgentFlowArtifactPath(step.output) ||
+            (Array.isArray(step.artifacts) && step.artifacts.includes(step.output)))))
+        addStepIssue(errors,context,"workflow.external.approval","approval",
+          "Each top-level action needs a dedicated human approval on matching evidence and a separate receipt path.");
+    }
+    if (type === "review" && step.focus !== undefined && nonEmptyString(step.focus) === undefined)
+      addStepIssue(errors, context, "workflow.review.focus", "focus", "Review focus must be a non-empty string.");
+    if (type === "parallel" && step.max_concurrency !== undefined &&
+        (!Number.isSafeInteger(step.max_concurrency) || Number(step.max_concurrency) < 1))
+      addStepIssue(errors, context, "workflow.parallel.concurrency", "max_concurrency", "Expected a positive concurrency limit.");
+    if (type === "external_action" && (!nonEmptyString(step.integration) || !nonEmptyString(step.approval)
+        || !Array.isArray(step.artifacts) || !step.artifacts.length || !step.artifacts.every(isNormalizedStaticAgentFlowArtifactPath)))
+      addStepIssue(errors, context, "workflow.external.invalid", "integration", "External actions require an integration, approval and static artifacts.");
+  }
+  if (receiptOwners.size) validateReceiptOwners(workflow, executableContexts, receiptOwners, errors);
   validateParallelWriters(workflow, executableContexts, errors);
   const reviewContexts = [
     ...contexts,
@@ -278,11 +352,12 @@ function validateConditionExpressions(
   errors: AgentFlowWorkflowIssue[]
 ): void {
   for (const context of contexts) {
-    if (context.type !== "condition") continue;
-    const branches = Array.isArray(context.step.branches) ? context.step.branches : [];
+    const loop = context.type === "loop" && context.step.until !== undefined;
+    if (context.type !== "condition" && !loop) continue;
+    const branches = !loop && Array.isArray(context.step.branches) ? context.step.branches : [];
     const usesBranches = branches.length > 0;
     const expressions: Array<{ value: AgentFlowYamlValue | undefined; path: string }> = usesBranches ? [] : [
-      { value: context.step.if, path: `${context.path}.if` }
+      loop ? { value: context.step.until, path: `${context.path}.until` } : { value: context.step.if, path: `${context.path}.if` }
     ];
     if (usesBranches) {
       branches.forEach((branch, index) => {
@@ -293,10 +368,10 @@ function validateConditionExpressions(
       const value = typeof expression.value === "string" && expression.value.trim().length > 0
         ? expression.value
         : undefined;
-      const expressionError = value === undefined ? undefined : agentFlowConditionExpressionError(value);
+      const expressionError = value === undefined ? (loop ? "Loop until requires a condition." : undefined) : agentFlowConditionExpressionError(value);
       if (expressionError !== undefined) {
         errors.push({
-          code: "workflow.condition.expression.unsupported",
+          code: loop ? "workflow.loop.until.invalid" : "workflow.condition.expression.unsupported",
           message: expressionError,
           path: expression.path,
           ...(context.id === undefined ? {} : { stepId: context.id })
@@ -336,6 +411,7 @@ function validateConditionExpressions(
       }
     }
 
+    if (loop) continue;
     const targets: Array<{ value: AgentFlowYamlValue | undefined; path: string }> = [
       { value: context.step.then, path: `${context.path}.then` },
       { value: context.step.else, path: `${context.path}.else` }
@@ -396,7 +472,7 @@ export function lintAgentFlowWorkflow(
   lintReviewCycles(workflow, warnings);
   lintCommands(contexts, warnings);
   lintComplexity(contexts, warnings);
-  lintArtifactOverwrites(contexts, warnings);
+  lintArtifactOverwrites(workflow.steps, contexts, warnings);
 
   return { warnings };
 }
@@ -987,6 +1063,11 @@ function validateRequiredStepFields(context: StepContext, errors: AgentFlowWorkf
     }
   }
 
+  if (context.step.require_change_reason !== undefined && (context.type !== "approval"
+      || context.step.reviewer !== "human" || typeof context.step.require_change_reason !== "boolean")) {
+    addStepIssue(errors, context, "workflow.approval.reason.invalid", "require_change_reason",
+      "require_change_reason must be a boolean on a human approval.");
+  }
   if (context.type === "condition") {
     const hasBranches = Array.isArray(context.step.branches) && context.step.branches.length > 0;
     const hasInlineCondition = nonEmptyString(context.step.if) !== undefined && nonEmptyString(context.step.then) !== undefined;
@@ -1322,20 +1403,12 @@ function nestedStepLists(
     }
   }
 
-  if (step.type === "parallel" && Array.isArray(step.branches)) {
+  if (nonEmptyString(step.type) === "parallel" && Array.isArray(step.branches)) {
     step.branches.forEach((branch, branchIndex) => {
-      if (!isRecord(branch)) {
-        return;
-      }
-
-      for (const field of ["body", "steps"]) {
-        if (Array.isArray(branch[field])) {
-          lists.push({
-            entries: branch[field] as AgentFlowYamlValue[],
-            path: `${stepPath}.branches[${branchIndex}].${field}`
-          });
-        }
-      }
+      if (!isRecord(branch)) return;
+      // Branch entries can themselves be parallel steps. Include their
+      // nested lists at every depth, even on a direct jump past the group.
+      lists.push(...nestedStepLists(branch as AgentFlowWorkflowStep, `${stepPath}.branches[${branchIndex}]`));
     });
   }
 
@@ -1602,12 +1675,29 @@ function validateSessionReferences(
   }
 }
 
+export function invalidLoopBounds(step: AgentFlowWorkflowStep): string[] {
+  return ["max_iterations", "max_duration_seconds", "max_duration_minutes", "every_seconds"].filter(field => {
+    const value = step[field];
+    if (value === undefined) return false;
+    if (typeof value !== "number" || value < 0 || (value === 0 && field !== "every_seconds")) return true;
+    if (field === "max_iterations") return !Number.isSafeInteger(value);
+    return !Number.isFinite(value * (field === "max_duration_minutes" ? 60_000 : 1_000));
+  });
+}
+
 function validateLoopBounds(contexts: StepContext[], errors: AgentFlowWorkflowIssue[]): void {
   for (const context of contexts) {
     if (context.type !== "loop") {
       continue;
     }
 
+    if (context.step.on_failure !== undefined) {
+      addStepIssue(errors, context, "workflow.loop.on_failure.unsupported", "on_failure",
+        "Loop limits are terminal and do not support on_failure. Configure failure handling on body steps.");
+    }
+    for (const field of invalidLoopBounds(context.step)) {
+      addStepIssue(errors, context, "workflow.loop.bound.invalid", field, `Invalid loop ${field}.`);
+    }
     const bounded = ["max_iterations", "max_duration_seconds", "max_duration_minutes"]
       .some((field) => typeof context.step[field] === "number" && Number(context.step[field]) > 0);
 
@@ -1628,10 +1718,13 @@ function validateControlFlowCycles(
   contexts: StepContext[],
   errors: AgentFlowWorkflowIssue[]
 ): void {
-  const graph = buildControlFlowGraph(contexts);
+  // A bounded iteration is not an explicit cycle, but completing the loop
+  // can still route back into it through another step.
+  const graph = buildControlFlowGraph(contexts, contexts.some(context => context.type === "loop")
+    ? executionReachability(workflow.steps, { includeIterations: false }) : undefined);
   const cyclicContexts = contexts.filter((context) => context.id !== undefined && nodeParticipatesInCycle(context.id, graph));
   const components = cyclicComponents(cyclicContexts, graph).filter((component) =>
-    !(workflow.style === "collaborative" && component.some((context) => context.type === "review"))
+    !(workflow.style === "collaborative" && component.some((context) => isReviewBoundary(context.step)))
   );
 
   const limits = isRecord(workflow.limits) ? workflow.limits : undefined;
@@ -1777,6 +1870,7 @@ function validateInputReferences(
   const inputs = new Set(Object.keys(workflow.inputs ?? {}));
   const seen = new Set<string>();
   const parsedConditionPaths = new Set(contexts.flatMap((context) => {
+    if (context.type === "loop") return [`${context.path}.until`];
     if (context.type !== "condition") return [];
     const paths = [`${context.path}.if`];
     if (Array.isArray(context.step.branches)) {
@@ -1825,6 +1919,34 @@ function validateInputReferences(
 function isWorkflowExpressionPath(path: string): boolean {
   return /(?:^|\.)(?:if|until|condition|when|while)$/.test(path) ||
     /(?:^|\.)short_circuit_if\[\d+\]$/.test(path);
+}
+
+function validateReceiptOwners(
+  workflow: AgentFlowWorkflow,
+  contexts: StepContext[],
+  actions: Map<string, StepContext[]>,
+  errors: AgentFlowWorkflowIssue[]
+): void {
+  // Only earlier producers on a path to dispatch can occupy its receipt.
+  // The graph enters parallel reviewers through the group, not individually.
+  let routes: ReturnType<typeof executionReachability> | undefined;
+  for (const { step, id } of contexts) {
+    if (!id) continue;
+    const outputs = isReviewBoundary(step) ? reviewMembers(step).flatMap(stepOutputs) : stepOutputs(step);
+    let after: Set<string> | undefined;
+    for (const output of outputs) {
+      const targets = actions.get(normalizeArtifactPath(output));
+      if (!targets || (targets.length === 1 && targets[0]?.id === id)) continue;
+      routes ??= executionReachability(workflow.steps);
+      if (!routes.reachable.has(id)) continue;
+      after ??= reachableFrom(id, routes.graph);
+      for (const action of targets) {
+        if (!action.id || action.id === id || !after.has(action.id)) continue;
+        addStepIssue(errors, action, "workflow.external.receipt_collision", "output",
+          `Step "${id}" can already own artifact "${output}". Use a distinct receipt path.`);
+      }
+    }
+  }
 }
 
 function validateArtifactOutputs(
@@ -1883,7 +2005,7 @@ function validateDisagreementArtifactOutputs(
     return;
   }
   if (policy.strategy === "ask_user" || policy.strategy === "fail") return;
-  const reservations = [...collectAgentFlowReviewCycleStepIds(workflow.steps)].map((reviewId) => {
+  const reservations = [...workflowReviewCycleStepIds(workflow)].map((reviewId) => {
     const firstOutput = defaultAgentFlowDisagreementOutputPath(reviewId, 1);
     return { reviewId, prefix: firstOutput.slice(0, firstOutput.lastIndexOf("/") + 1) };
   });
@@ -2296,9 +2418,21 @@ function validateReviewArtifactPaths(
   } catch {
     // The collaboration validator reports missing or malformed disagreement policies.
   }
-  const graph = buildControlFlowGraph(contexts);
+  const cyclicReviews = disagreementUsesResolver ? workflowReviewCycleStepIds(workflow) : new Set<string>();
   for (const context of contexts) {
+    if (context.type === "parallel" && context.id && cyclicReviews.has(context.id)) {
+      const paths = reviewMembers(context.step).flatMap(member =>
+        [...stringList(member.artifacts), ...stringList(member.outputs)]);
+      if (new Set(paths).size > MAX_AGENT_FLOW_SESSION_INPUTS) {
+        addStepIssue(errors, context, "workflow.review.disagreement.inputs.limit", "artifacts",
+          `The group resolver may receive at most ${MAX_AGENT_FLOW_SESSION_INPUTS} shared inputs and review outputs.`);
+      }
+    }
     if (context.type !== "review") continue;
+    if (context.step.output !== undefined) {
+      addStepIssue(errors, context, "workflow.review.output.unsupported", "output",
+        "Reviews must declare their result artifacts in outputs. Remove the singular output field.");
+    }
     if (context.step.on_failure !== undefined) {
       addStepIssue(
         errors,
@@ -2312,8 +2446,7 @@ function validateReviewArtifactPaths(
       ...stringList(context.step.artifacts),
       ...stringList(context.step.outputs)
     ]).size;
-    if (disagreementUsesResolver && context.id !== undefined
-        && nodeParticipatesInCycle(context.id, graph)
+    if (context.id !== undefined && cyclicReviews.has(context.id)
         && disagreementInputCount > MAX_AGENT_FLOW_SESSION_INPUTS) {
       addStepIssue(
         errors,
@@ -2684,6 +2817,18 @@ function validateParallelWriters(
   }
 }
 
+export function validHandoffSessions(workflow: AgentFlowWorkflow, step: AgentFlowWorkflowStep): boolean {
+  const from = normalizedTarget(step.from);
+  const to = normalizedTarget(step.to);
+  return !!from && !!to && from !== to && Object.hasOwn(workflow.sessions ?? {}, from) && Object.hasOwn(workflow.sessions ?? {}, to);
+}
+
+function supportedPauseOrFailPolicy(step: AgentFlowWorkflowStep): boolean {
+  const policy = step.on_failure;
+  return policy === undefined || (isRecord(policy) && Object.keys(policy).length === 1 &&
+    ["pause", "fail"].includes(nonEmptyString(policy.then) ?? ""));
+}
+
 function validateParallelContracts(
   workflow: AgentFlowWorkflow,
   contexts: StepContext[],
@@ -2691,6 +2836,10 @@ function validateParallelContracts(
 ): void {
   for (const context of contexts) {
     if (context.type !== "parallel") continue;
+    if (isReviewBoundary(context.step) && !supportedPauseOrFailPolicy(context.step)) {
+      addStepIssue(errors, context, "workflow.parallel.failure.unsupported", "on_failure",
+        "Parallel reviews support only on_failure.then set to pause or fail.");
+    }
 
     if (workflow.style === "collaborative") {
       const strategy = nonEmptyString(context.step.strategy);
@@ -2888,7 +3037,7 @@ function validateCollaborativeReviewBounds(
     return;
   }
 
-  const cyclicReviewIds = collectAgentFlowReviewCycleStepIds(workflow.steps);
+  const cyclicReviewIds = workflowReviewCycleStepIds(workflow);
   const cyclicReviews = contexts.filter((context) =>
     context.type === "review" && context.id !== undefined && cyclicReviewIds.has(context.id)
   );
@@ -2922,6 +3071,14 @@ function validateCollaborativeReviewBounds(
     return;
   }
   if (policy.strategy !== "owner_decides") return;
+  for (const context of contexts) {
+    if (context.type !== "parallel" || !context.id || !cyclicReviewIds.has(context.id)) continue;
+    const owners = new Set(reviewMembers(context.step).map(member => nonEmptyString(member.subject)));
+    if (owners.size !== 1) {
+      addStepIssue(errors, context, "workflow.collaboration.on_disagreement.owner.ambiguous", "subject",
+        "Parallel reviews with owner_decides must name the same subject.");
+    }
+  }
   for (const context of cyclicReviews) {
     const ownerId = nonEmptyString(context.step.subject);
     const owner = ownerId === undefined ? undefined : workflow.sessions?.[ownerId];
@@ -3045,12 +3202,13 @@ function lintComplexity(contexts: StepContext[], warnings: AgentFlowWorkflowIssu
 }
 
 function lintArtifactOverwrites(
+  steps: AgentFlowWorkflowStep[],
   contexts: StepContext[],
   warnings: AgentFlowWorkflowIssue[]
 ): void {
   const producers = new Map<string, StepContext[]>();
   const seenOutputs = new Map<string, StepContext>();
-  const dominators = controlFlowDominators(contexts);
+  const dominators = controlFlowDominators(steps, contexts);
 
   for (const context of contexts) {
     for (const { output, outputContext } of stepOutputContexts(context)) {
@@ -3305,13 +3463,16 @@ function sessionReferenceFields(type: string | undefined): string[] {
   }
 }
 
+function artifactInputs(step: AgentFlowWorkflowStep): string[] {
+  return ["approval", "challenge", "consult", "decision_record", "review", "handoff", "external_action"].includes(nonEmptyString(step.type) ?? "")
+    ? stringList(step.artifacts)
+    : [];
+}
+
 function stepInputs(step: AgentFlowWorkflowStep): string[] {
   const inputs = nestedStrings(step.inputs);
   const input = nonEmptyString(step.input);
-  const artifacts = ["approval", "challenge", "consult", "decision_record", "review"].includes(String(step.type))
-    ? stringList(step.artifacts)
-    : [];
-  return [...inputs, ...(input === undefined ? [] : [input]), ...artifacts];
+  return [...inputs, ...(input === undefined ? [] : [input]), ...artifactInputs(step)];
 }
 
 function stepOutputs(step: AgentFlowWorkflowStep): string[] {
@@ -3334,17 +3495,11 @@ function nestedStepOutputs(step: AgentFlowWorkflowStep): string[] {
   return [...stepOutputs(step), ...nested];
 }
 
-function nestedExecutionFields(step: AgentFlowWorkflowStep): string[] {
-  return step.type === "parallel" ? ["branches", "body", "steps"] : ["body", "steps"];
-}
-
 function inputField(step: AgentFlowWorkflowStep): string {
   if (nonEmptyString(step.input) !== undefined) {
     return "input";
   }
-  return ["approval", "challenge", "consult", "decision_record", "review"].includes(String(step.type)) && stringList(step.artifacts).length > 0
-    ? "artifacts"
-    : "inputs";
+  return artifactInputs(step).length > 0 ? "artifacts" : "inputs";
 }
 
 function outputField(step: AgentFlowWorkflowStep): string {
@@ -3355,10 +3510,23 @@ function outputField(step: AgentFlowWorkflowStep): string {
 }
 
 function directTargets(step: AgentFlowWorkflowStep): string[] {
-  return stepTargetReferences(step, "").map((target) => target.value);
+  const targets = successRoutes(step);
+  const failure = step.on_failure;
+  if (!isRecord(failure) || step.type === "result" || step.type === "manual_gate") return targets;
+  // Direct failure policies are never named routes. Recovery handlers
+  // resolve named routes first, including a return to the failed step.
+  for (const handler of [failure.on_remediated, failure.on_unresolved]) {
+    if (!isRecord(handler)) continue;
+    const target = nonEmptyString(handler.return_to) ?? nonEmptyString(handler.then);
+    if (target && !isDynamicReference(target)) targets.push(target);
+  }
+  return targets;
 }
 
-function buildControlFlowGraph(contexts: StepContext[]): Map<string, string[]> {
+function buildControlFlowGraph(
+  contexts: StepContext[],
+  execution?: ReturnType<typeof executionReachability>
+): Map<string, string[]> {
   const idCounts = new Map<string, number>();
   contexts.forEach((context) => {
     if (context.id !== undefined) {
@@ -3394,14 +3562,59 @@ function buildControlFlowGraph(contexts: StepContext[]): Map<string, string[]> {
       const id = first === undefined ? undefined : nonEmptyString(first.id);
       return id !== undefined && ids.has(id) ? [id] : [];
     });
-    const explicit = [...directTargets(context.step).filter((target) => ids.has(target)), ...nestedEntries];
-    const next = !hasPrimaryControlTarget(context.step, ids) && context.type !== "result" ? fallthrough.get(context.id) : undefined;
+    // Use actual loop body exits. Keep the structural entries
+    // for parallel branches without their own independent execution route.
+    if (execution?.reachable.has(context.id)) {
+      const edges = execution.graph.get(context.id)!;
+      return [[context.id, [...new Set([...edges, ...nestedEntries])]] as const];
+    }
+    const { targets, canAdvance } = stepControlRoutes(context.step, ids);
+    const explicit = [...targets.filter(target => ids.has(target)), ...nestedEntries];
+    const next = canAdvance ? fallthrough.get(context.id) : undefined;
     return [[context.id, [...new Set(next === undefined ? explicit : [...explicit, next])]] as const];
   }));
 }
 
-function controlFlowDominators(contexts: StepContext[]): Map<string, Set<string>> {
-  const graph = buildControlFlowGraph(contexts);
+// Validation and simulation can describe operations that this executor cannot schedule.
+// Consider both condition arms, nested bodies, recovery routes and the continuation
+// behind a successful pause. A jump directly to a branch does not enter its container.
+export function executionBlockers(workflow: AgentFlowWorkflow): string[] {
+  return executionPreflight(workflow).blockers;
+}
+
+export function executionPreflight(workflow: AgentFlowWorkflow) {
+  const contexts = collectStepContexts(workflow.steps);
+  const reachableGroups = new Set<string>();
+  const blockers: string[] = [];
+  if (!contexts.some(({ type }) => type === "parallel" || type === "handoff")) return { blockers, reachableGroups };
+  contexts.push(...collectDirectParallelBranchContexts(workflow.steps).filter(entry => entry.type !== undefined));
+  const reviewChildren = new Set(contexts.flatMap(({ type, step }) =>
+    type === "parallel" && executableReviewGroup(workflow, step)
+      ? reviewMembers(step).map(child => String(child.id).trim()) : []));
+  const { reachable, untypedFallthrough } = executionReachability(workflow.steps);
+  for (const source of untypedFallthrough) {
+    blockers.push(`Workflow ${workflow.name} step ${source} falls through to an untyped parallel branch. This path is simulation-only.`);
+  }
+  for (const { step, type, id } of contexts) {
+    if (!id || !reachable.has(id)) continue;
+    if (type === "parallel") reachableGroups.add(id);
+    if ((type === "parallel" && !executableReviewGroup(workflow, step)) ||
+        (type === "handoff" && (step.output !== undefined || step.outputs !== undefined ||
+          !supportedPauseOrFailPolicy(step) || !Array.isArray(step.artifacts) || !step.artifacts.length ||
+          !step.artifacts.every(isNormalizedStaticAgentFlowArtifactPath) || !validHandoffSessions(workflow, step)))) {
+      blockers.push(`Workflow ${workflow.name} step ${id} (${type}) is simulation-only.`);
+    }
+    const routes = directTargets(step);
+    for (const target of routes) {
+      if (reviewChildren.has(target)) blockers.push(`Route to the review group instead of its member ${target}.`);
+    }
+  }
+  return { blockers: [...new Set(blockers)], reachableGroups };
+}
+
+function controlFlowDominators(steps: AgentFlowWorkflowStep[], contexts: StepContext[]): Map<string, Set<string>> {
+  const graph = buildControlFlowGraph(contexts,
+    contexts.some(context => context.type === "loop") ? executionReachability(steps) : undefined);
   const entry = contexts.find((context) => context.depth === 0 && context.id !== undefined && graph.has(context.id))?.id;
 
   if (entry === undefined) {
@@ -3463,30 +3676,6 @@ function controlFlowDominators(contexts: StepContext[]): Map<string, Set<string>
   }
 
   return dominators;
-}
-
-function hasPrimaryControlTarget(step: AgentFlowWorkflowStep, ids: ReadonlySet<string>): boolean {
-  if (nonEmptyString(step.type) === "condition") {
-    const hasElse = hasStaticControlTarget(step.else, ids);
-    const hasThen = hasStaticControlTarget(step.then, ids);
-    const hasBranches = Array.isArray(step.branches) && step.branches.length > 0 && step.branches.every((branch) =>
-      isRecord(branch) && hasStaticControlTarget(branch.then, ids)
-    );
-    return hasElse && (hasThen || hasBranches);
-  }
-
-  if (["goto", "on_approve", "return_to", "then"].some((field) => hasStaticControlTarget(step[field], ids))) {
-    return true;
-  }
-
-  return false;
-}
-
-function hasStaticControlTarget(value: AgentFlowYamlValue | undefined, ids: ReadonlySet<string>): boolean {
-  const target = nonEmptyString(value);
-  return target !== undefined
-    && (ids.has(target) || !["continue", "ignore"].includes(target))
-    && !isDynamicReference(target);
 }
 
 function nodeParticipatesInCycle(node: string, graph: Map<string, string[]>): boolean {
@@ -4579,4 +4768,38 @@ function isPlainRecord(value: unknown): value is AgentFlowYamlMapping {
   if (!isRecord(value)) return false;
   const prototype = Object.getPrototypeOf(value);
   return prototype === Object.prototype || prototype === null;
+}
+
+export function executableReviewGroup(workflow: AgentFlowWorkflow, group: AgentFlowWorkflowStep) {
+  const members = group.steps ?? group.branches;
+  if (group.max_concurrency !== undefined &&
+      (!Number.isSafeInteger(group.max_concurrency) || Number(group.max_concurrency) < 1)) return false;
+  if (!supportedPauseOrFailPolicy(group) || group.strategy !== "fail_fast" || !Array.isArray(members) || !members.length ||
+      group.body || (group.steps && group.branches)) return false;
+  const reviewers = new Set<string>();
+  const outputs = new Set<string>();
+  let evidence: string | undefined;
+  for (const member of members) {
+    if (!isRecord(member) || nonEmptyString(member.type) !== "review" || typeof member.reviewer !== "string" ||
+        (member.focus !== undefined && nonEmptyString(member.focus) === undefined) ||
+        member.then || member.goto || member.on_failure || member.steps || member.body ||
+        !Array.isArray(member.artifacts) || !member.artifacts.length ||
+        !member.artifacts.every(isNormalizedStaticAgentFlowArtifactPath) ||
+        member.output !== undefined || !Array.isArray(member.outputs) || !member.outputs.length) return false;
+    const reviewer = nonEmptyString(member.reviewer);
+    if (!reviewer || reviewers.has(reviewer)) return false;
+    const session = workflow.sessions?.[reviewer];
+    if (!isRecord(session) || session.resume === true || !isRecord(session.authority) ||
+        session.authority.can_approve !== true || session.authority.can_request_changes !== true ||
+        session.authority.can_modify_files || session.authority.can_merge ||
+        (member.session && nonEmptyString(member.session) !== reviewer)) return false;
+    reviewers.add(reviewer);
+    evidence ??= JSON.stringify(member.artifacts);
+    if (evidence !== JSON.stringify(member.artifacts)) return false;
+    for (const output of member.outputs) {
+      if (!isNormalizedStaticAgentFlowArtifactPath(output) || outputs.has(output) || member.artifacts.includes(output)) return false;
+      outputs.add(output);
+    }
+  }
+  return true;
 }

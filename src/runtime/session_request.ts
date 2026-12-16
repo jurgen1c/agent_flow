@@ -1,3 +1,4 @@
+import { findWorkflowStep, nestedExecutionFields } from "./step_traversal";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -22,7 +23,7 @@ import type {
   AgentFlowYamlMapping,
   AgentFlowYamlValue
 } from "./workflow";
-import { createAgentFlowReviewPrompt, parseAgentFlowReviewResult } from "./review";
+import { createAgentFlowReviewPrompt, reviewFocus, parseAgentFlowReviewResult } from "./review";
 import {
   createAgentFlowChallengePrompt,
   createAgentFlowConsultPrompt,
@@ -32,6 +33,8 @@ import {
 import type { AgentFlowConsultResult } from "./collaboration";
 import {
   createAgentFlowDisagreementPrompt,
+  disagreementReview,
+  isReviewBoundary,
   parseAgentFlowDisagreementResult,
   type AgentFlowDisagreementDecision,
   type AgentFlowDisagreementResult
@@ -106,6 +109,8 @@ export interface AgentFlowSessionProviderRequest {
     layers: Array<{ include: string[]; exclude: string[] }>;
   };
   signal: AbortSignal;
+  /** Recheck synchronous guards after a driver-managed wait, before starting work. */
+  assertActive?: () => void;
   reportExternalSessionId?: (externalSessionId: string) => void;
   captureMcpCallEvidence?: boolean;
 }
@@ -223,6 +228,7 @@ export interface PersistAgentFlowSessionProviderEvidenceInput {
   providerMetadata?: Record<string, AgentFlowRunStateValue>;
   recoveryFailureId: string;
   recoveryContextRevision: number;
+  requiredArtifacts?: Array<{ path: string; checksum: string }>;
 }
 
 export interface AgentFlowSessionRequestExecutionResult {
@@ -247,6 +253,8 @@ export interface ExecuteAgentFlowSessionRequestOptions {
 }
 
 interface ExecuteAgentFlowSessionStepOptions extends ExecuteAgentFlowSessionRequestOptions {
+  deferred?: boolean;
+  peerFailed?: () => boolean;
   kind?: "review" | "consult" | "challenge" | "approval" | "disagreement";
   resolverSessionId?: string;
   disagreementRound?: number;
@@ -502,6 +510,7 @@ export function persistAgentFlowSessionProviderEvidence(
     content: `${stableJson(requestMetadata)}\n`,
     overwrite: existing !== null,
     requiredRunStatus: "running",
+    requiredArtifacts: input.requiredArtifacts,
     metadata: {
       sessionId: input.sessionId,
       provider: input.provider,
@@ -544,13 +553,26 @@ export function createAgentFlowFixtureSessionProvider(
     string,
     AgentFlowDisagreementDecision | "unresolved" | "failed"
       | Array<AgentFlowDisagreementDecision | "unresolved" | "failed">
-  > = {}
+  > = {},
+  store?: AgentFlowRunStateStore
 ): AgentFlowSessionProviderAdapter {
   const fixtures = new Map(Object.entries(responses));
   const attempts = new Map<string, number>();
+  const restored = new Set<string>();
+  const key = (run: string, step: string, kind: string) => `${run}\0${step}\0${kind}`;
   return (request) => {
-    const attemptKey = `${request.runId}\0${request.stepId}\0${request.kind ?? "session_request"}`;
+    const { runId, stepId, kind = "session_request" } = request;
+    if (store && !restored.has(runId)) {
+      for (const prior of store.fixtureInvocationCounts(runId)) {
+        attempts.set(key(runId, prior.stepId, prior.kind), prior.count);
+      }
+      restored.add(runId);
+    }
+    // Count invocations, including failures, independently of step attempts
+    // that can stop before making a call.
+    const attemptKey = key(runId, stepId, kind);
     const attempt = attempts.get(attemptKey) ?? 0;
+    store?.appendRunEvent(runId, { type: "fixture.invoked", stepId, payload: { kind, attempt: attempt + 1 } });
     attempts.set(attemptKey, attempt + 1);
     if (request.kind === "disagreement") {
       const declaredDecision = disagreements[request.stepId];
@@ -673,13 +695,48 @@ export async function executeAgentFlowDisagreementResolution(
 }
 
 async function executeAgentFlowSessionStep(
+  ...args: Parameters<typeof prepareSessionStep>
+): Promise<AgentFlowSessionRequestExecutionResult> {
+  return (await prepareSessionStep(...args))();
+}
+
+export function pendingHandoff(store: AgentFlowRunStateStore, runId: string, sessionId: string) {
+  const transfers = mapping(store.getRun(runId)!.context.handoffs);
+  const transfer = transfers && Object.hasOwn(transfers, sessionId) ? mapping(transfers[sessionId]) : undefined;
+  const paths = new Map<string, string>();
+  if (transfer) {
+    if (!Array.isArray(transfer.evidence)) throw new AgentFlowSessionRequestError("Invalid handoff evidence.");
+    for (const entry of transfer.evidence) {
+      const item = mapping(entry);
+      if (typeof item?.path !== "string" || typeof item.checksum !== "string")
+        throw new AgentFlowSessionRequestError("Invalid handoff evidence.");
+      paths.set(item.path, item.checksum);
+    }
+  }
+  return {
+    paths,
+    verify(path: string, checksum: string) {
+      if (paths.has(path) && paths.get(path) !== checksum) throw new AgentFlowSessionRequestError("Handoff evidence changed.");
+    },
+    consume() {
+      if (!transfer) return;
+      const current = store.getRun(runId)!.context;
+      const remaining = { ...mapping(current.handoffs) };
+      if (!isDeepStrictEqual(remaining[sessionId], transfer)) throw new AgentFlowSessionRequestError("Stale handoff.");
+      delete remaining[sessionId];
+      store.updateRun(runId, { context: { ...current, handoffs: remaining as AgentFlowRunStateValue } });
+    }
+  };
+}
+
+async function prepareSessionStep(
   store: AgentFlowRunStateStore,
   runId: string,
   workflow: AgentFlowWorkflow,
   step: AgentFlowWorkflowStep,
   registry: AgentFlowSessionProviderRegistry,
   options: ExecuteAgentFlowSessionStepOptions
-): Promise<AgentFlowSessionRequestExecutionResult> {
+): Promise<() => AgentFlowSessionRequestExecutionResult> {
   const run = store.getRun(runId);
   if (run === null || run.status !== "running") {
     throw new AgentFlowSessionRequestError(
@@ -696,8 +753,8 @@ async function executeAgentFlowSessionStep(
   const label = kind === "session_request" ? "Session request" : `${kind[0]!.toUpperCase()}${kind.slice(1)}`;
   const stepId = requiredName(step.id, `${label} step ID`);
   const declaredStep = findWorkflowStep(workflow.steps, stepId);
-  const expectedStepType = kind === "disagreement" ? "review" : kind;
-  if (requiredName(step.type, `${label} ${stepId} type`) !== expectedStepType
+  const matchesKind = kind === "disagreement" ? isReviewBoundary(step) : requiredName(step.type, `${label} ${stepId} type`) === kind;
+  if (!matchesKind
       || !isDeepStrictEqual(run.context.workflow, workflow)
       || declaredStep === undefined || !isDeepStrictEqual(declaredStep, step)) {
     throw new AgentFlowSessionRequestError(
@@ -705,6 +762,8 @@ async function executeAgentFlowSessionStep(
       "AGENT_FLOW_SESSION_WORKFLOW_MISMATCH"
     );
   }
+  // Only aggregate review evidence after matching the original persisted declaration.
+  if (kind === "disagreement") step = disagreementReview(step);
   store.validateApprovalInvalidationConfiguration(runId);
   const sessionId = requiredName(
     kind === "disagreement" ? options.resolverSessionId
@@ -827,6 +886,7 @@ async function executeAgentFlowSessionStep(
     : kind === "disagreement" ? [options.disagreementOutput]
       : kind === "approval" ? [typeof step.output === "string" ? step.output : defaultAgentFlowApprovalOutputPath(stepId)] : step.outputs;
   const outputPaths = normalizedArtifactPaths(rawOutputs, `${label} ${stepId} outputs`);
+  let promptPath: string | undefined;
   try {
     if (priorExternalSessionId !== undefined) {
       assertAgentFlowAdapterStringSafe(workflow, "Session adapter external session ID", priorExternalSessionId);
@@ -834,11 +894,49 @@ async function executeAgentFlowSessionStep(
     for (const outputPath of outputPaths) {
       assertAgentFlowAdapterStringSafe(workflow, "Session adapter output path", outputPath);
     }
+    if (kind === "session_request") {
+      promptPath = requiredName(step.prompt, `Session request ${stepId} prompt`);
+      preflightAgentFlowTextInputPath(workflow, `${label} ${stepId} prompt`, promptPath);
+    }
   } catch (error) {
+    if (error instanceof AgentFlowSessionRequestError) throw sanitizedSessionRequestError(error);
     if (error instanceof AgentFlowSensitiveInputError) {
       throw new AgentFlowSessionRequestError(errorMessage(error), error.code, { cause: sanitizedErrorCause(error) });
     }
     throw error;
+  }
+  const resolvedSessionInputs = kind === "session_request"
+    ? resolveSessionInputPaths(rawInputs, run.inputs, stepId)
+    : { value: rawInputs, sensitivePaths: new Set<string>() };
+  if (kind === "session_request" && (!Array.isArray(resolvedSessionInputs.value)
+      || resolvedSessionInputs.value.length === 0 && step.context === undefined)) {
+    throw new AgentFlowSessionRequestError(
+      `Session request ${stepId} must declare an artifact input or scalar context.`,
+      "AGENT_FLOW_SESSION_REQUEST_INVALID"
+    );
+  }
+  const inputPaths = disagreementInputs ?? (kind === "session_request"
+    ? normalizedOptionalArtifactPaths(
+        resolvedSessionInputs.value,
+        `${label} ${stepId} inputs`
+      )
+    : normalizedArtifactPaths(rawInputs, `${label} ${stepId} artifacts`));
+  const handoff = pendingHandoff(store, runId, sessionId);
+  for (const path of handoff.paths.keys()) if (!inputPaths.includes(path)) inputPaths.push(path);
+  if (inputPaths.length > MAX_AGENT_FLOW_SESSION_INPUTS) {
+    throw new AgentFlowSessionRequestError(
+      `${label} ${stepId} declares ${inputPaths.length} inputs; at most ${MAX_AGENT_FLOW_SESSION_INPUTS} are allowed.`,
+      "AGENT_FLOW_SESSION_INPUT_LIMIT"
+    );
+  }
+  if (kind === "approval") {
+    const evidenceCollision = outputPaths.find((outputPath) => inputPaths.includes(outputPath));
+    if (evidenceCollision !== undefined) {
+      throw new AgentFlowSessionRequestError(
+        `Approval output must not overwrite evidence artifact ${evidenceCollision}.`,
+        "AGENT_FLOW_SESSION_OUTPUT_COLLISION"
+      );
+    }
   }
   let rawPrompt: AgentFlowSessionProviderRequest["prompt"];
   let prompt: AgentFlowSessionProviderRequest["prompt"];
@@ -860,7 +958,7 @@ async function executeAgentFlowSessionStep(
       if (kind === "approval") return createAgentFlowApprovalPrompt(
         stepId,
         sessionId,
-        normalizedArtifactPaths(rawInputs, `Approval ${stepId} artifacts`),
+        inputPaths,
         outputPaths[0]!,
         typeof step.message === "string"
           ? transformField(step.message.trim(), "message")
@@ -870,15 +968,16 @@ async function executeAgentFlowSessionStep(
         stepId,
         sessionId,
         transformField(requiredName(step.subject, `Review ${stepId} subject`), "subject"),
-        normalizedArtifactPaths(rawInputs, `Review ${stepId} artifacts`),
-        outputPaths
+        inputPaths,
+        outputPaths,
+        reviewFocus(session.role, step.focus, transformField)
       );
       if (kind === "disagreement") return createAgentFlowDisagreementPrompt(
         stepId,
         sessionId,
         requiredName(step.reviewer, `Review ${stepId} reviewer`),
         transformField(requiredName(step.subject, `Review ${stepId} subject`), "subject"),
-        disagreementInputs!,
+        inputPaths,
         outputPaths[0]!,
         Number.isSafeInteger(options.disagreementRound) && Number(options.disagreementRound) > 0
           ? Number(options.disagreementRound)
@@ -889,7 +988,7 @@ async function executeAgentFlowSessionStep(
         requiredName(step.from, `Consult ${stepId} from`),
         sessionId,
         transformField(requiredName(step.question, `Consult ${stepId} question`), "question"),
-        normalizedArtifactPaths(rawInputs, `Consult ${stepId} artifacts`),
+        inputPaths,
         outputPaths[0]!,
         step.blocking === true
       );
@@ -898,7 +997,7 @@ async function executeAgentFlowSessionStep(
         requiredName(step.from, `Challenge ${stepId} from`),
         sessionId,
         transformField(requiredName(step.question, `Challenge ${stepId} question`), "question"),
-        normalizedArtifactPaths(rawInputs, `Challenge ${stepId} artifacts`),
+        inputPaths,
         outputPaths[0]!
       );
       throw new AgentFlowSessionRequestError(
@@ -906,16 +1005,8 @@ async function executeAgentFlowSessionStep(
         "AGENT_FLOW_SESSION_PROMPT_PATH"
       );
     };
-    const sourcePrompt = kind === "session_request"
-      ? (() => {
-        const promptPath = requiredName(step.prompt, `Session request ${stepId} prompt`);
-        preflightAgentFlowTextInputPath(
-          workflow,
-          `${label} ${stepId} prompt`,
-          promptPath
-        );
-        return readAgentFlowSessionPrompt(store.repoRoot, promptPath);
-      })()
+    const sourcePrompt = promptPath !== undefined
+      ? readAgentFlowSessionPrompt(store.repoRoot, promptPath)
       : createGeneratedPrompt((value) => value);
     sourcePromptChecksum = sourcePrompt.checksum;
     if (kind === "session_request") {
@@ -975,101 +1066,9 @@ async function executeAgentFlowSessionStep(
       ? promptWithStructuredContextTooLarge(prompt.path, "provider")
       : promptTooLarge(prompt.path);
   }
-  const resolvedSessionInputs = kind === "session_request"
-    ? resolveSessionInputPaths(rawInputs, run.inputs, stepId)
-    : { value: rawInputs, sensitivePaths: new Set<string>() };
-  if (kind === "session_request" && (!Array.isArray(resolvedSessionInputs.value)
-      || resolvedSessionInputs.value.length === 0 && step.context === undefined)) {
-    throw new AgentFlowSessionRequestError(
-      `Session request ${stepId} must declare an artifact input or scalar context.`,
-      "AGENT_FLOW_SESSION_REQUEST_INVALID"
-    );
-  }
-  const inputPaths = disagreementInputs ?? (kind === "session_request"
-    ? normalizedOptionalArtifactPaths(
-        resolvedSessionInputs.value,
-        `${label} ${stepId} inputs`
-      )
-    : normalizedArtifactPaths(rawInputs, `${label} ${stepId} artifacts`));
-  if (kind === "approval") {
-    const evidenceCollision = outputPaths.find((outputPath) => inputPaths.includes(outputPath));
-    if (evidenceCollision !== undefined) {
-      throw new AgentFlowSessionRequestError(
-        `Approval output must not overwrite evidence artifact ${evidenceCollision}.`,
-        "AGENT_FLOW_SESSION_OUTPUT_COLLISION"
-      );
-    }
-  }
-  if (inputPaths.length > MAX_AGENT_FLOW_SESSION_INPUTS) {
-    throw new AgentFlowSessionRequestError(
-      `${label} ${stepId} declares ${inputPaths.length} inputs; at most ${MAX_AGENT_FLOW_SESSION_INPUTS} are allowed.`,
-      "AGENT_FLOW_SESSION_INPUT_LIMIT"
-    );
-  }
-  const inputs: AgentFlowSessionRequestArtifact[] = [];
-  const sourceInputEvidence: Array<{ path: string; checksum: string }> = [];
-  const redactedInputPaths = new Set<string>();
-  let totalSourceInputBytes = 0;
-  let totalProviderInputBytes = 0;
-  for (const inputPath of inputPaths) {
-    try {
-      preflightAgentFlowTextInputPath(
-        workflow,
-        `${label} ${stepId} input`,
-        inputPath
-      );
-    } catch (error) {
-      if (error instanceof AgentFlowSensitiveInputError) {
-        throw new AgentFlowSessionRequestError(errorMessage(error), error.code, { cause: sanitizedErrorCause(error) });
-      }
-      throw error;
-    }
-    const sourceInput = readAgentFlowSessionInput(store, runId, stepId, inputPath);
-    totalSourceInputBytes += sourceInput.content.byteLength;
-    if (totalSourceInputBytes > MAX_AGENT_FLOW_SESSION_TOTAL_INPUT_BYTES) {
-      throw new AgentFlowSessionRequestError(
-        `Session request ${stepId} inputs exceed the ${MAX_AGENT_FLOW_SESSION_TOTAL_INPUT_BYTES}-byte aggregate limit.`,
-        "AGENT_FLOW_SESSION_INPUT_LIMIT"
-      );
-    }
-    let securedInput: ReturnType<typeof secureAgentFlowReferencedByteInput>;
-    try {
-      securedInput = secureAgentFlowReferencedByteInput(
-        workflow,
-        `${label} ${stepId} input ${JSON.stringify(inputPath)}`,
-        sourceInput.content,
-        inputPath,
-        sourceInput.contentType,
-        resolvedSessionInputs.sensitivePaths.has(inputPath)
-      );
-    } catch (error) {
-      if (error instanceof AgentFlowSensitiveInputError) {
-        throw new AgentFlowSessionRequestError(errorMessage(error), error.code, { cause: sanitizedErrorCause(error) });
-      }
-      throw error;
-    }
-    const input = {
-      ...sourceInput,
-      content: securedInput.value,
-      checksum: `sha256:${digest(securedInput.value)}`
-    };
-    if (input.content.byteLength > MAX_AGENT_FLOW_SESSION_INPUT_BYTES) {
-      throw new AgentFlowSessionRequestError(
-        `Session request ${stepId} input ${inputPath} exceeds the ${MAX_AGENT_FLOW_SESSION_INPUT_BYTES}-byte input limit after sensitive-data handling.`,
-        "AGENT_FLOW_SESSION_INPUT_LIMIT"
-      );
-    }
-    totalProviderInputBytes += input.content.byteLength;
-    if (totalProviderInputBytes > MAX_AGENT_FLOW_SESSION_TOTAL_INPUT_BYTES) {
-      throw new AgentFlowSessionRequestError(
-        `Session request ${stepId} provider inputs exceed the ${MAX_AGENT_FLOW_SESSION_TOTAL_INPUT_BYTES}-byte aggregate limit after sensitive-data handling.`,
-        "AGENT_FLOW_SESSION_INPUT_LIMIT"
-      );
-    }
-    if (securedInput.redacted) redactedInputPaths.add(inputPath);
-    sourceInputEvidence.push({ path: inputPath, checksum: sourceInput.checksum });
-    inputs.push(input);
-  }
+  const { inputs, sourceInputEvidence, redactedInputPaths } = prepareSessionEvidence(
+    store, runId, workflow, stepId, label, handoff, inputPaths, resolvedSessionInputs.sensitivePaths
+  );
   const requestDirectory = kind === "session_request" ? "session-requests" : `${kind}-requests`;
   const requestPath = `${requestDirectory}/${safePathSegment(stepId).slice(0, 200)}-${digest(stepId).slice(0, 12)}.json`;
   preflightOutputCollisions(store, runId, step, sessionId, outputPaths, requestPath, requestKind, outputKind, requestIdPrefix);
@@ -1081,10 +1080,6 @@ async function executeAgentFlowSessionStep(
         prompt.path,
         { path: true }
       );
-    }
-    for (const input of inputs) {
-      assertAgentFlowAdapterStringSafe(workflow, "Session adapter input path", input.path, { path: true });
-      assertAgentFlowAdapterStringSafe(workflow, "Session adapter input content type", input.contentType);
     }
   } catch (error) {
     if (error instanceof AgentFlowSensitiveInputError) {
@@ -1198,7 +1193,10 @@ async function executeAgentFlowSessionStep(
       adapter,
       request,
       options.stopStatus,
-      () => options.interruptError?.() ?? staleMergeApprovalError(false)
+      // Peer failure stops only in-flight work. The group cancels this
+      // attempt, but its session must remain available for a repaired retry.
+      () => options.interruptError?.() ?? (options.peerFailed?.()
+        ? new AgentFlowSessionRequestInterruptedError("paused") : staleMergeApprovalError(false))
     );
   } catch (error) {
     const interruption = options.interruptError?.();
@@ -1383,80 +1381,88 @@ async function executeAgentFlowSessionStep(
   });
   const staleApprovalBeforeOutputs = staleMergeApprovalError();
   if (staleApprovalBeforeOutputs !== undefined) throw staleApprovalBeforeOutputs;
-  let committedInterruption: AgentFlowSessionRequestInterruptedError | undefined;
-  const finalized = store.withRunFinalizationTransaction(runId, () => {
-    try {
-      const requestArtifact = store.writeArtifact({
-        id: `${requestIdPrefix}:${digest(requestPath)}`,
-        runId,
-        stepId,
-        path: requestPath,
-        kind: requestKind,
-        contentType: "application/json; charset=utf-8",
-        content: `${stableJson(requestMetadata)}\n`,
-        overwrite: store.getArtifact(runId, requestPath) !== null,
-        requiredRunStatus: "running",
-        requiredArtifacts: sourceInputEvidence,
-        metadata: {
+  const publish = () => {
+    let committedInterruption: AgentFlowSessionRequestInterruptedError | undefined;
+    const finalized = store.withRunFinalizationTransaction(runId, () => {
+      try {
+        const requestArtifact = store.writeArtifact({
+          id: `${requestIdPrefix}:${digest(requestPath)}`,
+          runId,
+          stepId,
+          path: requestPath,
+          kind: requestKind,
+          contentType: "application/json; charset=utf-8",
+          content: `${stableJson(requestMetadata)}\n`,
+          overwrite: store.getArtifact(runId, requestPath) !== null,
+          requiredRunStatus: "running",
+          requiredArtifacts: sourceInputEvidence,
+          metadata: {
+            sessionId,
+            provider,
+            resume,
+            ...(options.attempt === undefined ? {} : { attempt: options.attempt })
+          }
+        });
+        const published = new Map(store.writeArtifactsAtomically(publications)
+          .map((artifact) => [artifact.declaredPath, artifact]));
+        const outputArtifacts = outputPaths.map((outputPath) => published.get(outputPath)!);
+        options.beforePublish?.();
+        store.upsertSession({
+          id: sessionId,
+          runId,
+          stepId,
+          provider,
+          status: "waiting",
+          externalSessionId: externalSessionId ?? null,
+          state: {
+            resume,
+            lastStepId: stepId,
+            requestArtifact: requestPath,
+            outputArtifacts: outputPaths
+          }
+        });
+        const result = {
           sessionId,
           provider,
-          resume,
-          ...(options.attempt === undefined ? {} : { attempt: options.attempt })
-        }
-      });
-      const published = new Map(store.writeArtifactsAtomically(publications)
-        .map((artifact) => [artifact.declaredPath, artifact]));
-      const outputArtifacts = outputPaths.map((outputPath) => published.get(outputPath)!);
-      options.beforePublish?.();
-      store.upsertSession({
-        id: sessionId,
-        runId,
-        stepId,
-        provider,
-        status: "waiting",
-        externalSessionId: externalSessionId ?? null,
-        state: {
-          resume,
-          lastStepId: stepId,
-          requestArtifact: requestPath,
-          outputArtifacts: outputPaths
-        }
-      });
-      const result = {
-        sessionId,
-        provider,
-        requestArtifact,
-        outputArtifacts,
-        inputEvidence: sourceInputEvidence,
-        ...(consultResult === undefined ? {} : { consultResult }),
-        ...(disagreementResult === undefined ? {} : { disagreementResult }),
-        ...(approvalResult === undefined ? {} : { approvalResult }),
-        ...(externalSessionId === undefined ? {} : { externalSessionId })
-      };
-      options.finalize?.(result);
-      return result;
-    } catch (error) {
-      const stopped = error instanceof AgentFlowSessionRequestInterruptedError
-        ? error.status
-        : options.stopStatus?.();
-      if (stopped === undefined) throw error;
-      store.upsertSession({
-        id: sessionId,
-        runId,
-        stepId,
-        provider,
-        status: stopped,
-        externalSessionId: effectiveExternalSessionId ?? null,
-        state: { resume, lastStepId: stepId, interrupted: stopped }
-      });
-      committedInterruption = error instanceof AgentFlowSessionRequestInterruptedError
-        ? error
-        : new AgentFlowSessionRequestInterruptedError(stopped);
-      return undefined;
-    }
-  });
-  if (committedInterruption !== undefined) throw committedInterruption;
-  return finalized!;
+          requestArtifact,
+          outputArtifacts,
+          inputEvidence: sourceInputEvidence,
+          ...(consultResult === undefined ? {} : { consultResult }),
+          ...(disagreementResult === undefined ? {} : { disagreementResult }),
+          ...(approvalResult === undefined ? {} : { approvalResult }),
+          ...(externalSessionId === undefined ? {} : { externalSessionId })
+        };
+        handoff.consume();
+        options.finalize?.(result);
+        return result;
+      } catch (error) {
+        const stopped = error instanceof AgentFlowSessionRequestInterruptedError
+          ? error.status
+          : options.stopStatus?.();
+        // Only a persisted run transition can commit an interruption here.
+        // A local deadline must roll back the outputs and handoff together.
+        if (stopped === undefined || store.getRun(runId)?.status !== stopped) throw error;
+        store.upsertSession({
+          id: sessionId,
+          runId,
+          stepId,
+          provider,
+          status: stopped,
+          externalSessionId: effectiveExternalSessionId ?? null,
+          state: { resume, lastStepId: stepId, interrupted: stopped }
+        });
+        committedInterruption = error instanceof AgentFlowSessionRequestInterruptedError
+          ? error
+          : new AgentFlowSessionRequestInterruptedError(stopped);
+        return undefined;
+      }
+    });
+    if (committedInterruption !== undefined) throw committedInterruption;
+    return finalized!;
+  };
+  if (options.deferred) return publish;
+  const result = publish();
+  return () => result;
   } catch (error) {
     const stopped = error instanceof AgentFlowSessionRequestInterruptedError
       ? error.status
@@ -1551,15 +1557,23 @@ export async function invokeAgentFlowSessionProvider(
 ): Promise<AgentFlowSessionProviderResponse> {
   // Pipeline callers run adapter preflight before claiming a session or reserving budget.
   // Keep invocation side-effect free beyond the provider call so stateful preflights run once.
-  const initialStatus = stopStatus?.();
-  if (initialStatus !== undefined) throw new AgentFlowSessionRequestInterruptedError(initialStatus);
-  const initialError = interruptError?.();
-  if (initialError !== undefined) throw initialError;
-  const invokeAdapter = (): Promise<AgentFlowSessionProviderResponse> => Promise.resolve(
-    request.canModifyFiles === true && !isAgentFlowWorkspaceWriteLockManaged(adapter)
-      ? withAgentFlowWorkspaceWriteLock(request.repoRoot!, request.signal, () => Promise.resolve(adapter(request)))
-      : adapter(request)
-  );
+  const assertActive = () => {
+    request.signal.throwIfAborted();
+    const status = stopStatus?.();
+    if (status !== undefined) throw new AgentFlowSessionRequestInterruptedError(status);
+    const error = interruptError?.();
+    if (error !== undefined) throw error;
+  };
+  const start = () => {
+    assertActive();
+    return Promise.resolve(adapter(request));
+  };
+  const invokeAdapter = () => {
+    if (request.canModifyFiles !== true || isAgentFlowWorkspaceWriteLockManaged(adapter)) return start();
+    assertActive();
+    return withAgentFlowWorkspaceWriteLock(request.repoRoot!, request.signal, start);
+  };
+  request.assertActive = assertActive;
   if (stopStatus === undefined && interruptError === undefined) return invokeAdapter();
 
   const controller = new AbortController();
@@ -1718,6 +1732,87 @@ function promptWithStructuredContextTooLarge(
     `Prompt ${declaredPath} with structured context exceeds the ${MAX_AGENT_FLOW_SESSION_PROMPT_BYTES}-byte session prompt limit ${handlingStage}.`,
     "AGENT_FLOW_SESSION_PROMPT_TOO_LARGE"
   );
+}
+
+export function prepareSessionEvidence(
+  store: AgentFlowRunStateStore,
+  runId: string,
+  workflow: AgentFlowWorkflow,
+  stepId: string,
+  label: string,
+  handoff: ReturnType<typeof pendingHandoff>,
+  inputPaths: string[] = [...handoff.paths.keys()],
+  sensitivePaths: ReadonlySet<string> = new Set()
+) {
+  if (inputPaths.length > MAX_AGENT_FLOW_SESSION_INPUTS) throw new AgentFlowSessionRequestError("Too many handoff inputs.");
+  const inputs: AgentFlowSessionRequestArtifact[] = [];
+  const sourceInputEvidence: Array<{ path: string; checksum: string }> = [];
+  const redactedInputPaths = new Set<string>();
+  let totalSourceInputBytes = 0;
+  let totalProviderInputBytes = 0;
+  for (const inputPath of inputPaths) {
+    try {
+      preflightAgentFlowTextInputPath(
+        workflow,
+        `${label} ${stepId} input`,
+        inputPath
+      );
+    } catch (error) {
+      if (error instanceof AgentFlowSensitiveInputError) {
+        throw new AgentFlowSessionRequestError(errorMessage(error), error.code, { cause: sanitizedErrorCause(error) });
+      }
+      throw error;
+    }
+    const sourceInput = readAgentFlowSessionInput(store, runId, stepId, inputPath);
+    totalSourceInputBytes += sourceInput.content.byteLength;
+    if (totalSourceInputBytes > MAX_AGENT_FLOW_SESSION_TOTAL_INPUT_BYTES) {
+      throw new AgentFlowSessionRequestError(
+        `Session request ${stepId} inputs exceed the ${MAX_AGENT_FLOW_SESSION_TOTAL_INPUT_BYTES}-byte aggregate limit.`,
+        "AGENT_FLOW_SESSION_INPUT_LIMIT"
+      );
+    }
+    let securedInput: ReturnType<typeof secureAgentFlowReferencedByteInput>;
+    try {
+      assertAgentFlowAdapterStringSafe(workflow, "Session adapter input path", sourceInput.path, { path: true });
+      assertAgentFlowAdapterStringSafe(workflow, "Session adapter input content type", sourceInput.contentType);
+      securedInput = secureAgentFlowReferencedByteInput(
+        workflow,
+        `${label} ${stepId} input ${JSON.stringify(inputPath)}`,
+        sourceInput.content,
+        inputPath,
+        sourceInput.contentType,
+        sensitivePaths.has(inputPath)
+      );
+    } catch (error) {
+      if (error instanceof AgentFlowSensitiveInputError) {
+        throw new AgentFlowSessionRequestError(errorMessage(error), error.code, { cause: sanitizedErrorCause(error) });
+      }
+      throw error;
+    }
+    const input = {
+      ...sourceInput,
+      content: securedInput.value,
+      checksum: `sha256:${digest(securedInput.value)}`
+    };
+    if (input.content.byteLength > MAX_AGENT_FLOW_SESSION_INPUT_BYTES) {
+      throw new AgentFlowSessionRequestError(
+        `Session request ${stepId} input ${inputPath} exceeds the ${MAX_AGENT_FLOW_SESSION_INPUT_BYTES}-byte input limit after sensitive-data handling.`,
+        "AGENT_FLOW_SESSION_INPUT_LIMIT"
+      );
+    }
+    totalProviderInputBytes += input.content.byteLength;
+    if (totalProviderInputBytes > MAX_AGENT_FLOW_SESSION_TOTAL_INPUT_BYTES) {
+      throw new AgentFlowSessionRequestError(
+        `Session request ${stepId} provider inputs exceed the ${MAX_AGENT_FLOW_SESSION_TOTAL_INPUT_BYTES}-byte aggregate limit after sensitive-data handling.`,
+        "AGENT_FLOW_SESSION_INPUT_LIMIT"
+      );
+    }
+    if (securedInput.redacted) redactedInputPaths.add(inputPath);
+    handoff.verify(inputPath, sourceInput.checksum);
+    sourceInputEvidence.push({ path: inputPath, checksum: sourceInput.checksum });
+    inputs.push(input);
+  }
+  return { inputs, sourceInputEvidence, redactedInputPaths };
 }
 
 export function readAgentFlowSessionInput(
@@ -2283,32 +2378,13 @@ function operationFileScopes(
     const ownScope = mapping(step.file_scope);
     const scopes = ownScope === undefined ? inherited : [...inherited, ownScope];
     if (typeof step.id === "string" && step.id.trim() === targetStepId) return scopes;
-    for (const field of ["body", "steps", "branches"] as const) {
+    for (const field of nestedExecutionFields(step)) {
       const nested = Array.isArray(step[field])
         ? (step[field] as unknown[]).filter((entry): entry is AgentFlowWorkflowStep => mapping(entry) !== undefined)
         : [];
       const found = operationFileScopes(nested, targetStepId, scopes);
       if (found !== undefined) return found;
     }
-  }
-  return undefined;
-}
-
-function findWorkflowStep(steps: AgentFlowWorkflowStep[], stepId: string): AgentFlowWorkflowStep | undefined {
-  for (const step of steps) {
-    if (typeof step.id === "string" && step.id.trim() === stepId) return step;
-    for (const field of ["body", "steps"] as const) {
-      const nested = Array.isArray(step[field])
-        ? (step[field] as unknown[]).filter((entry): entry is AgentFlowWorkflowStep => mapping(entry) !== undefined)
-        : [];
-      const found = findWorkflowStep(nested, stepId);
-      if (found !== undefined) return found;
-    }
-    const branches = Array.isArray(step.branches)
-      ? (step.branches as unknown[]).filter((entry): entry is AgentFlowWorkflowStep => mapping(entry) !== undefined)
-      : [];
-    const found = findWorkflowStep(branches, stepId);
-    if (found !== undefined) return found;
   }
   return undefined;
 }
@@ -2396,4 +2472,105 @@ function sanitizedSessionRequestError(error: AgentFlowSessionRequestError): Agen
 
 function sanitizedErrorCause(error: unknown): Error {
   return new Error(errorMessage(error));
+}
+
+// Keep provider I/O outside SQLite. Each worker returns a synchronous publisher.
+export async function prepareReviewGroup(
+  store: AgentFlowRunStateStore, runId: string, workflow: AgentFlowWorkflow,
+  group: AgentFlowWorkflowStep, registry: AgentFlowSessionProviderRegistry,
+  allocateAttempt: (stepId: string, member: AgentFlowWorkflowStep) => number | undefined,
+  stopStatus: () => AgentFlowRunStopStatus | undefined,
+  recordFailure: (member: { stepId: string; attempt: number; sessionId: string }, error: Error) => void
+) {
+  const members = (group.steps ?? group.branches) as AgentFlowWorkflowStep[];
+  const parentStepId = requiredName(group.id, "Review group ID");
+  const evidence = (members[0]!.artifacts as string[]).map(path => ({
+    path, checksum: readAgentFlowSessionInput(store, runId, parentStepId, path).checksum
+  }));
+  // Validate every transfer against the shared snapshot before any paid call.
+  const checksums = new Map(evidence.map(item => [item.path, item.checksum]));
+  for (const member of members) {
+    const handoff = pendingHandoff(store, runId, String(member.reviewer).trim());
+    for (const [path, checksum] of handoff.paths) {
+      if (!(member.artifacts as string[]).includes(path) || checksums.get(path) !== checksum)
+        throw new Error("Parallel reviewers must share all handed-off evidence.");
+    }
+  }
+  const verify = () => {
+    const lost = store.runLockInterruption();
+    if (lost) throw lost;
+    if (stopStatus() || evidence.some(item =>
+      !item.checksum || readAgentFlowSessionInput(store, runId, parentStepId, item.path).checksum !== item.checksum
+    )) throw new Error("Review interrupted or evidence changed.");
+  };
+  const publishers: Array<() => AgentFlowSessionRequestExecutionResult> = [];
+  const started: Array<{runId: string; attempt: number; parentStepId: string; stepId: string; sessionId: string}> = [];
+  let next = 0;
+  let failure: Error | undefined;
+  const failures = new Map<typeof started[number], Error>();
+  const worker = async () => {
+    while (!failure && next < members.length) {
+      const index = next++;
+      const member = members[index]!;
+      let running: typeof started[number] | undefined;
+      try {
+        verify();
+        const stepId = requiredName(member.id, "Review step ID");
+        const sessionId = requiredName(member.reviewer, "Reviewer");
+        const attempt = allocateAttempt(stepId, member);
+        if (!attempt) throw new Error("Reviewer attempt limit reached for " + stepId);
+        const record = { runId, stepId, sessionId, attempt, parentStepId };
+        started.push(record);
+        store.upsertStep({ ...record, status: "running", input: { evidence } });
+        store.appendRunEvent(runId, { type: "step.started", stepId, payload: { parentStepId, attempt, sessionId } });
+        running = record;
+        publishers[index] = await prepareSessionStep(store, runId, workflow, member, registry, {
+          kind: "review", deferred: true, attempt, stopStatus, interruptError: () => store.runLockInterruption(),
+          peerFailed: () => failure !== undefined,
+          finalize(result) {
+            const output = { parentStepId, attempt, outputs: result.outputArtifacts.map(a => a.declaredPath) };
+            store.upsertStep({ ...record, status: "completed", output });
+            store.appendRunEvent(runId, { type: "step.completed", stepId, payload: output });
+          }
+        });
+      } catch (error) {
+        const cause = error instanceof Error ? error : new Error("Reviewer failed.");
+        failure ??= cause;
+        if (running && !(cause instanceof AgentFlowSessionPolicyError || cause instanceof AgentFlowSessionRequestInterruptedError))
+          failures.set(running, cause);
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(members.length, Number(group.max_concurrency ?? 2)) }, worker));
+  const abort = () => {
+    if (store.runLockInterruption()) return;
+    const stopped = stopStatus();
+    for (const record of started) {
+      const cause = failures.get(record);
+      if (!stopped && cause) {
+        recordFailure(record, cause);
+      } else {
+        const status = stopped ?? "cancelled";
+        const output = { parentStepId, attempt: record.attempt, status };
+        store.upsertStep({ ...record, status, output });
+        store.appendRunEvent(runId, { type: "step.interrupted", stepId: record.stepId, payload: output });
+      }
+      const provider = mapping(workflow.sessions?.[record.sessionId])?.provider;
+      if (typeof provider === "string") store.upsertSession({ id: record.sessionId, runId, stepId: record.stepId,
+        provider, status: stopped ?? "paused", state: { interrupted: true } });
+    }
+  };
+  if (failure) { abort(); throw failure; }
+  if (!members.length || members.some((_, index) => typeof publishers[index] !== "function")) {
+    abort();
+    throw new Error("Every parallel reviewer must prepare a result.");
+  }
+  return {
+    abort,
+    publish() {
+      verify();
+      for (const publish of publishers) publish();
+      return { reviewers: members.map(member => requiredName(member.reviewer, "Reviewer")), evidence };
+    }
+  };
 }

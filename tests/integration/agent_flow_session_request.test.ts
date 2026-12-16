@@ -3237,6 +3237,22 @@ steps:
     store.close();
   });
 
+  test("keeps the captured pause when a provider resumes the run during abort", async () => {
+    const runId = "resumed-session";
+    const { store, workflow } = await pendingProviderRun(runId);
+    const providers = createAgentFlowSessionProviderRegistry().register("fixture", request => {
+      request.signal.addEventListener("abort", () => transitionAgentFlowLifecycleRun(store, runId, "resume"));
+      transitionAgentFlowLifecycleRun(store, runId, "pause");
+      return new Promise<never>(() => undefined);
+    });
+    const result = await executeAgentFlowCommandPipeline(store, runId, workflow, undefined, providers);
+    expect(result).toMatchObject({ status: "paused", completedSteps: [] });
+    expect(store.getRun(runId)?.status).toBe("running");
+    expect(store.latestStepRecoveryState(runId, "draft")?.status).toBe("paused");
+    expect(store.listFailures(runId)).toHaveLength(0);
+    store.close();
+  });
+
   test("persists cancellation when a pending provider resolves", async () => {
     const { store, workflow } = await pendingProviderRun("resolve-after-cancel");
     let resolveProvider!: (response: { outputs: { "response.md": string } }) => void;

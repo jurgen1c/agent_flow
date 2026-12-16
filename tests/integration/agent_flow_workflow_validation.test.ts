@@ -15,6 +15,7 @@ const exampleRoot = path.join(repoRoot, "examples/workflows");
 const curatedWorkflowFiles = [
   "ci-triage.yml",
   "content-review-collab.yml",
+  "dev-flow.yml",
   "implement-review-collab.yml",
   "jira-ticket-session.yml",
   "jira-ticket-spec.yml",
@@ -29,6 +30,7 @@ const curatedPromptFiles = [
   "classify-ci-failure.md",
   "classify-pr-comments.md",
   "create-spec.md",
+  "development-plan.md",
   "draft-feature-copy.md",
   "fetch-jira-ticket-session.md",
   "fix-ci-failure.md",
@@ -87,6 +89,7 @@ describe("Agent Flow workflow validation", () => {
       "workflow.step.target.unresolved",
       "workflow.command.unsafe",
       "workflow.session.undeclared",
+      "workflow.input.undeclared",
       "workflow.loop.unbounded"
     ]);
     expect(unsafe.errors[0]).toMatchObject({ path: "steps[0].then", stepId: "erase" });

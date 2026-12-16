@@ -13,6 +13,24 @@ import {
 const FIXED_TIME = "2026-07-15T12:00:00.000Z";
 
 describe("Agent Flow run-state SQLite store", () => {
+  test("only creates a missing receipt ledger when migrating from version five", async () => {
+    const cwd = temporaryRepo();
+    const store = await openAgentFlowRunState({ cwd });
+    const file = store.databasePath;
+    store.close();
+    const damaged = new Database(file);
+    damaged.exec("DROP TABLE action_receipts");
+    damaged.close();
+    await expect(openAgentFlowRunState({ cwd })).rejects.toThrow(/receipt ledger/i);
+    const legacy = new Database(file);
+    expect(legacy.query("SELECT name FROM sqlite_master WHERE name = 'action_receipts'").get()).toBeNull();
+    legacy.exec("UPDATE run_state_metadata SET value = '5' WHERE key = 'schema_version'");
+    legacy.close();
+    const migrated = await openAgentFlowRunState({ cwd });
+    expect(migrated.recentReceipts("test")).toEqual([]);
+    migrated.close();
+  });
+
   test("rejects active executor locks and deterministically recovers stale locks", async () => {
     const repoRoot = temporaryRepo();
     const owner = await openAgentFlowRunState({ cwd: repoRoot, now: () => FIXED_TIME });
@@ -122,6 +140,7 @@ try {
     const repoRoot = temporaryRepo();
     const store = await openAgentFlowRunState({ cwd: repoRoot });
     for (const runId of [
+      "fenced-receipts",
       "fenced-write",
       "fenced-result",
       "fenced-artifact",
@@ -143,6 +162,16 @@ try {
         content: "original"
       });
     }
+
+    const receipts = "fenced-receipts";
+    store.beginReceipt(receipts, "previous", "publish");
+    await expect(store.withRunLock(receipts, "run", async () => {
+      replaceRunLockOwner(store.databasePath, receipts);
+      expect(() => store.beginReceipt(receipts, "new", "publish")).toThrow();
+      expect(() => store.finishReceipt(receipts, "previous", "completed", "{}")).toThrow();
+    })).rejects.toMatchObject({ code: "AGENT_FLOW_RUN_LOCK_LOST" });
+    expect(store.receipt(receipts, "new")).toBeNull();
+    expect(store.receipt(receipts, "previous")?.status).toBe("running");
 
     await expect(store.withRunLock("fenced-write", "run", async () => {
       replaceRunLockOwner(store.databasePath, "fenced-write");
@@ -1681,7 +1710,7 @@ try {
       writtenAt: null
     });
     const migrated = new Database(store.databasePath, { readonly: true });
-    expect(migrated.query("SELECT value FROM run_state_metadata WHERE key = 'schema_version'").get()).toEqual({ value: "5" });
+    expect(migrated.query("SELECT value FROM run_state_metadata WHERE key = 'schema_version'").get()).toEqual({ value: "6" });
     migrated.close();
     store.close();
 
@@ -1781,7 +1810,7 @@ try {
     expect(store.getRun("missing")).toBeNull();
     const repaired = new Database(databasePath, { readonly: true });
     expect(repaired.query("SELECT value FROM run_state_metadata WHERE key = 'schema_version'").get())
-      .toEqual({ value: "5" });
+      .toEqual({ value: "6" });
     expect(repaired.query("SELECT name FROM pragma_table_info('artifacts') WHERE name = 'generation'").get())
       .toEqual({ name: "generation" });
     repaired.close();

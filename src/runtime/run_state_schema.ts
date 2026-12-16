@@ -6,9 +6,21 @@ interface SchemaDatabase {
   get<T>(sql: string, params?: readonly SqliteValue[]): T | null;
 }
 
+const receiptsTable = `CREATE TABLE IF NOT EXISTS action_receipts (
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  id TEXT NOT NULL, action TEXT NOT NULL, status TEXT NOT NULL, result TEXT,
+  updated_at TEXT NOT NULL, PRIMARY KEY (run_id, id)
+);
+CREATE INDEX IF NOT EXISTS receipts_recent ON action_receipts(run_id, updated_at DESC);`;
+
 const REQUIRED_SCHEMA_OBJECTS = [
+  "action_receipts",
+  "receipts_recent",
   "run_state_metadata",
   "runs",
+  "runs_created_lookup",
+  "runs_paused_lookup",
+  "events_promotions_lookup",
   "runs_resume_lookup",
   "runs_parent_lookup",
   "runs_recovery_lookup",
@@ -44,10 +56,21 @@ export function initializeAgentFlowRunStateSchema(database: SchemaDatabase, sche
     migrateVersionThreeToFour(database);
     existingVersion = "4";
   }
-  if (existingVersion === "4" && schemaVersion === 5) {
+  if (existingVersion === "4" && schemaVersion >= 5) {
     if (schemaNeedsRepair(database)) createSchema(database, 4);
     migrateVersionFourToFive(database);
     existingVersion = "5";
+  }
+  if (existingVersion === "5" && schemaVersion === 6) {
+    database.exec("BEGIN IMMEDIATE");
+    try {
+      if (existingSchemaVersion(database) === "5") database.exec(receiptsTable);
+      database.exec("UPDATE run_state_metadata SET value = '6' WHERE key = 'schema_version' AND value = '5'");
+      database.exec("COMMIT");
+    } catch (error) {
+      database.exec("ROLLBACK");
+      throw error;
+    }
   }
   verifySchemaVersion(database, schemaVersion);
   if (existingVersion !== null && schemaNeedsRepair(database)) createSchema(database, schemaVersion);
@@ -80,8 +103,8 @@ function schemaNeedsRepair(database: SchemaDatabase): boolean {
 function createSchema(database: SchemaDatabase, schemaVersion: number, requireEmpty = false): void {
   database.exec("BEGIN IMMEDIATE");
   try {
+    const lockedVersion = existingSchemaVersion(database);
     if (requireEmpty) {
-      const lockedVersion = existingSchemaVersion(database);
       if (lockedVersion === null) verifyEmptyDatabase(database, schemaVersion);
       else if (lockedVersion !== String(schemaVersion)) throw schemaVersionError(lockedVersion, schemaVersion);
     }
@@ -111,6 +134,8 @@ CREATE TABLE IF NOT EXISTS runs (
   finished_at TEXT
 );
 
+CREATE INDEX IF NOT EXISTS runs_created_lookup ON runs(created_at, id);
+CREATE INDEX IF NOT EXISTS runs_paused_lookup ON runs(created_at, id) WHERE status = 'paused';
 CREATE INDEX IF NOT EXISTS runs_resume_lookup ON runs(workflow_name, workflow_version, status, updated_at DESC, id ASC);
 CREATE INDEX IF NOT EXISTS runs_parent_lookup ON runs(parent_run_id, id);
 CREATE INDEX IF NOT EXISTS runs_recovery_lookup ON runs(recovery_of_run_id, id);
@@ -181,6 +206,9 @@ CREATE TABLE IF NOT EXISTS events (
   UNIQUE (run_id, sequence)
 );
 
+CREATE INDEX IF NOT EXISTS events_promotions_lookup ON events(run_id, step_id, sequence DESC)
+  WHERE type = 'workflow.outputs.promoted';
+
 CREATE TABLE IF NOT EXISTS sessions (
   run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
   id TEXT NOT NULL,
@@ -240,6 +268,12 @@ CREATE TABLE IF NOT EXISTS budgets (
   PRIMARY KEY (run_id, id)
 );
     `);
+    if (lockedVersion === "6" && !database.get("SELECT name FROM sqlite_master WHERE type='table' AND name='action_receipts'")) {
+      throw new AgentFlowRunStateSchemaVersionError(
+        "Missing Agent Flow receipt ledger. Restore the database from a verified backup before resuming deliveries."
+      );
+    }
+    if (schemaVersion === 6) database.exec(receiptsTable);
     database.run("INSERT OR IGNORE INTO run_state_metadata (key, value) VALUES ('schema_version', ?)", [String(schemaVersion)]);
     database.exec("COMMIT");
   } catch (error) {
@@ -252,7 +286,7 @@ function migrateVersionOneToTwo(database: SchemaDatabase): void {
   database.exec("BEGIN IMMEDIATE");
   try {
     const lockedVersion = existingSchemaVersion(database);
-    if (lockedVersion === "2" || lockedVersion === "3" || lockedVersion === "4" || lockedVersion === "5") {
+    if (lockedVersion === "2" || lockedVersion === "3" || lockedVersion === "4" || lockedVersion === "5" || lockedVersion === "6") {
       database.exec("COMMIT");
       return;
     }
@@ -276,7 +310,7 @@ function migrateVersionTwoToThree(database: SchemaDatabase): void {
   database.exec("BEGIN IMMEDIATE");
   try {
     const lockedVersion = existingSchemaVersion(database);
-    if (lockedVersion === "3" || lockedVersion === "4" || lockedVersion === "5") {
+    if (lockedVersion === "3" || lockedVersion === "4" || lockedVersion === "5" || lockedVersion === "6") {
       database.exec("COMMIT");
       return;
     }
@@ -299,7 +333,7 @@ function migrateVersionThreeToFour(database: SchemaDatabase): void {
   database.exec("BEGIN IMMEDIATE");
   try {
     const lockedVersion = existingSchemaVersion(database);
-    if (lockedVersion === "4" || lockedVersion === "5") {
+    if (lockedVersion === "4" || lockedVersion === "5" || lockedVersion === "6") {
       database.exec("COMMIT");
       return;
     }
@@ -347,7 +381,7 @@ function migrateVersionFourToFive(database: SchemaDatabase): void {
   database.exec("BEGIN IMMEDIATE");
   try {
     const lockedVersion = existingSchemaVersion(database);
-    if (lockedVersion === "5") {
+    if (lockedVersion === "5" || lockedVersion === "6") {
       database.exec("COMMIT");
       return;
     }

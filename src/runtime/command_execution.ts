@@ -1,5 +1,7 @@
+import { nestedExecutionFields } from "./step_traversal";
 import fs from "node:fs";
 import path from "node:path";
+import { checkBoundaries, describeAction, executeExternal, externalOperation, UncertainDelivery } from "./integrations";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { isDeepStrictEqual } from "node:util";
@@ -15,6 +17,7 @@ import {
   type AgentFlowRunStopStatus,
   type AgentFlowRunStatus,
   type AgentFlowFailureOutcome,
+  type AgentFlowFailureRecord,
   type WriteAgentFlowArtifactInput
 } from "./run_state";
 import type { AgentFlowWorkflow, AgentFlowWorkflowStep, AgentFlowYamlMapping, AgentFlowYamlValue } from "./workflow";
@@ -27,6 +30,8 @@ import {
 } from "./artifact_transform";
 import {
   agentFlowCommandUnsafeReason,
+  executionPreflight,
+  invalidLoopBounds,
   formatAgentFlowWorkflowIssues,
   MAX_AGENT_FLOW_COMMAND_RETRIES,
   MAX_AGENT_FLOW_COMMAND_TIMEOUT_SECONDS,
@@ -48,6 +53,9 @@ import {
   executeAgentFlowConsult,
   executeAgentFlowDisagreementResolution,
   executeAgentFlowReview,
+  pendingHandoff,
+  prepareSessionEvidence,
+  prepareReviewGroup,
   executeAgentFlowSessionRequest,
   invokeAgentFlowSessionProvider,
   persistAgentFlowSessionProviderEvidence,
@@ -81,13 +89,14 @@ import {
   agentFlowConditionDeclaredArtifactPaths,
   agentFlowConditionExpressionError,
   agentFlowConditionReferences,
+  evaluateAgentFlowCondition,
   evaluateAgentFlowConditionWithResolver,
   preflightAgentFlowFailureClassificationReferences,
   resolveAgentFlowConditionReference,
   selectAgentFlowConditionTarget,
   type AgentFlowConditionReferenceResolver
 } from "./condition";
-import { assertAgentFlowSuccessTargetsAreUnambiguous } from "./success_routing";
+import { assertAgentFlowSuccessTargetsAreUnambiguous, normalizedTarget } from "./success_routing";
 import {
   createAgentFlowNotificationRegistry,
   deliverAgentFlowNotificationEvent,
@@ -126,6 +135,7 @@ import {
   assertAgentFlowWorkflowRegistryContracts,
   createAgentFlowWorkflowRegistry,
   createAgentFlowWorkflowRegistryFromSnapshot,
+  recoveryDuration,
   validateAgentFlowWorkflowStepInputExpressions,
   type AgentFlowRecoveryStatus
 } from "./recovery";
@@ -145,10 +155,19 @@ import {
 } from "./approval_state";
 import { defaultAgentFlowDecisionRecordPath, executeAgentFlowDecisionRecord } from "./decision_record";
 import {
+  disagreementReview,
+  isReviewBoundary,
+  executionReachability,
+  manualGateOutcomeTarget,
+  canReplaceReviewOutput,
   collectAgentFlowReviewCyclePathReviewIds,
-  collectAgentFlowReviewCycleStepIds,
+  advancesBoundedReviewCycle,
+  recordReviewPathVisit,
+  workflowReviewCycleStepIds,
+  disagreementEpisodeLimit,
   defaultAgentFlowDisagreementOutputPath,
   parseAgentFlowDisagreementPolicy,
+  userDisagreementSummary,
   parseAgentFlowDisagreementResult,
   type AgentFlowDisagreementDecision,
   type AgentFlowDisagreementPolicy,
@@ -174,7 +193,7 @@ export interface AgentFlowCommandPipelineResult {
 }
 
 export type AgentFlowPipelineResumeInput =
-  | { outcome: string; decidedBy?: string }
+  | { outcome: string; decidedBy?: string; reason?: string; refreshEvidence?: boolean }
   | { answer: AgentFlowRunStateValue }
   | { resetSession: string };
 
@@ -229,8 +248,19 @@ export async function executeAgentFlowCommandPipeline(
   beforeSuccessfulFinalization?: (resultStatus?: string) => void
 ): Promise<AgentFlowCommandPipelineResult> {
   return store.withRunLock(runId, "run", (lock) => {
-    beforeRecovery?.();
+    runId = lock.runId;
+    // Check enclosing timers before a plain resume callback can mark the run
+    // pending. The callback checks the inspector guard before identity checks.
+    const current = (beforeRecovery || prepareExecution) ? store.getRun(runId) : null;
+    // Only an explicit resume of a paused parent may continue a plain-paused
+    // child. Recovering a running lease must first restore the missing wait.
+    const resumedStep = current?.status === "paused" ? current.currentStepId : null;
+    if (beforeRecovery) {
+      if (current) assertAncestorLoopDeadlines(store, current);
+      beforeRecovery();
+    }
     let run = assertPersistedWorkflowIdentity(store, runId, workflow);
+    if (!beforeRecovery) assertAncestorLoopDeadlines(store, run);
     ({ run, workflow, workflows } = pinnedWorkflowRegistry(store, run, workflow, workflows, sessionProviders));
     assertOrPersistConfiguredProviderBindings(store, run, workflow, sessionProviders, workflows);
     const recoveredExecution = recoverInterruptedExecution(store, lock);
@@ -239,7 +269,7 @@ export async function executeAgentFlowCommandPipeline(
       ?? linkedParentWorkflowPromotion(store, run, workflow);
     return runAgentFlowCommandPipeline(
       store, runId, workflow, undefined, transforms, sessionProviders, mcpCalls, notifications, workflows,
-      finalization, recoveredExecution
+      finalization, recoveredExecution, undefined, resumedStep
     );
   });
 }
@@ -248,7 +278,7 @@ export async function resumeAgentFlowCommandPipeline(
   store: AgentFlowRunStateStore,
   runId: string,
   workflow: AgentFlowWorkflow,
-  response: AgentFlowPipelineResumeInput,
+  response: AgentFlowPipelineResumeInput | undefined,
   transforms: AgentFlowArtifactTransformRegistry = createAgentFlowArtifactTransformRegistry(),
   sessionProviders: AgentFlowSessionProviderRegistry = createAgentFlowSessionProviderRegistry(),
   mcpCalls: AgentFlowMcpCallRegistry = createAgentFlowMcpCallRegistry(),
@@ -258,11 +288,18 @@ export async function resumeAgentFlowCommandPipeline(
   beforeSuccessfulFinalization?: (resultStatus?: string) => void
 ): Promise<AgentFlowCommandPipelineResult> {
   return store.withRunLock(runId, "resume", (lock) => {
+    runId = lock.runId;
     prepareResume?.();
     let run = assertPersistedWorkflowIdentity(store, runId, workflow);
+    assertAncestorLoopDeadlines(store, run);
     ({ run, workflow, workflows } = pinnedWorkflowRegistry(store, run, workflow, workflows, sessionProviders));
     assertOrPersistConfiguredProviderBindings(store, run, workflow, sessionProviders, workflows);
     const recoveredExecution = recoverInterruptedExecution(store, lock);
+    // A response-free resume is only for reclaiming an interrupted executor.
+    // Never start a fresh run or answer an interaction if the state changed.
+    if (!response && !recoveredExecution) {
+      throw new AgentFlowRunStateError("No interrupted execution to resume.", "AGENT_FLOW_RUN_TRANSITION");
+    }
     const effectiveResponse = recoveredExecution === undefined ? response : undefined;
     const finalization = beforeSuccessfulFinalization
       ?? linkedParentWorkflowPromotion(store, run, workflow);
@@ -436,46 +473,70 @@ function assertOrPersistConfiguredProviderBindings(
   providers: AgentFlowSessionProviderRegistry,
   workflows: AgentFlowWorkflowRegistry
 ): void {
+  const bindings = preflightExecutionBindings(run, workflow, providers, workflows);
+  if (run.context.providerBindings === undefined && Object.keys(bindings).length > 0) {
+    store.updateRun(run.id, { context: { ...run.context, providerBindings: bindings } });
+  }
+}
+
+export function preflightExecutionBindings(
+  run: AgentFlowRunRecord,
+  workflow: AgentFlowWorkflow,
+  providers: AgentFlowSessionProviderRegistry,
+  workflows: AgentFlowWorkflowRegistry
+): Record<string, AgentFlowRunStateValue> {
   const bindings: Record<string, AgentFlowRunStateValue> = {};
   const bindingWorkflows = reachableProviderBindingWorkflows(workflow, workflows);
+  const groups = new Map<AgentFlowWorkflow, Set<string>>();
+  for (const candidate of bindingWorkflows) {
+    const issue = runtimeRecoveryLimitConfigurationIssue(candidate);
+    if (issue) throw new AgentFlowRunStateError(
+      `Agent Flow run ${run.id} cannot execute invalid recovery limits: ${issue.code} (${issue.path}): ${issue.message}`,
+      "AGENT_FLOW_WORKFLOW_INVALID"
+    );
+    const { blockers, reachableGroups } = executionPreflight(candidate);
+    groups.set(candidate, reachableGroups);
+    if (blockers.length) throw new AgentFlowRunStateError(blockers.join(" "), "AGENT_FLOW_EXECUTION_UNSUPPORTED");
+  }
+  // Older snapshots also pinned aliases from unreachable children. Check every
+  // saved fingerprint without adding those workflows to execution preflight.
+  const persisted = run.context.providerBindings;
+  const aliases = new Set(Object.keys(mapping(persisted) ?? {}));
   for (const bindingWorkflow of bindingWorkflows) {
     for (const session of Object.values(bindingWorkflow.sessions ?? {})) {
-      if (session === null || typeof session !== "object" || Array.isArray(session)) continue;
-      const provider = normalizedTarget((session as AgentFlowYamlMapping).provider);
-      if (provider === undefined || Object.hasOwn(bindings, provider)) continue;
-      if (provider === "codex") continue;
-      const descriptor = providers.describe(provider);
-      if (descriptor?.target === undefined || descriptor.driver === undefined
-          || descriptor.fingerprint === undefined) continue;
-      bindings[provider] = {
-        target: descriptor.target,
-        kind: descriptor.kind,
-        driver: descriptor.driver,
-        ...(descriptor.model === undefined ? {} : { modelHash: hashAgentFlowProviderModel(descriptor.model) }),
-        ...(descriptor.profile === undefined ? {} : { profile: descriptor.profile }),
-        ...(descriptor.reasoningEffort === undefined
-          ? {}
-          : { reasoningEffort: descriptor.reasoningEffort }),
-        fingerprint: descriptor.fingerprint
-      };
+      const provider = normalizedTarget(mapping(session)?.provider);
+      if (provider) aliases.add(provider);
     }
   }
-
-  const persisted = run.context.providerBindings;
-  if (persisted === undefined) {
-    if (Object.keys(bindings).length === 0) return;
-    store.updateRun(run.id, { context: { ...run.context, providerBindings: bindings } });
-    return;
+  for (const provider of aliases) {
+    if (provider === "codex") continue;
+    const descriptor = providers.describe(provider);
+    if (descriptor?.target === undefined || descriptor.driver === undefined
+        || descriptor.fingerprint === undefined) continue;
+    bindings[provider] = {
+      target: descriptor.target,
+      kind: descriptor.kind,
+      driver: descriptor.driver,
+      ...(descriptor.model === undefined ? {} : { modelHash: hashAgentFlowProviderModel(descriptor.model) }),
+      ...(descriptor.profile === undefined ? {} : { profile: descriptor.profile }),
+      ...(descriptor.reasoningEffort === undefined
+        ? {}
+        : { reasoningEffort: descriptor.reasoningEffort }),
+      fingerprint: descriptor.fingerprint
+    };
   }
-  if (!isDeepStrictEqual(persisted, bindings)) {
+
+  if (persisted !== undefined && !isDeepStrictEqual(persisted, bindings)) {
     throw new AgentFlowRunStateError(
       `Agent Flow run ${run.id} provider configuration changed after the run was created. Restore the pinned targets or start a new run ID.`,
       "AGENT_FLOW_PROVIDER_CONFIG_DRIFT"
     );
   }
+  for (const candidate of bindingWorkflows) checkBoundaries(candidate, providers, run.context.livePin, groups.get(candidate)!);
+  return bindings;
 }
 
-function reachableProviderBindingWorkflows(
+export function reachableProviderBindingWorkflows(
   workflow: AgentFlowWorkflow,
   workflows: AgentFlowWorkflowRegistry
 ): AgentFlowWorkflow[] {
@@ -485,7 +546,8 @@ function reachableProviderBindingWorkflows(
     if (visited.has(candidate)) return;
     visited.add(candidate);
     reachable.push(candidate);
-    for (const { name, recovery } of referencedRuntimeWorkflowReferences(candidate.steps)) {
+    // Persist the entire declared registry, but preflight only calls that can execute.
+    for (const { name, recovery } of referencedRuntimeWorkflowReferences(candidate.steps, true)) {
       const referenced = workflows.get(name);
       if (referenced === undefined) {
         throw new AgentFlowRunStateError(
@@ -501,21 +563,24 @@ function reachableProviderBindingWorkflows(
 }
 
 function referencedRuntimeWorkflowReferences(
-  steps: AgentFlowWorkflowStep[]
+  steps: AgentFlowWorkflowStep[], executionOnly = false
 ): Array<{ name: string; recovery: boolean }> {
   const references = new Map<string, boolean>();
+  let reachable: Set<string> | undefined;
+  const canCall = (step: AgentFlowWorkflowStep) => !executionOnly ||
+    (reachable ??= executionReachability(steps).reachable).has(requiredStepId(step));
   const visit = (step: AgentFlowWorkflowStep): void => {
     if (normalizedTarget(step.type) === "workflow") {
       const name = normalizedTarget(step.workflow);
-      if (name !== undefined) references.set(name, false);
+      if (name !== undefined && canCall(step)) references.set(name, false);
     }
     const onFailure = mapping(step.on_failure);
     const route = mapping(onFailure?.route_to);
     const recoveryWorkflow = normalizedTarget(route?.workflow);
-    if (recoveryWorkflow !== undefined && !references.has(recoveryWorkflow)) {
+    if (recoveryWorkflow !== undefined && !references.has(recoveryWorkflow) && canCall(step)) {
       references.set(recoveryWorkflow, true);
     }
-    for (const field of ["body", "steps", "branches"] as const) {
+    for (const field of nestedExecutionFields(step)) {
       const nested = step[field];
       if (Array.isArray(nested)) nested.filter(isWorkflowStep).forEach(visit);
     }
@@ -542,19 +607,20 @@ function assertPersistedWorkflowIdentity(
   return run;
 }
 
+export function hasInterruptedExecution(run: AgentFlowRunRecord): boolean {
+  return run.status === "running" ||
+    (run.status === "pending" && run.startedAt !== null && hasPlainResumeCursor(run));
+}
+
 function recoverInterruptedExecution(
   store: AgentFlowRunStateStore,
   lock: AgentFlowRunLockRecord
 ): RecoveredAgentFlowExecution | undefined {
   if (!lock.recoveredStaleLock) return undefined;
   const run = store.getRun(lock.runId);
-  if (run === null) return undefined;
+  if (run === null || !hasInterruptedExecution(run)) return undefined;
   const routing = persistedExecutionRouting(run.context);
   const cursorStepId = run.currentStepId ?? undefined;
-  if (run.status !== "running"
-      && !(run.status === "pending" && cursorStepId !== undefined && routing !== undefined)) {
-    return undefined;
-  }
   const latestCursorEvent = cursorStepId === undefined
     ? undefined
     : [...store.listEvents(lock.runId)].reverse().find((event) =>
@@ -566,7 +632,7 @@ function recoverInterruptedExecution(
   const latestCursorFailure = cursorStepId === undefined || latestCursorStep === null
     ? undefined
     : [...store.listFailures(lock.runId)].reverse().find((entry) =>
-      entry.stepId === cursorStepId && entry.attempt === latestCursorStep.attempt
+      entry.stepId === cursorStepId && entry.attempt === latestCursorStep.attempt && isExecutionFailure(entry)
     );
   const pendingCursorCheckpoint = cursorStepId !== undefined
     && isPendingExecutionCheckpoint(
@@ -580,10 +646,18 @@ function recoverInterruptedExecution(
   const checkpointedVisit = cursorStepId === undefined
     ? undefined
     : executionCheckpointVisit(run.context.executionCheckpoint, cursorStepId);
+  // A guard can pause on a new cursor before its checkpoint is written.
+  // Older stores without checkpoints must still recover durable effects.
+  const belongsToVisit = (attempt: unknown) =>
+    run.context.executionCheckpoint === undefined ||
+    (checkpointCompletedAttempts !== undefined && typeof attempt === "number"
+      && Number.isSafeInteger(attempt) && attempt > checkpointCompletedAttempts);
   const cursorHasPersistedFailure = cursorStepId !== undefined
     && (latestCursorStep?.status === "failed" || latestCursorStep?.status === "running")
+    && !hasExplicitFailureRetry(run, cursorStepId, latestCursorStep.attempt)
+    && belongsToVisit(latestCursorStep.attempt)
     && latestCursorFailure !== undefined
-    && hasUnroutedFailureOrRecoveryDecision(store, lock.runId, cursorStepId, latestCursorStep.attempt);
+    && hasUnroutedFailureOrRecoveryDecision(store, lock.runId, cursorStepId, latestCursorFailure);
   const pendingRetryAttemptIndex = cursorHasPersistedFailure
       && latestCursorFailure?.retryable === true
       && mapping(latestCursorFailure.payload)?.outcome === "retry"
@@ -596,8 +670,7 @@ function recoverInterruptedExecution(
     && !pendingCursorCheckpoint
     && pendingRetryAttemptIndex === undefined;
   const pendingRecoveredCursor = cursorStepId !== undefined && (
-    (run.status === "running"
-      && latestCursorStep?.status === "running"
+    (latestCursorStep?.status === "running"
       && !cursorHasPersistedFailure
       && checkpointedVisit !== undefined
       && checkpointedVisit === routing?.visits[cursorStepId])
@@ -608,15 +681,16 @@ function recoverInterruptedExecution(
           && mapping(event.payload)?.interruptedStepId === cursorStepId
       ))
   );
-  const completedCursorPayload = latestCursorStep === null
-    ? latestCursorEvent?.type === "step.completed" ? latestCursorEvent.payload : undefined
-    : latestCursorStep.status === "completed" && !pendingCursorCheckpoint ? latestCursorStep.output : undefined;
   const latestCompletionEventAttempt = latestCursorEvent?.type === "step.completed"
     ? mapping(latestCursorEvent.payload)?.attempt
     : undefined;
+  const completedRow = latestCursorStep?.status === "completed" && belongsToVisit(latestCursorStep.attempt);
+  const completedCursorPayload = latestCursorStep === null
+    ? latestCursorEvent?.type === "step.completed" && belongsToVisit(latestCompletionEventAttempt)
+      ? latestCursorEvent.payload : undefined
+    : completedRow ? latestCursorStep.output : undefined;
   if (cursorStepId !== undefined
-      && latestCursorStep?.status === "completed"
-      && !pendingCursorCheckpoint
+      && completedRow
       && latestCompletionEventAttempt !== latestCursorStep.attempt) {
     store.appendRunEvent(lock.runId, {
       type: "step.completed",
@@ -625,17 +699,31 @@ function recoverInterruptedExecution(
     });
   }
   const completedSteps = completedStepsFromExecutionEvents(store, lock.runId);
+  // Finishing a step makes it immutable. Keep the specific workflow attempt
+  // open when its child is already durable and will be reattached.
+  const pausedChild = latestCursorStep?.status === "paused" && run.context.waiting === undefined
+    && typeof mapping(latestCursorStep.output)?.childRunId === "string";
+  const reattaching = cursorStepId && latestCursorStep && (latestCursorStep.status === "running" || pausedChild)
+      && !cursorHasPersistedFailure
+      && interruptedWorkflowChild(store, lock.runId, cursorStepId)
+    ? { stepId: cursorStepId, attempt: latestCursorStep.attempt } : undefined;
+  // The open child is the current attempt. Only earlier attempts in this
+  // visit count toward retry exhaustion, even after prior loop iterations.
+  const retryIndex = reattaching && checkpointCompletedAttempts !== undefined
+      && reattaching.attempt > checkpointCompletedAttempts
+    ? reattaching.attempt - checkpointCompletedAttempts - 1
+    : pendingRetryAttemptIndex;
   return {
-    attempts: store.recoverInterruptedRun(lock),
+    attempts: store.recoverInterruptedRun(lock, reattaching),
     routing,
     completedSteps,
     ...(cursorStepId === undefined ? {} : { cursorStepId }),
     ...(completedCursorPayload === undefined ? {} : { completedCursorPayload }),
     ...(interruptedRecoveryCursor ? { interruptedRecoveryCursor: true } : {}),
-    ...(pendingCursorCheckpoint || pendingRecoveredCursor || pendingRetryAttemptIndex !== undefined
+    ...(pendingCursorCheckpoint || pendingRecoveredCursor || retryIndex !== undefined
       ? { pendingExecutionCursor: true }
       : {}),
-    ...(pendingRetryAttemptIndex === undefined ? {} : { pendingRetryAttemptIndex })
+    ...(retryIndex === undefined ? {} : { pendingRetryAttemptIndex: retryIndex })
   };
 }
 
@@ -651,7 +739,8 @@ async function runAgentFlowCommandPipeline(
   workflows: AgentFlowWorkflowRegistry,
   beforeSuccessfulFinalization?: (resultStatus?: string) => void,
   recoveredExecution?: RecoveredAgentFlowExecution,
-  prepareResume?: () => void
+  prepareResume?: () => void,
+  resumedStep: string | null = null
 ): Promise<AgentFlowCommandPipelineResult> {
   const existing = store.getRun(runId);
   if (existing === null) throw new Error(`Agent Flow run ${runId} was not found.`);
@@ -660,6 +749,16 @@ async function runAgentFlowCommandPipeline(
       `Agent Flow run ${runId} cannot execute a workflow that differs from its persisted definition.`,
       "AGENT_FLOW_RUN_COLLISION"
     );
+  }
+  // Ancestors cannot begin another iteration while this child owns the call.
+  // Resolve the bound once, then check the clock at every child step.
+  const ancestorDeadline = assertAncestorLoopDeadlines(store, existing);
+  if (Number.isFinite(ancestorDeadline)) {
+    const promote = beforeSuccessfulFinalization;
+    beforeSuccessfulFinalization = status => {
+      if (Date.now() >= ancestorDeadline) throw new Error("Enclosing workflow loop deadline expired.");
+      promote?.(status);
+    };
   }
   store.validateApprovalInvalidationConfiguration(runId);
   const notificationIssue = validateAgentFlowNotifications(workflow)[0];
@@ -676,15 +775,26 @@ async function runAgentFlowCommandPipeline(
       "AGENT_FLOW_WORKFLOW_INVALID"
     );
   }
-  const recoveryLimitIssue = runtimeRecoveryLimitConfigurationIssue(workflow);
-  if (recoveryLimitIssue !== undefined) {
-    throw new AgentFlowRunStateError(
-      `Agent Flow run ${runId} cannot execute invalid recovery limits: ${recoveryLimitIssue.code} (${recoveryLimitIssue.path}): ${recoveryLimitIssue.message}`,
-      "AGENT_FLOW_WORKFLOW_INVALID"
-    );
-  }
   validateRuntimeInteractionSteps(workflow.steps, workflow.style === "pipeline");
   const stepLocations = collectRuntimeStepLocations(workflow.steps);
+  const loops = new Map<AgentFlowWorkflowStep[], RuntimeStepLocation>();
+  const bodies = new Map<string, AgentFlowWorkflowStep[]>();
+  for (const location of stepLocations.values()) {
+    // A jump may enter any nested list without executing its container.
+    if (location.parentLoop) loops.set(location.steps, location.parentLoop);
+    const step = location.steps[location.index]!;
+    if (normalizedTarget(step.type) !== "loop") continue;
+    if (step.on_failure !== undefined) {
+      throw new AgentFlowRunStateError("Loop steps cannot declare on_failure.", "AGENT_FLOW_WORKFLOW_INVALID");
+    }
+    const first = Array.isArray(step.body) ? step.body[0] : undefined;
+    const body = isWorkflowStep(first) ? stepLocations.get(requiredStepId(first))?.steps : undefined;
+    if (!body || invalidLoopBounds(step).length || ![step.max_iterations, step.max_duration_seconds, step.max_duration_minutes]
+        .some((value) => typeof value === "number" && Number.isFinite(value) && value > 0)) {
+      throw new AgentFlowRunStateError("Loop requires a body and a positive bound.", "AGENT_FLOW_WORKFLOW_INVALID");
+    }
+    bodies.set(requiredStepId(step), body);
+  }
   validateRuntimeRecoveryTargets(
     workflow.steps,
     workflow,
@@ -706,6 +816,8 @@ async function runAgentFlowCommandPipeline(
   let routingBudget!: SuccessfulRoutingBudget;
   let currentSteps = workflow.steps;
   let stepIndex = 0;
+  let pausedRouteStepId: string | undefined;
+  let resumeFailedRoute = recoveredExecution?.interruptedRecoveryCursor === true;
   let recoveredCompletedCursorPayload: AgentFlowRunStateValue | undefined;
   let pendingExecutionCursor = recoveredExecution?.pendingExecutionCursor === true;
   let pendingRetryAttemptIndex = recoveredExecution?.pendingRetryAttemptIndex;
@@ -718,8 +830,15 @@ async function runAgentFlowCommandPipeline(
         event: { type: "run.started", payload: { status: "running" } }
       });
       const persistedRouting = recoveredExecution?.routing ?? persistedExecutionRouting(existing.context);
-      const cursorStepId = recoveredExecution?.cursorStepId
+      const priorOutput = mapping(existing.output);
+      const route = mapping(priorOutput?.continuation) ?? mapping(priorOutput?.terminalRoute);
+      const resumeAfter = existing.currentStepId === null && route?.status === "paused"
+        ? normalizedTarget(route.stepId) : undefined;
+      const cursorStepId = resumeAfter ?? recoveredExecution?.cursorStepId
         ?? (persistedRouting === undefined ? undefined : existing.currentStepId ?? undefined);
+      if (cursorStepId === undefined && existing.startedAt !== null && existing.output !== null) {
+        throw new AgentFlowRunStateError("Paused run has no unambiguous continuation.", "AGENT_FLOW_RESUME_STATE");
+      }
       completedSteps = recoveredExecution?.completedSteps
         ?? (cursorStepId === undefined ? [] : completedStepsFromExecutionEvents(store, runId));
       if (cursorStepId !== undefined) {
@@ -732,14 +851,46 @@ async function runAgentFlowCommandPipeline(
         }
         currentSteps = cursor.steps;
         stepIndex = cursor.index;
-        recoveredCompletedCursorPayload = recoveredExecution?.completedCursorPayload;
+        const latest = store.latestStepRecoveryState(runId, cursorStepId);
+        if (latest?.status === "running" && bodies.has(cursorStepId)) {
+          // A loop-level recovery guard paused between iterations. Recheck
+          // the same boundary with its original deadline and iteration count.
+          currentSteps = bodies.get(cursorStepId)!;
+          stepIndex = currentSteps.length;
+        } else if (resumeAfter !== undefined) {
+          if (latest?.status !== "completed" || completedSteps.at(-1) !== cursorStepId) {
+            throw new AgentFlowRunStateError("Pause route does not match completed work.", "AGENT_FLOW_RESUME_STATE");
+          }
+          // Keep the route durable until the next step checkpoint commits, including after a crash.
+          pausedRouteStepId = cursorStepId;
+        } else {
+          recoveredCompletedCursorPayload = recoveredExecution?.completedCursorPayload;
+          const priorAttempts = executionCheckpointCompletedAttempts(existing.context.executionCheckpoint, cursorStepId);
+          if (latest && priorAttempts !== undefined && latest.attempt > priorAttempts) {
+            const step = cursor.steps[cursor.index]!;
+            if (latest.status === "completed") {
+              const retryConsult = priorOutput?.resultStatus === "blocked" && normalizedTarget(step.type) === "consult"
+                && recoveredConsultWasBlocked(store, runId, mapping(latest.output));
+              recoveredCompletedCursorPayload = retryConsult ? undefined : latest.output;
+            } else if (recoveredExecution === undefined && latest.status === "failed" &&
+                !hasExplicitFailureRetry(existing, cursorStepId, latest.attempt)) {
+              // A blocked transition does not undo a completed recovery or
+              // an allowed failure. Only a deliberate retry repeats the work.
+              const failure = store.listFailures(runId).reverse().find(entry =>
+                entry.stepId === cursorStepId && entry.attempt === latest.attempt && isExecutionFailure(entry));
+              resumeFailedRoute = !!failure && ((failureContinues(step) && failure.outcome === "continue") ||
+                persistedRecoveryCompletion(store, runId, cursorStepId, failure.id) !== undefined ||
+                incompleteRecoveryRoutePayload(store, runId, cursorStepId, failure.id) !== undefined);
+            }
+          }
+        }
       }
       routingBudget = persistedRouting === undefined
         ? createSuccessfulRoutingBudget(
             workflow, notifications, recoveredExecution?.attempts, beforeSuccessfulFinalization
           )
         : deserializeRoutingBudget(persistedRouting, workflow, notifications, beforeSuccessfulFinalization);
-      for (const [stepId, attempt] of Object.entries(recoveredExecution?.attempts ?? {})) {
+      for (const [stepId, attempt] of Object.entries(recoveredExecution?.attempts ?? (persistedRouting ? store.consumedAttempts(runId) : {}))) {
         routingBudget.attempts.set(stepId, Math.max(routingBudget.attempts.get(stepId) ?? 0, attempt));
       }
       checkpointExecutionRouting(store, runId, routingBudget);
@@ -774,7 +925,7 @@ async function runAgentFlowCommandPipeline(
     const step = currentSteps[stepIndex]!;
     const stepId = requiredStepId(step);
     let routed: SuccessfulRoute;
-    if (normalizedTarget(step.type) === "review"
+    if (isReviewBoundary(step)
         && (routingBudget.disagreementRounds.get(stepId) ?? 0) > 0
         && !isPersistedDisagreementResolution(recoveredCompletedCursorPayload)) {
       const disagreement = await resolveReviewDisagreement(
@@ -785,16 +936,27 @@ async function runAgentFlowCommandPipeline(
         completedSteps,
         routingBudget,
         sessionProviders,
+        Math.min(ancestorDeadline, activeLoopDeadline(store, runId, stepLocations.get(stepId)?.parentLoop)),
         true
       );
       if ("result" in disagreement) return disagreement.result;
-      completedSteps.push(stepId);
-      routed = routeAfterSuccessfulStep(
-        store, runId, completedSteps, stepId, step, currentSteps, stepIndex, stepLocations, routingBudget
-      );
+      if ("expired" in disagreement) {
+        routed = { steps: currentSteps, nextIndex: currentSteps.length };
+      } else {
+        completedSteps.push(stepId);
+        routed = routeAfterSuccessfulStep(
+          store, runId, completedSteps, stepId, step, currentSteps, stepIndex, stepLocations, routingBudget
+        );
+      }
     } else {
       if (isPersistedDisagreementResolution(recoveredCompletedCursorPayload)) {
         const output = mapping(recoveredCompletedCursorPayload)!;
+        // A committed resolution with an open round predates the routing
+        // checkpoint. A settled checkpoint already includes this visit.
+        if ((routingBudget.disagreementRounds.get(stepId) ?? 0) > 0) {
+          routingBudget.visits.set(stepId, (routingBudget.visits.get(stepId) ?? 0) + 1);
+          recordReviewPathVisit(routingBudget, stepId);
+        }
         routingBudget.disagreementRounds.set(stepId, 0);
         routingBudget.attempts.set(stepId, Math.max(
           routingBudget.attempts.get(stepId) ?? 0,
@@ -820,12 +982,12 @@ async function runAgentFlowCommandPipeline(
     stepIndex = routed.nextIndex;
   }
 
-  if (recoveredExecution?.interruptedRecoveryCursor === true) {
+  if (resumeFailedRoute) {
     const step = currentSteps[stepIndex]!;
     const stepId = requiredStepId(step);
     const recoveryRoute = await routeAfterFailedStep(
       store, runId, workflow, completedSteps, stepId, step, currentSteps, stepIndex,
-      stepLocations, routingBudget, transforms, sessionProviders, mcpCalls, notifications, workflows
+      stepLocations, routingBudget, transforms, sessionProviders, mcpCalls, notifications, workflows, ancestorDeadline
     );
     if (recoveryRoute === undefined) {
       if (failureContinues(step)) {
@@ -834,14 +996,14 @@ async function runAgentFlowCommandPipeline(
         currentSteps = routed.steps;
         stepIndex = routed.nextIndex;
       } else {
-        const failure = latestPersistedStepFailure(store, runId, stepId);
+        const { outcome, ...failure } = latestPersistedStepFailure(store, runId, stepId);
         return finishFailure(
           store,
           runId,
           completedSteps,
           stepId,
           failure,
-          failureStatus(step),
+          outcome === "fail" ? "failed" : outcome === "pause" ? "paused" : failureStatus(step),
           routingBudget.terminalEffects
         );
       }
@@ -852,11 +1014,59 @@ async function runAgentFlowCommandPipeline(
     }
   }
 
-  while (stepIndex < currentSteps.length) {
+  execution: while (true) {
+    if (Date.now() >= ancestorDeadline) {
+      const cursor = store.getRun(runId)!.currentStepId ?? completedSteps.at(-1) ?? runId;
+      return finishFailure(store, runId, completedSteps, cursor, {
+        exitCode: null, timedOut: true, message: "Enclosing workflow loop deadline expired."
+      }, "failed", routingBudget.terminalEffects);
+    }
+    const active = activeLoopFrame(store, runId, loops.get(currentSteps));
+    let deadline = ancestorDeadline;
+    if (active) {
+      const { parent, loopId, frame } = active;
+      const progress = mapping(frame.output);
+      if (typeof progress?.iteration !== "number" || typeof progress.startedAt !== "number") {
+        throw new AgentFlowRunStateError(`Invalid loop checkpoint for ${loopId}.`, "AGENT_FLOW_RESUME_STATE");
+      }
+      deadline = Math.min(ancestorDeadline, enclosingDeadline(store, runId, parent, progress.startedAt));
+      if (stepIndex >= currentSteps.length || Date.now() >= deadline) {
+        // Lease recovery can preserve a child before its parent's waiting
+        // record exists. Settle that link while its loop is still active.
+        const pending = currentSteps[stepIndex];
+        if (pending && normalizedTarget(pending.type) === "workflow") {
+          const callId = requiredStepId(pending);
+          const child = interruptedWorkflowChild(store, runId, callId);
+          if (child) store.withRunStateTransaction(runId, () => {
+            cancelExpiredChild(store, child.childRunId, notifications);
+            persistWorkflowStepInterruption(store, runId, callId, child.attempt, child.childRunId, "cancelled");
+            checkpointExecutionRouting(store, runId, routingBudget, loopId);
+          });
+        }
+        const route = await advanceLoop(store, runId, workflow, completedSteps, parent, bodies.get(loopId)!,
+          stepLocations, routingBudget, frame.attempt, progress.iteration, progress.startedAt, deadline, progress.wakeAt);
+        if ("result" in route) return route.result;
+        currentSteps = route.steps;
+        stepIndex = route.nextIndex;
+        continue;
+      }
+    }
+    // Settle expired frames before a continuation can pause on a routing limit.
+    if (pausedRouteStepId !== undefined) {
+      const routed = fallthroughAfterStep(store, runId, completedSteps, pausedRouteStepId, currentSteps, stepIndex, routingBudget);
+      if ("result" in routed) return routed.result;
+      pausedRouteStepId = undefined;
+      stepIndex = routed.nextIndex;
+      continue;
+    }
+    if (stepIndex >= currentSteps.length) break;
     const step = currentSteps[stepIndex]!;
     const stoppedBeforeStep = stoppedPipelineResult(store, runId, completedSteps);
     if (stoppedBeforeStep !== undefined) return stoppedBeforeStep;
     const stepId = requiredStepId(step);
+    // Expiry interrupts the current worker. The enclosing loop records the timeout.
+    const workerStopStatus = (): AgentFlowRunStopStatus | undefined =>
+      activeStopStatus(store, runId) ?? (Date.now() >= deadline ? "cancelled" : undefined);
     const recoveredRetryAttemptIndex = pendingRetryAttemptIndex;
     pendingRetryAttemptIndex = undefined;
     const stepType = normalizedTarget(step.type);
@@ -871,9 +1081,9 @@ async function runAgentFlowCommandPipeline(
     const recoveryGuard = recoveryGuardFailure(store, runId, workflow, completedSteps, stepId, step, routingBudget);
     if (recoveryGuard !== undefined) return recoveryGuard;
     if (recoveredRetryAttemptIndex === undefined
-        && stepType === "review" && routingBudget.reviewCycleStepIds.has(stepId)
+        && isReviewBoundary(step) && routingBudget.reviewCycleStepIds.has(stepId)
         && routingBudget.maxReviewCycles !== undefined
-        && (routingBudget.attempts.get(stepId) ?? 0) >= routingBudget.maxReviewCycles) {
+        && store.completedReviewCycles(runId, stepId) >= routingBudget.maxReviewCycles) {
       const disagreement = await resolveReviewDisagreement(
         store,
         runId,
@@ -881,8 +1091,10 @@ async function runAgentFlowCommandPipeline(
         step,
         completedSteps,
         routingBudget,
-        sessionProviders
+        sessionProviders,
+        deadline
       );
+      if ("expired" in disagreement) continue execution;
       if ("result" in disagreement) return disagreement.result;
       completedSteps.push(stepId);
       const routed = routeAfterSuccessfulStep(
@@ -893,14 +1105,29 @@ async function runAgentFlowCommandPipeline(
       stepIndex = routed.nextIndex;
       continue;
     }
-    if (pendingExecutionCursor && stepId === recoveredExecution?.cursorStepId) {
-      pendingExecutionCursor = false;
-    } else {
+    // An iteration entry checkpoints the first step before charging its
+    // visit. A later execution checkpoint has already counted the visit.
+    const resumedVisit = pendingExecutionCursor && stepId === recoveredExecution?.cursorStepId;
+    pendingExecutionCursor = false;
+    if ((!resumedVisit && recoveredRetryAttemptIndex === undefined) || !routingBudget.visits.get(stepId)) {
       routingBudget.visits.set(stepId, (routingBudget.visits.get(stepId) ?? 0) + 1);
+      recordReviewPathVisit(routingBudget, stepId);
       checkpointExecutionRouting(store, runId, routingBudget, stepId);
     }
+    if (stepType === "loop") {
+      const attempt = allocateStepAttempt(routingBudget, stepId);
+      if (attempt === undefined) return stepAttemptLimitResult(store, runId, completedSteps, stepId, routingBudget);
+      const body = bodies.get(stepId)!;
+      startLoopIteration(store, runId, stepId, body, routingBudget, attempt, 1, Date.now());
+      currentSteps = body;
+      stepIndex = 0;
+      continue;
+    }
     if (stepType === "workflow") {
-      const firstAttempt = allocateStepAttempt(routingBudget, stepId);
+      // Earlier operator pauses recorded only the interrupted step. Reattach
+      // its existing child before considering a fresh dispatch.
+      const interrupted = interruptedWorkflowChild(store, runId, stepId);
+      const firstAttempt = interrupted?.attempt ?? allocateStepAttempt(routingBudget, stepId);
       if (firstAttempt === undefined) return stepAttemptLimitResult(store, runId, completedSteps, stepId, routingBudget);
       const preflightError = validateWorkflowStep(step, workflows);
       if (preflightError !== undefined) {
@@ -913,6 +1140,7 @@ async function runAgentFlowCommandPipeline(
       let failure: string | undefined;
       const firstAttemptIndex = nextRetryAttemptIndex(recoveredRetryAttemptIndex, retries, stepId);
       for (let attemptIndex = firstAttemptIndex; attemptIndex <= retries + 1; attemptIndex += 1) {
+        if (Date.now() >= deadline) continue execution;
         const attempt = attemptIndex === firstAttemptIndex ? firstAttempt : allocateStepAttempt(routingBudget, stepId);
         if (attempt === undefined) return stepAttemptLimitResult(store, runId, completedSteps, stepId, routingBudget);
         const stopped = activeStopStatus(store, runId);
@@ -928,17 +1156,31 @@ async function runAgentFlowCommandPipeline(
         });
         try {
           const child = await executeNestedWorkflowStep(
-            store, runId, workflow, step, attempt, transforms, sessionProviders, mcpCalls, notifications, workflows
+            store, runId, workflow, step, attempt, transforms, sessionProviders, mcpCalls, notifications, workflows,
+            resumedStep === stepId && interrupted?.attempt === attempt
           );
           const stopped = activeStopStatus(store, runId);
           if (stopped !== undefined) {
-            persistWorkflowStepInterruption(store, runId, stepId, attempt, child.runId, stopped);
+            store.withRunStateTransaction(runId, () => {
+              persistWorkflowStepInterruption(store, runId, stepId, attempt, child.runId, stopped);
+              if (stopped === "paused" && store.getRun(runId)?.status === "paused") {
+                pauseForNestedWorkflow(store, runId, step, attempt, attemptIndex, child.runId,
+                  completedSteps, routingBudget, child.message, true);
+              }
+            });
             return stoppedPipelineResult(store, runId, completedSteps)!;
           }
+          if (Date.now() >= Math.min(ancestorDeadline, activeLoopDeadline(store, runId, active?.parent))) {
+            cancelExpiredChild(store, child.runId, notifications);
+            persistWorkflowStepInterruption(store, runId, stepId, attempt, child.runId, "cancelled");
+            continue execution;
+          }
           if (child.status === "paused") {
-            return pauseForNestedWorkflow(
+            // A recovered lease must see either the running call or the full
+            // parent wait, never a waiting attempt in a still-running parent.
+            return store.withRunStateTransaction(runId, () => pauseForNestedWorkflow(
               store, runId, step, attempt, attemptIndex, child.runId, completedSteps, routingBudget, child.message
-            );
+            ));
           }
           if (child.status === "completed") {
             const output = { attempt, workflow: step.workflow as string, childRunId: child.runId, outputs: child.outputs };
@@ -976,7 +1218,7 @@ async function runAgentFlowCommandPipeline(
       }
       const recoveryRoute = await routeAfterFailedStep(
         store, runId, workflow, completedSteps, stepId, step, currentSteps, stepIndex,
-        stepLocations, routingBudget, transforms, sessionProviders, mcpCalls, notifications, workflows
+        stepLocations, routingBudget, transforms, sessionProviders, mcpCalls, notifications, workflows, ancestorDeadline
       );
       if (recoveryRoute !== undefined) {
         if ("result" in recoveryRoute) return recoveryRoute.result;
@@ -1008,12 +1250,164 @@ async function runAgentFlowCommandPipeline(
         }, "failed", routingBudget.terminalEffects);
       }
       try {
-        return pauseForInteraction(store, runId, step, "approval", attempt, completedSteps, routingBudget);
+        return pauseForInteraction(store, runId, step, "approval", attempt, completedSteps, routingBudget,
+          describeAction(store, runId, workflow, step, sessionProviders));
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         persistApprovalInteractionFailure(store, runId, stepId, message, attempt);
         return finishFailure(store, runId, completedSteps, stepId, { exitCode: null, timedOut: false, message }, "failed", routingBudget.terminalEffects);
       }
+    }
+    if (stepType === "parallel" || stepType === "handoff" || stepType === "external_action") {
+      if (stepType === "parallel") {
+        // Check the entire group before starting any model. Only workers that start consume attempts.
+        for (const member of (step.steps ?? step.branches) as AgentFlowWorkflowStep[]) {
+          const memberId = requiredStepId(member);
+          if (member.short_circuit_if !== undefined) {
+            const blocked = recoveryGuardFailure(store, runId, workflow, completedSteps, memberId, member, routingBudget, stepId);
+            if (blocked) return blocked;
+          }
+          if (stepAttemptExhausted(routingBudget, memberId)) {
+            return stepAttemptLimitResult(store, runId, completedSteps, memberId, routingBudget, stepId);
+          }
+        }
+      }
+      const operation = stepType === "external_action" ? externalOperation(store, runId, step) : undefined;
+      const recovering = !!operation?.existing;
+      const attempt = stepType === "external_action"
+        ? allocateExternalAttempt(store, runId, routingBudget, stepId, recovering)
+        : allocateStepAttempt(routingBudget, stepId);
+      if (!attempt) return stepAttemptLimitResult(store, runId, completedSteps, stepId, routingBudget);
+      const record = { runId, stepId, attempt };
+      let group: Awaited<ReturnType<typeof prepareReviewGroup>> | undefined;
+      try {
+        store.updateRun(runId, { currentStepId: stepId, error: null });
+        const input = { type: stepType, ...(recovering ? { receiptRecovery: true } : {}) };
+        store.upsertStep({ ...record, status: "running", input });
+        store.appendRunEvent(runId, { type: "step.started", stepId, payload: { attempt, ...input } });
+        let result: AgentFlowRunStateValue = null;
+        const delivery = stepType === "external_action"
+          ? await executeExternal(store, runId, step, sessionProviders, operation)
+          : undefined;
+        if (delivery) result = delivery.result;
+        if (stepType === "parallel") {
+          group = await prepareReviewGroup(store, runId, workflow, step, sessionProviders,
+            (id, member) => {
+              if (Date.now() >= deadline) throw new Error("Review group deadline expired.");
+              // Another worker may have consumed budget since the group preflight.
+              const decision = evaluateRecoveryGuard(store, runId, workflow, member);
+              if (decision) throw new ReviewerGuardError(id, decision);
+              return allocateStepAttempt(routingBudget, id);
+            }, workerStopStatus, (member, error) => {
+              persistSessionRequestFailure(store, runId, member.stepId, member.sessionId,
+                redactAgentFlowSensitiveText(error.message), false, failureThen(step) === "pause" ? "pause" : "fail",
+                false, member.attempt);
+            });
+        }
+        store.withRunFinalizationTransaction(runId, () => {
+          if (delivery && activeStopStatus(store, runId)) throw new Error("External action interrupted.");
+          if (group) {
+            if (Date.now() >= deadline) throw new Error("Review group deadline expired.");
+            result = group.publish();
+          }
+          if (delivery && typeof step.output === "string") {
+            store.writeArtifact({ id: "receipt:" + stepId, runId, stepId, path: step.output, kind: "action_receipt",
+              contentType: "application/json", content: JSON.stringify(result), requiredRunStatus: "running",
+              requiredCurrentArtifact: delivery.destination, overwrite: step.overwrite === true });
+          }
+          if (stepType === "handoff") {
+            const context = store.getRun(runId)!.context;
+            const handoffs = mapping(context.handoffs) ?? {};
+            const from = normalizedTarget(step.from);
+            const to = normalizedTarget(step.to);
+            if (!from || !to || from === to) throw new Error("Handoffs require distinct sessions.");
+            if (Object.hasOwn(handoffs, to)) throw new Error("Recipient has an unconsumed handoff.");
+            const paths = [...new Set(step.artifacts as string[])];
+            const { sourceInputEvidence } = prepareSessionEvidence(
+              store, runId, workflow, stepId, "Handoff", pendingHandoff(store, runId, to), paths
+            );
+            result = { from, to, evidence: sourceInputEvidence };
+            store.updateRun(runId, { context: { ...context, handoffs: { ...handoffs, [to]: result } as AgentFlowRunStateValue } });
+          }
+          // The ledger and optional artifact retain the full response. Timeline
+          // pages and portable history need only its stable operation reference.
+          const output: AgentFlowRunStateValue = delivery && operation
+            ? { attempt, receiptId: operation.key, status: "completed", ...(typeof step.output === "string" ? { artifact: step.output } : {}) }
+            : { attempt, result };
+          const details = delivery && typeof step.output !== "string"
+            ? { ...output, service: serviceIdentifiers(result) } : output;
+          store.upsertStep({ ...record, status: "completed", output: details });
+          store.appendRunEvent(runId, { type: "step.completed", stepId, payload: output });
+          if (group && Date.now() >= deadline) throw new Error("Review group deadline expired.");
+        });
+      } catch (error) {
+        group?.abort();
+        if (store.runLockInterruption()) throw error;
+        const stopped = activeStopStatus(store, runId);
+        if (stopped) {
+          const output = { attempt, status: stopped };
+          store.upsertStep({ ...record, status: stopped, output });
+          store.appendRunEvent(runId, { type: "step.interrupted", stepId, payload: output });
+          return interruptedPipelineResult(store, runId, completedSteps, stopped);
+        }
+        if (stepType === "parallel" && Date.now() >= deadline) {
+          const output = { attempt, reason: "loop_timeout" };
+          store.upsertStep({ ...record, status: "cancelled", output });
+          store.appendRunEvent(runId, { type: "step.interrupted", stepId, payload: output });
+          continue execution;
+        }
+        if (error instanceof ReviewerGuardError) {
+          // All workers have settled. Retain the group as the retry cursor.
+          const status = error.decision.forcePause || recoveryLimitOutcome(workflow) === "pause" ? "paused" : "failed";
+          const output = { attempt, status, member: error.memberId };
+          store.upsertStep({ ...record, status, output });
+          store.appendRunEvent(runId, { type: "step.interrupted", stepId, payload: output });
+          return finishRecoveryGuardFailure(store, runId, workflow, completedSteps, error.memberId,
+            routingBudget.terminalEffects, error.decision, stepId);
+        }
+        if (error instanceof AgentFlowSessionPolicyError) {
+          const outcome = error.status === "pause" ? "pause" : "fail";
+          persistSessionRequestFailure(store, runId, stepId, undefined, error.message, false, outcome, true, attempt,
+            modelLimitDetails(error));
+          recordModelLimitDecision(store, runId, stepId, workflow, error, false);
+          return finishFailure(store, runId, completedSteps, stepId, {
+            exitCode: null, timedOut: false, message: error.message
+          }, outcome === "pause" ? "paused" : "failed", routingBudget.terminalEffects);
+        }
+        const receipt = operation && store.receipt(runId, operation.key);
+        // A local storage failure must not strand a pending or confirmed effect.
+        const receiptConflict = stepType === "external_action" && (
+          (receipt && receipt.status !== "failed") ||
+          (error instanceof AgentFlowRunStateError &&
+            (error.code === "AGENT_FLOW_ARTIFACT_STALE" || error.code === "AGENT_FLOW_ARTIFACT_COLLISION"))
+        );
+        const paused = error instanceof UncertainDelivery || receiptConflict ||
+          ((stepType === "parallel" || stepType === "handoff") && failureThen(step) === "pause");
+        const outcome = paused ? "pause" : "fail";
+        let message = redactAgentFlowSensitiveText(error instanceof Error ? error.message : String(error));
+        // Only use the screened workspace report saved in the ledger. Avoid
+        // copying the raw adapter response or a large diff into the timeline.
+        if (receipt?.status === "failed" && receipt.result) {
+          const diagnostic = mapping(mapping(JSON.parse(receipt.result))?.report)?.diagnostic;
+          if (typeof diagnostic === "string") message += " " + redactAgentFlowSensitiveText(diagnostic).slice(0, 2048);
+        }
+        const persisted = persistAgentFlowFailurePayload(store, {
+          id: `${stepType}:${safeId(stepId)}:attempt-${attempt}`, runId, stepId, stepType, attempt,
+          summary: message, classification: `${stepType}_failure`, retryable: false, outcome,
+          indexPayload: { attempt, message, outcome, ...(operation && receipt ? { receiptId: operation.key } : {}) }
+        });
+        const details = { ...persisted.indexPayload, ...failureReference(persisted) };
+        store.upsertStep({ ...record, status: "failed", error: details });
+        store.appendRunEvent(runId, { type: "step.failed", stepId, payload: details });
+        return finishFailure(store, runId, completedSteps, stepId, { exitCode: null, timedOut: false, message },
+          paused ? "paused" : "failed", routingBudget.terminalEffects);
+      }
+      completedSteps.push(stepId);
+      const routed = routeAfterSuccessfulStep(store, runId, completedSteps, stepId, step, currentSteps, stepIndex, stepLocations, routingBudget);
+      if ("result" in routed) return routed.result;
+      currentSteps = routed.steps;
+      stepIndex = routed.nextIndex;
+      continue;
     }
     if (stepType === "decision_record") {
       const attempt = allocateStepAttempt(routingBudget, stepId);
@@ -1082,6 +1476,7 @@ async function runAgentFlowCommandPipeline(
       let failure: string | undefined;
       const firstAttemptIndex = nextRetryAttemptIndex(recoveredRetryAttemptIndex, retries, stepId);
       for (let attemptIndex = firstAttemptIndex; attemptIndex <= retries + 1; attemptIndex += 1) {
+        if (Date.now() >= deadline) continue execution;
         const attempt = attemptIndex === firstAttemptIndex ? firstAttempt : allocateStepAttempt(routingBudget, stepId);
         if (attempt === undefined) return stepAttemptLimitResult(store, runId, completedSteps, stepId, routingBudget);
         const stopped = activeStopStatus(store, runId);
@@ -1099,20 +1494,25 @@ async function runAgentFlowCommandPipeline(
         store.upsertStep({ runId, stepId, attempt, status: "running", input });
         store.appendRunEvent(runId, { type: "step.started", stepId, payload: input });
         try {
-          const effectiveMcpCalls = normalizedTarget(step.via) === "codex"
-            ? codexMcpCallRegistry(store, runId, workflow, step, sessionProviders)
+          const handoff = normalizedTarget(step.via) === "codex"
+            ? pendingHandoff(store, runId, normalizedTarget(step.session)!) : undefined;
+          const effectiveMcpCalls = handoff
+            ? codexMcpCallRegistry(store, runId, workflow, step, sessionProviders, handoff, workerStopStatus)
             : mcpCalls;
           await executeAgentFlowMcpCall(store, runId, workflow, step, effectiveMcpCalls, {
             attempt,
-            stopStatus: () => activeStopStatus(store, runId),
+            // These are the source digests verified before redaction, not the provider-facing bytes.
+            requiredArtifacts: handoff && Array.from(handoff.paths, ([path, checksum]) => ({ path, checksum })),
+            stopStatus: workerStopStatus,
             interruptError: () => store.runLockInterruption(),
             beforePublish: () => {
               const lockError = store.runLockInterruption();
               if (lockError !== undefined) throw lockError;
-              const status = activeStopStatus(store, runId);
+              const status = workerStopStatus();
               if (status !== undefined) throw new AgentFlowMcpCallInterruptedError(status);
             },
             finalize: (result) => {
+              handoff?.consume();
               const output = {
                 attempt,
                 server: result.server,
@@ -1122,6 +1522,7 @@ async function runAgentFlowCommandPipeline(
               };
               store.upsertStep({ runId, stepId, attempt, status: "completed", output });
               store.appendRunEvent(runId, { type: "step.completed", stepId, payload: output });
+              if (Date.now() >= deadline) throw new AgentFlowMcpCallInterruptedError("cancelled");
             }
           });
           const lockError = store.runLockInterruption();
@@ -1132,15 +1533,11 @@ async function runAgentFlowCommandPipeline(
         } catch (error) {
           const lockError = store.runLockInterruption();
           if (lockError !== undefined) throw lockError;
-          if (error instanceof AgentFlowMcpCallInterruptedError) {
-            persistCodexMcpSessionInterruption(store, runId, workflow, step, error.status);
-            persistMcpCallInterruption(store, runId, stepId, attempt, error.status);
-            return interruptedPipelineResult(store, runId, completedSteps, error.status);
-          }
-          const stopped = activeStopStatus(store, runId);
+          const stopped = error instanceof AgentFlowMcpCallInterruptedError ? error.status : workerStopStatus();
           if (stopped !== undefined) {
             persistCodexMcpSessionInterruption(store, runId, workflow, step, stopped);
             persistMcpCallInterruption(store, runId, stepId, attempt, stopped);
+            if (stopped === "cancelled" && Date.now() >= deadline && !activeStopStatus(store, runId)) continue execution;
             return interruptedPipelineResult(store, runId, completedSteps, stopped);
           }
           if (normalizedTarget(step.via) === "codex" && error instanceof AgentFlowSessionPolicyError) {
@@ -1183,7 +1580,7 @@ async function runAgentFlowCommandPipeline(
       }
       const recoveryRoute = await routeAfterFailedStep(
         store, runId, workflow, completedSteps, stepId, step, currentSteps, stepIndex,
-        stepLocations, routingBudget, transforms, sessionProviders, mcpCalls, notifications, workflows
+        stepLocations, routingBudget, transforms, sessionProviders, mcpCalls, notifications, workflows, ancestorDeadline
       );
       if (recoveryRoute !== undefined) {
         if ("result" in recoveryRoute) return recoveryRoute.result;
@@ -1220,6 +1617,7 @@ async function runAgentFlowCommandPipeline(
       let failure: string | undefined;
       const firstAttemptIndex = nextRetryAttemptIndex(recoveredRetryAttemptIndex, retries, stepId);
       for (let attemptIndex = firstAttemptIndex; attemptIndex <= retries + 1; attemptIndex += 1) {
+        if (Date.now() >= deadline) continue execution;
         const attempt = attemptIndex === firstAttemptIndex ? firstAttempt : allocateStepAttempt(routingBudget, stepId);
         if (attempt === undefined) return stepAttemptLimitResult(store, runId, completedSteps, stepId, routingBudget);
         const outcome = executeTransformStep(store, runId, stepId, step, transforms, attempt, attemptIndex <= retries);
@@ -1243,7 +1641,7 @@ async function runAgentFlowCommandPipeline(
       }
       const recoveryRoute = await routeAfterFailedStep(
         store, runId, workflow, completedSteps, stepId, step, currentSteps, stepIndex,
-        stepLocations, routingBudget, transforms, sessionProviders, mcpCalls, notifications, workflows
+        stepLocations, routingBudget, transforms, sessionProviders, mcpCalls, notifications, workflows, ancestorDeadline
       );
       if (recoveryRoute !== undefined) {
         if ("result" in recoveryRoute) return recoveryRoute.result;
@@ -1292,6 +1690,7 @@ async function runAgentFlowCommandPipeline(
       let sessionSelectedTarget: string | undefined;
       const firstAttemptIndex = nextRetryAttemptIndex(recoveredRetryAttemptIndex, retries, stepId);
       for (let attemptIndex = firstAttemptIndex; attemptIndex <= retries + 1; attemptIndex += 1) {
+        if (Date.now() >= deadline) continue execution;
         const attempt = attemptIndex === firstAttemptIndex ? firstAttempt : allocateStepAttempt(routingBudget, stepId);
         if (attempt === undefined) return stepAttemptLimitResult(store, runId, completedSteps, stepId, routingBudget);
         const stopped = activeStopStatus(store, runId);
@@ -1341,12 +1740,12 @@ async function runAgentFlowCommandPipeline(
           const result = await execute(store, runId, workflow, step, sessionProviders, {
             attempt,
             ...(approvalId === undefined ? {} : { requiredApprovalId: approvalId }),
-            stopStatus: () => activeStopStatus(store, runId),
+            stopStatus: workerStopStatus,
             interruptError: () => store.runLockInterruption(),
             beforePublish: () => {
               const lockError = store.runLockInterruption();
               if (lockError !== undefined) throw lockError;
-              const status = activeStopStatus(store, runId);
+              const status = workerStopStatus();
               if (status !== undefined) throw new AgentFlowSessionRequestInterruptedError(status);
             },
             finalize: (result) => {
@@ -1377,6 +1776,7 @@ async function runAgentFlowCommandPipeline(
                   }
                 });
               }
+              if (Date.now() >= deadline) throw new AgentFlowSessionRequestInterruptedError("cancelled");
             }
           });
           completedSteps.push(stepId);
@@ -1402,12 +1802,14 @@ async function runAgentFlowCommandPipeline(
               decision: error instanceof Error ? error.message : String(error)
             });
           }
-          if (error instanceof AgentFlowSessionRequestInterruptedError) {
-            const output = { attempt, status: error.status };
-            persistSessionRequestInterruption(store, runId, workflow, stepId, sessionId, error.status);
-            store.upsertStep({ runId, stepId, attempt, sessionId, status: error.status, output });
+          const status = error instanceof AgentFlowSessionRequestInterruptedError ? error.status : workerStopStatus();
+          if (status !== undefined) {
+            const output = { attempt, status };
+            persistSessionRequestInterruption(store, runId, workflow, stepId, sessionId, status);
+            store.upsertStep({ runId, stepId, attempt, sessionId, status, output });
             store.appendRunEvent(runId, { type: "step.interrupted", stepId, payload: output });
-            return stoppedPipelineResult(store, runId, completedSteps)!;
+            if (status === "cancelled" && Date.now() >= deadline && !activeStopStatus(store, runId)) continue execution;
+            return interruptedPipelineResult(store, runId, completedSteps, status);
           }
           if (error instanceof AgentFlowSessionRequestError
               && error.code === "AGENT_FLOW_PROVIDER_SESSION_UNAVAILABLE") {
@@ -1432,24 +1834,6 @@ async function runAgentFlowCommandPipeline(
               timedOut: false,
               message: failure
             }, error.status === "pause" ? "paused" : "failed", routingBudget.terminalEffects);
-          }
-          if (error instanceof AgentFlowRunStateError && error.code === "AGENT_FLOW_ARTIFACT_RUN_STATUS") {
-            const status = activeStopStatus(store, runId);
-            if (status !== undefined) {
-              const output = { attempt, status };
-              persistSessionRequestInterruption(store, runId, workflow, stepId, sessionId, status);
-              store.upsertStep({ runId, stepId, attempt, sessionId, status, output });
-              store.appendRunEvent(runId, { type: "step.interrupted", stepId, payload: output });
-              return stoppedPipelineResult(store, runId, completedSteps)!;
-            }
-          }
-          const stopped = activeStopStatus(store, runId);
-          if (stopped !== undefined) {
-            const output = { attempt, status: stopped };
-            persistSessionRequestInterruption(store, runId, workflow, stepId, sessionId, stopped);
-            store.upsertStep({ runId, stepId, attempt, sessionId, status: stopped, output });
-            store.appendRunEvent(runId, { type: "step.interrupted", stepId, payload: output });
-            return stoppedPipelineResult(store, runId, completedSteps)!;
           }
           if (error instanceof AgentFlowRunStateError && error.code === "AGENT_FLOW_SESSION_ACTIVE") {
             throw error;
@@ -1496,7 +1880,7 @@ async function runAgentFlowCommandPipeline(
       }
       const recoveryRoute = await routeAfterFailedStep(
         store, runId, workflow, completedSteps, stepId, step, currentSteps, stepIndex,
-        stepLocations, routingBudget, transforms, sessionProviders, mcpCalls, notifications, workflows
+        stepLocations, routingBudget, transforms, sessionProviders, mcpCalls, notifications, workflows, ancestorDeadline
       );
       if (recoveryRoute !== undefined) {
         if ("result" in recoveryRoute) return recoveryRoute.result;
@@ -1568,7 +1952,7 @@ async function runAgentFlowCommandPipeline(
         const message = error instanceof Error ? error.message : String(error);
         const classificationError = error instanceof AgentFlowFailureClassificationError ? error : undefined;
         const failureOutcome = classificationError === undefined ? "fail" as const : "pause" as const;
-        const failureId = `condition:${safeId(stepId)}:evaluation`;
+        const failureId = `condition:${safeId(stepId)}:attempt-${attempt}:evaluation`;
         const failure = { attempt, message, outcome: failureOutcome };
         const persisted = persistAgentFlowFailurePayload(store, {
           id: failureId,
@@ -1626,6 +2010,16 @@ async function runAgentFlowCommandPipeline(
     if (stepType === "result") {
       const attempt = allocateStepAttempt(routingBudget, stepId);
       if (attempt === undefined) return stepAttemptLimitResult(store, runId, completedSteps, stepId, routingBudget);
+      if (active && normalizedTarget(step.status) === "continue") {
+        const output = { attempt, resultStatus: "continue", loopContinue: true };
+        store.withRunStateTransaction(runId, () => {
+          store.upsertStep({ runId, stepId, attempt, status: "completed", output });
+          store.appendRunEvent(runId, { type: "step.completed", stepId, payload: output });
+        });
+        completedSteps.push(stepId);
+        stepIndex = currentSteps.length;
+        continue;
+      }
       return finishResultStep(
         store,
         runId,
@@ -1638,7 +2032,7 @@ async function runAgentFlowCommandPipeline(
     }
     if (stepType !== "command") {
       const attempt = (routingBudget.attempts.get(stepId) ?? 0) + 1;
-      const message = `Step ${stepId} has unsupported type ${String(step.type)}; only command, artifact_transform, condition, input_request, manual_gate, mcp_call, session_request, and workflow steps can execute in this runtime phase.`;
+      const message = `Step ${stepId} has unsupported type ${String(step.type)}; this executor cannot schedule it.`;
       persistAgentFlowFailurePayload(store, {
         id: `runtime:${safeId(stepId)}:attempt-${attempt}`,
         runId,
@@ -1683,6 +2077,7 @@ async function runAgentFlowCommandPipeline(
     let lastResult: CommandAttemptResult | undefined;
     const firstAttemptIndex = nextRetryAttemptIndex(recoveredRetryAttemptIndex, retries, stepId);
     for (let attemptIndex = firstAttemptIndex; attemptIndex <= retries + 1; attemptIndex += 1) {
+      if (Date.now() >= deadline) continue execution;
       const attempt = attemptIndex === firstAttemptIndex ? firstAttempt : allocateStepAttempt(routingBudget, stepId);
       if (attempt === undefined) return stepAttemptLimitResult(store, runId, completedSteps, stepId, routingBudget);
       store.updateRun(runId, { currentStepId: stepId, error: null });
@@ -1693,6 +2088,7 @@ async function runAgentFlowCommandPipeline(
         store.repoRoot,
         step.command as string,
         timeoutMilliseconds(step),
+        deadline,
         () => activeStopStatus(store, runId),
         () => store.runLockInterruption()
       );
@@ -1768,12 +2164,13 @@ async function runAgentFlowCommandPipeline(
         stepId,
         payload: indexedError
       });
+      if (Date.now() >= deadline) continue execution;
     }
 
     if (lastResult !== undefined) {
       const recoveryRoute = await routeAfterFailedStep(
         store, runId, workflow, completedSteps, stepId, step, currentSteps, stepIndex,
-        stepLocations, routingBudget, transforms, sessionProviders, mcpCalls, notifications, workflows
+        stepLocations, routingBudget, transforms, sessionProviders, mcpCalls, notifications, workflows, ancestorDeadline
       );
       if (recoveryRoute !== undefined) {
         if ("result" in recoveryRoute) return recoveryRoute.result;
@@ -1808,6 +2205,131 @@ async function runAgentFlowCommandPipeline(
   return finishCompleted(store, runId, completedSteps, routingBudget.terminalEffects);
 }
 
+// Commit the iteration and its first pending step together. A crash must never
+// make the previous iteration's completed command satisfy the new cursor.
+function startLoopIteration(
+  store: AgentFlowRunStateStore, runId: string, stepId: string, body: AgentFlowWorkflowStep[],
+  budget: SuccessfulRoutingBudget, attempt: number, iteration: number, startedAt: number
+): void {
+  const output = { attempt, iteration, startedAt };
+  for (const childId of collectRuntimeStepLocations(body).keys()) budget.visits.delete(childId);
+  store.withRunStateTransaction(runId, () => {
+    store.upsertStep({ runId, stepId, attempt, status: "running", input: { type: "loop" }, output });
+    store.appendRunEvent(runId, {
+      type: iteration === 1 ? "step.started" : "loop.iteration", stepId, payload: output
+    });
+    checkpointExecutionRouting(store, runId, budget, requiredStepId(body[0]!));
+  });
+}
+
+async function advanceLoop(
+  store: AgentFlowRunStateStore, runId: string, workflow: AgentFlowWorkflow, completed: string[],
+  parent: RuntimeStepLocation, body: AgentFlowWorkflowStep[], locations: Map<string, RuntimeStepLocation>,
+  budget: SuccessfulRoutingBudget, attempt: number, iteration: number, startedAt: number, deadline: number,
+  wakeAt?: unknown
+): Promise<SuccessfulRoute> {
+  const step = parent.steps[parent.index]!;
+  const stepId = requiredStepId(step);
+  // Keep the frame active until its terminal transition commits. A crash
+  // must leave recovery able to check the same bound again.
+  const fail = (message: string, timedOut: boolean): SuccessfulRoute => store.withRunFinalizationTransaction(runId, () => {
+    const error = { attempt, iteration, message, timedOut };
+    store.upsertStep({ runId, stepId, attempt, status: "failed", error });
+    persistAgentFlowFailurePayload(store, {
+      id: `loop:${safeId(stepId)}:attempt-${attempt}`, runId, stepId, stepType: "loop", attempt,
+      exitCode: null, summary: message, classification: timedOut ? "loop_limit" : "loop_condition",
+      retryable: false, outcome: "fail", indexPayload: error
+    });
+    return { result: finishFailure(store, runId, completed, stepId, { exitCode: null, message, timedOut },
+      "failed", budget.terminalEffects) };
+  });
+  const stopped = stoppedPipelineResult(store, runId, completed);
+  if (stopped) return { result: stopped };
+  const timeout = (): SuccessfulRoute => {
+    // Unwind to the owning frame so its attempt and iteration are recorded.
+    // The execution loop rechecks the ancestor timer before doing any work.
+    if (deadline < loopDeadline(step, startedAt)) {
+      return { steps: parent.steps, nextIndex: parent.steps.length };
+    }
+    return fail(`Loop ${stepId} exceeded its duration bound.`, true);
+  };
+  const duration = recoveryDuration(workflow);
+  const runStart = duration && store.getRun(runId)?.startedAt;
+  const recoveryDeadline = duration && runStart
+    ? Date.parse(runStart) + duration.milliseconds - Date.parse(store.currentTimestamp()) + Date.now()
+    : Infinity;
+  // A resumed interval can already be past both deadlines. Preserve the
+  // earlier policy even when the executor was offline for the entire wait.
+  if (wakeAt !== undefined && recoveryDeadline < deadline && Date.now() >= recoveryDeadline) {
+    const guard = recoveryGuardFailure(store, runId, workflow, completed, stepId, step, budget);
+    if (guard) return { result: guard };
+  }
+  if (Date.now() >= deadline) return timeout();
+  if (wakeAt !== undefined && (typeof wakeAt !== "number" || !Number.isFinite(wakeAt))) {
+    throw new AgentFlowRunStateError(`Invalid loop wake time for ${stepId}.`, "AGENT_FLOW_RESUME_STATE");
+  }
+  const last = iteration >= Number(step.max_iterations ?? Infinity);
+  let done: boolean;
+  try {
+    done = wakeAt === undefined && (step.until === undefined ? last : evaluateAgentFlowCondition(store, runId, String(step.until)));
+  } catch (error) {
+    if (Date.now() >= deadline) return timeout();
+    const message = redactAgentFlowSensitiveText(error instanceof Error ? error.message : String(error));
+    if (!(error instanceof AgentFlowFailureClassificationError)) return fail(message, false);
+    return store.withRunFinalizationTransaction(runId, () => {
+      // Leave the active frame intact so resume rechecks until without replaying the body.
+      checkpointExecutionRouting(store, runId, budget, stepId);
+      persistAgentFlowFailurePayload(store, {
+        id: `loop:${safeId(stepId)}:evaluation-${store.lastEventSequence(runId)}`,
+        runId, stepId, stepType: "loop", attempt, summary: message,
+        classification: error.code === "AGENT_FLOW_FAILURE_CLASSIFICATION_UNKNOWN"
+          ? "failure_classification_unknown" : "failure_classification_invalid",
+        retryable: false, outcome: "pause", indexPayload: { attempt, iteration, message, outcome: "pause" }
+      });
+      return { result: finishFailure(store, runId, completed, stepId, { exitCode: null, message, timedOut: false },
+        "paused", budget.terminalEffects) };
+    });
+  }
+  // Reading and evaluating artifact evidence can consume the rest of the loop budget.
+  if (Date.now() >= deadline) return timeout();
+  if (done) {
+    const output = { attempt, iteration, termination: step.until === undefined ? "count" : "condition_met" };
+    store.withRunStateTransaction(runId, () => {
+      // The checkpoint describes attempts completed before this visit. A
+      // paused exit must retry the route, not enter a new loop iteration.
+      checkpointExecutionRouting(store, runId, budget, stepId, attempt - 1);
+      store.upsertStep({ runId, stepId, attempt, status: "completed", output });
+      store.appendRunEvent(runId, { type: "step.completed", stepId, payload: output });
+    });
+    completed.push(stepId);
+    return routeAfterSuccessfulStep(store, runId, completed, stepId, step, parent.steps, parent.index, locations, budget);
+  }
+  if (last) return fail(`Loop ${stepId} reached max_iterations without satisfying until.`, true);
+  const interval = Number(step.every_seconds ?? 0) * 1000;
+  const wake = Math.min(deadline, recoveryDeadline, wakeAt ?? Date.now() + interval);
+  if (wakeAt === undefined) {
+    // The body is consumed even when its last command failed with an allowed continuation.
+    store.withRunStateTransaction(runId, () => {
+      store.upsertStep({ runId, stepId, attempt, status: "running", input: { type: "loop" },
+        output: { attempt, iteration, startedAt, wakeAt: wake } });
+      checkpointExecutionRouting(store, runId, budget, stepId);
+    });
+  }
+  // A synchronous body still needs a turn for inspector actions and lease renewal.
+  do {
+    await new Promise((resolve) => setTimeout(resolve, Math.max(0, Math.min(200, wake - Date.now()))));
+    const interruption = store.runLockInterruption();
+    if (interruption) throw interruption;
+    const stopped = stoppedPipelineResult(store, runId, completed);
+    if (stopped) return { result: stopped };
+  } while (Date.now() < wake);
+  if (deadline <= recoveryDeadline && Date.now() >= deadline) return timeout();
+  const guard = recoveryGuardFailure(store, runId, workflow, completed, stepId, step, budget);
+  if (guard) return { result: guard };
+  startLoopIteration(store, runId, stepId, body, budget, attempt, iteration + 1, startedAt);
+  return { steps: body, nextIndex: 0 };
+}
+
 type SuccessfulRoute =
   | { steps: AgentFlowWorkflowStep[]; nextIndex: number }
   | { result: AgentFlowCommandPipelineResult };
@@ -1815,6 +2337,42 @@ type SuccessfulRoute =
 interface RuntimeStepLocation {
   steps: AgentFlowWorkflowStep[];
   index: number;
+  parentLoop?: RuntimeStepLocation;
+}
+
+function loopDeadline(loop: AgentFlowWorkflowStep, startedAt: number): number {
+  return startedAt + Math.min(
+    Number(loop.max_duration_seconds ?? Infinity) * 1000,
+    Number(loop.max_duration_minutes ?? Infinity) * 60000
+  );
+}
+
+function enclosingDeadline(
+  store: AgentFlowRunStateStore, runId: string, parent: RuntimeStepLocation, startedAt: number
+): number {
+  return Math.min(loopDeadline(parent.steps[parent.index]!, startedAt), activeLoopDeadline(store, runId, parent.parentLoop));
+}
+
+// Jumping into a body skips its loop header. An inactive inner frame
+// must not hide a still-running outer iteration.
+function activeLoopFrame(store: AgentFlowRunStateStore, runId: string, location?: RuntimeStepLocation) {
+  for (let parent = location; parent; parent = parent.parentLoop) {
+    const loopId = requiredStepId(parent.steps[parent.index]!);
+    const frame = store.latestStepRecoveryState(runId, loopId);
+    if (frame?.status === "running") return { parent, loopId, frame };
+  }
+  return undefined;
+}
+
+function activeLoopDeadline(
+  store: AgentFlowRunStateStore, runId: string, location?: RuntimeStepLocation
+): number {
+  const active = activeLoopFrame(store, runId, location);
+  if (!active) return Infinity;
+  const { parent, frame } = active;
+  const started = mapping(frame.output)?.startedAt;
+  if (typeof started !== "number") throw new AgentFlowRunStateError("Invalid loop timer.", "AGENT_FLOW_RESUME_STATE");
+  return enclosingDeadline(store, runId, parent, started);
 }
 
 interface SuccessfulRoutingBudget {
@@ -1823,6 +2381,7 @@ interface SuccessfulRoutingBudget {
   maxReviewCycles?: number;
   stepAttemptLimits: Map<string, number>;
   reviewCyclePathReviewIds: Map<string, Set<string>>;
+  reviewVisitOrder: Set<string>;
   reviewCycleStepIds: Set<string>;
   visits: Map<string, number>;
   recoveryCycles: Map<string, number>;
@@ -1842,6 +2401,7 @@ interface SerializedSuccessfulRoutingBudget {
   maxRecoveryCycles?: number;
   maxReviewCycles?: number;
   stepAttemptLimits: Record<string, number>;
+  reviewVisitOrder?: string[];
   visits: Record<string, number>;
   recoveryCycles: Record<string, number>;
   recoveryInvocations: Record<string, number>;
@@ -1872,6 +2432,7 @@ type ResumedWaitingStep =
   | { result: AgentFlowCommandPipelineResult };
 
 type ReviewDisagreementControl =
+  | { expired: true }
   | { resolved: true }
   | { result: AgentFlowCommandPipelineResult };
 
@@ -1887,18 +2448,26 @@ async function resolveReviewDisagreement(
   store: AgentFlowRunStateStore,
   runId: string,
   workflow: AgentFlowWorkflow,
-  reviewStep: AgentFlowWorkflowStep,
+  declaredStep: AgentFlowWorkflowStep,
   completedSteps: string[],
   routingBudget: SuccessfulRoutingBudget,
   sessionProviders: AgentFlowSessionProviderRegistry,
+  deadline: number,
   resumePersistedRound = false
 ): Promise<ReviewDisagreementControl> {
+  const expired = () => Date.now() >= deadline;
+  const checkDeadline = () => {
+    if (expired()) throw new Error("Disagreement deadline expired.");
+  };
+  if (expired()) return { expired: true };
+  const reviewStep = disagreementReview(declaredStep);
   const stepId = requiredStepId(reviewStep);
   const reviewer = requiredStaticString(reviewStep.reviewer, `Review ${stepId} reviewer`);
   const subject = requiredStaticString(reviewStep.subject, `Review ${stepId} subject`);
   const collaboration = mapping(workflow.collaboration);
   const policy = parseAgentFlowDisagreementPolicy(collaboration?.on_disagreement);
-  const completedReviewCycles = routingBudget.attempts.get(stepId) ?? 0;
+  const completedReviewCycles = store.completedReviewCycles(runId, stepId);
+  const attemptBase = routingBudget.attempts.get(stepId) ?? 0;
   const persistedRound = routingBudget.disagreementRounds.get(stepId) ?? 0;
   const resumingRound = resumePersistedRound || persistedRound > 0;
   if (!resumingRound) {
@@ -1964,7 +2533,7 @@ async function resolveReviewDisagreement(
         runId,
         completedSteps,
         stepId,
-        Math.max(1, completedReviewCycles + 1),
+        Math.max(1, attemptBase + 1),
         "review",
         disagreementNotification.requiredFailure,
         routingBudget.terminalEffects
@@ -1972,6 +2541,7 @@ async function resolveReviewDisagreement(
     };
   }
 
+  if (expired()) return { expired: true };
   if (policy.strategy === "ask_user") {
     return { result: pauseForReviewDisagreement(store, runId, reviewStep, completedSteps, routingBudget, policy) };
   }
@@ -1999,6 +2569,12 @@ async function resolveReviewDisagreement(
       "AGENT_FLOW_RUN_LOCK_RECOVERY"
     );
   }
+  if (!resumingRound && persistedEpisode >= disagreementEpisodeLimit(routingBudget.maxRecoveryCycles)) {
+    return { result: finishRoutingFailure(store, runId, completedSteps, stepId, stepId, {
+      exitCode: null, timedOut: false,
+      message: `Review ${stepId} exhausted the follow-up resolution budget (limits.max_recovery_cycles: ${routingBudget.maxRecoveryCycles ?? 1}).`
+    }, routingBudget, "max_recovery_cycles") };
+  }
   const episode = resumingRound ? persistedEpisode : persistedEpisode + 1;
   if (!resumingRound) {
     routingBudget.disagreementEpisodes.set(stepId, episode);
@@ -2006,6 +2582,7 @@ async function resolveReviewDisagreement(
   const persistedOutcome = resumingRound
     ? persistedDisagreementRoundOutcome(store, runId, stepId, policy.strategy, resolver, episode, persistedRound)
     : undefined;
+  if (expired()) return { expired: true };
   if (persistedOutcome?.status === "resolved") {
     const priorAttempt = routingBudget.attempts.get(stepId);
     try {
@@ -2014,13 +2591,14 @@ async function resolveReviewDisagreement(
         runId,
         reviewStep,
         routingBudget,
-        completedReviewCycles,
+        attemptBase,
         persistedOutcome.result,
         persistedOutcome.evidence,
         resolver,
         policy.strategy,
         episode,
-        persistedRound
+        persistedRound,
+        checkDeadline
       );
       return { resolved: true };
     } catch (error) {
@@ -2029,20 +2607,22 @@ async function resolveReviewDisagreement(
       else routingBudget.attempts.set(stepId, priorAttempt);
       const lockError = store.runLockInterruption();
       if (lockError !== undefined) throw lockError;
+      if (activeStopStatus(store, runId) !== undefined) {
+        return { result: stoppedPipelineResult(store, runId, completedSteps)! };
+      }
+      if (expired()) return { expired: true };
       const message = redactAgentFlowSensitiveText(error instanceof Error ? error.message : String(error));
       store.appendRunEvent(runId, {
         type: "collaboration.disagreement.round_failed",
         stepId,
         payload: { strategy: policy.strategy, resolver, episode, round: persistedRound, message }
       });
-      if (activeStopStatus(store, runId) !== undefined) {
-        return { result: stoppedPipelineResult(store, runId, completedSteps)! };
-      }
     }
   }
   let round = persistedRound;
   let resumeCurrentRound = resumingRound && persistedOutcome === undefined;
   while (resumeCurrentRound || round < maxRounds) {
+    if (expired()) return { expired: true };
     if (resumeCurrentRound) {
       resumeCurrentRound = false;
     } else {
@@ -2058,14 +2638,15 @@ async function resolveReviewDisagreement(
         store,
         runId,
         workflow,
-        reviewStep,
+        declaredStep,
         resolver,
         round,
         outputPath,
         sessionProviders,
         {
-          stopStatus: () => activeStopStatus(store, runId),
+          stopStatus: () => activeStopStatus(store, runId) ?? (expired() ? "cancelled" : undefined),
           interruptError: () => store.runLockInterruption(),
+          beforePublish: checkDeadline,
           finalize: (finalized) => {
             const resolutionEvidence = finalized.outputArtifacts.map((artifact) => {
               if (artifact.checksum === null) {
@@ -2090,9 +2671,11 @@ async function resolveReviewDisagreement(
                 evidence: evidence as unknown as AgentFlowRunStateValue
               }
             });
+            checkDeadline();
           }
         }
       );
+      if (expired()) return { expired: true };
       const result = resolved.disagreementResult!;
       if (evidence === undefined) {
         throw new AgentFlowRunStateError(
@@ -2106,13 +2689,14 @@ async function resolveReviewDisagreement(
         runId,
         reviewStep,
         routingBudget,
-        completedReviewCycles,
+        attemptBase,
         result,
         evidence,
         resolver,
         policy.strategy,
         episode,
-        round
+        round,
+        checkDeadline
       );
       return { resolved: true };
     } catch (error) {
@@ -2121,10 +2705,14 @@ async function resolveReviewDisagreement(
       else routingBudget.attempts.set(stepId, priorAttempt);
       const lockError = store.runLockInterruption();
       if (lockError !== undefined) throw lockError;
+      if (activeStopStatus(store, runId) !== undefined) {
+        return { result: stoppedPipelineResult(store, runId, completedSteps)! };
+      }
       const message = redactAgentFlowSensitiveText(error instanceof Error ? error.message : String(error));
+      if (expired()) return { expired: true };
       if (error instanceof AgentFlowSessionRequestError
           && error.code === "AGENT_FLOW_PROVIDER_SESSION_UNAVAILABLE") {
-        const attempt = completedReviewCycles + round;
+        const attempt = attemptBase + round;
         persistSessionRequestFailure(
           store, runId, stepId, resolver, message, false, "pause", false, attempt
         );
@@ -2135,7 +2723,7 @@ async function resolveReviewDisagreement(
         };
       }
       if (error instanceof AgentFlowSessionPolicyError) {
-        const attempt = completedReviewCycles + round;
+        const attempt = attemptBase + round;
         const outcome = error.status === "pause" ? "pause" : "fail";
         persistSessionRequestFailure(
           store, runId, stepId, resolver, message, false, outcome, true, attempt,
@@ -2155,12 +2743,10 @@ async function resolveReviewDisagreement(
         stepId,
         payload: { strategy: policy.strategy, resolver, episode, round, message }
       });
-      if (activeStopStatus(store, runId) !== undefined) {
-        return { result: stoppedPipelineResult(store, runId, completedSteps)! };
-      }
     }
   }
 
+  if (expired()) return { expired: true };
   if (policy.strategy === "arbiter_then_user") {
     return { result: pauseForReviewDisagreement(store, runId, reviewStep, completedSteps, routingBudget, policy) };
   }
@@ -2248,18 +2834,28 @@ function completeReviewDisagreementResolution(
   runId: string,
   reviewStep: AgentFlowWorkflowStep,
   routingBudget: SuccessfulRoutingBudget,
-  completedReviewCycles: number,
+  attemptBase: number,
   result: AgentFlowDisagreementResult,
   evidence: AgentFlowWaitingEvidence[],
   resolver: string,
   strategy: AgentFlowDisagreementPolicy["strategy"],
   episode: number,
-  round: number
+  round: number,
+  checkDeadline: () => void
 ): void {
   const stepId = requiredStepId(reviewStep);
-  const attempt = completedReviewCycles + round;
+  const attempt = attemptBase + round;
   const outputPath = defaultAgentFlowDisagreementOutputPath(stepId, round, episode);
+  // Update the in-memory cursor only after the durable resolution commits.
+  const settled = {
+    disagreementRounds: new Map(routingBudget.disagreementRounds).set(stepId, 0),
+    attempts: new Map(routingBudget.attempts).set(stepId, attempt),
+    visits: new Map(routingBudget.visits).set(stepId, (routingBudget.visits.get(stepId) ?? 0) + 1),
+    reviewVisitOrder: new Set(routingBudget.reviewVisitOrder)
+  };
+  recordReviewPathVisit({ ...routingBudget, ...settled }, stepId);
   store.withRunFinalizationTransaction(runId, () => {
+    checkDeadline();
     publishReviewDisagreementDecision(
       store,
       runId,
@@ -2295,10 +2891,10 @@ function completeReviewDisagreementResolution(
         output: outputPath
       }
     });
-    routingBudget.disagreementRounds.set(stepId, 0);
-    routingBudget.attempts.set(stepId, attempt);
-    checkpointExecutionRouting(store, runId, routingBudget);
+    checkpointExecutionRouting(store, runId, { ...routingBudget, ...settled });
+    checkDeadline();
   });
+  Object.assign(routingBudget, settled);
 }
 
 function publishReviewDisagreementDecision(
@@ -2328,7 +2924,7 @@ function publishReviewDisagreementDecision(
   }
   store.writeArtifactsAtomically(outputs.map((outputPath, index) => {
     const existing = store.getArtifact(runId, outputPath);
-    const mayReplaceExisting = reviewStep.overwrite === true || existing?.producerStepId === stepId;
+    const mayReplaceExisting = canReplaceReviewOutput(reviewStep, outputPath, existing?.producerStepId);
     return {
       id: mayReplaceExisting && existing !== null
         ? existing.id
@@ -2474,15 +3070,18 @@ function pauseForInteraction(
   kind: "approval" | "manual_gate" | "input_request",
   attempt: number,
   completedSteps: string[],
-  routingBudget: SuccessfulRoutingBudget
+  routingBudget: SuccessfulRoutingBudget,
+  actionSummary?: string
 ): AgentFlowCommandPipelineResult {
   const stepId = requiredStepId(step);
   const run = store.getRun(runId)!;
-  const prompt = resolveInteractionPrompt(
-    kind === "manual_gate" ? step.message : kind === "approval" ? step.message ?? `Approve artifacts for step ${stepId}?` : step.question,
+  const defaultApproval = actionSummary === undefined ? `Approve artifacts for step ${stepId}?` : "Approve external action?";
+  const message = resolveInteractionPrompt(
+    kind === "manual_gate" ? step.message : kind === "approval" ? step.message ?? defaultApproval : step.question,
     run.inputs,
     `${kind === "manual_gate" ? "Manual gate message" : kind === "approval" ? "Approval message" : "Input request question"} for step ${stepId}`
   );
+  const prompt = actionSummary === undefined ? message : message + "\n" + actionSummary;
   const validOutcomes = kind === "manual_gate" ? normalizedStringList(step.options) : kind === "approval" ? ["approve", "reject", "cancel"] : [];
   const saveAs = kind === "input_request"
     ? requiredStaticString(step.save_as, `Input request artifact for step ${stepId}`)
@@ -2806,6 +3405,42 @@ function resumeWaitingStep(
   return { ...routed, completedSteps, routingBudget: decision.routingBudget };
 }
 
+function cancelExpiredChild(
+  store: AgentFlowRunStateStore, childRunId: string, notifications: AgentFlowNotificationRegistry
+): void {
+  const child = store.getRun(childRunId);
+  if (child && !["completed", "failed", "cancelled"].includes(child.status)) {
+    transitionAgentFlowLifecycleRun(store, childRunId, "cancel", notifications);
+  }
+}
+
+// Called inside the decision transaction. Retire the interaction without
+// accepting its response, then let the normal loop boundary record the timeout.
+function expireWaitingStep(
+  store: AgentFlowRunStateStore, runId: string, waiting: AgentFlowPipelineWaitingState,
+  location: RuntimeStepLocation, routingBudget: SuccessfulRoutingBudget,
+  notifications: AgentFlowNotificationRegistry
+): ResumedWaitingStep {
+  store.transitionRunWithEvent(runId, {
+    status: "running", allowedFrom: ["paused"],
+    event: { type: "run.resume", stepId: waiting.stepId, payload: { reason: "loop_timeout" } }
+  });
+  if (waiting.kind === "workflow" && waiting.childRunId) {
+    cancelExpiredChild(store, waiting.childRunId, notifications);
+  }
+  if (waiting.approvalId) {
+    store.upsertApproval({ id: waiting.approvalId, runId, stepId: waiting.stepId, status: "cancelled", decision: "cancel" });
+  }
+  const { waiting: _waiting, ...resumedContext } = store.getRun(runId)!.context;
+  store.updateRun(runId, { context: resumedContext, error: null });
+  const output = { attempt: waiting.attempt, reason: "loop_timeout", ...(waiting.childRunId ? { childRunId: waiting.childRunId } : {}) };
+  store.upsertStep({ runId, stepId: waiting.stepId, attempt: waiting.attempt, status: "cancelled", output });
+  store.appendRunEvent(runId, { type: "step.interrupted", stepId: waiting.stepId, payload: output });
+  const { loopId } = activeLoopFrame(store, runId, location.parentLoop)!;
+  checkpointExecutionRouting(store, runId, routingBudget, loopId);
+  return { steps: location.steps, nextIndex: location.steps.length, completedSteps: waiting.completedSteps, routingBudget };
+}
+
 function persistWaitingStepResume(
   store: AgentFlowRunStateStore,
   runId: string,
@@ -2824,9 +3459,10 @@ function persistWaitingStepResume(
       "AGENT_FLOW_RESUME_STATE"
     );
   }
-  const step = location.steps[location.index]!;
-  const waitingStepType = waiting.kind === "disagreement" ? "review" : waiting.kind;
-  if (waiting.kind !== "provider_session" && normalizedTarget(step.type) !== waitingStepType) {
+  const declared = location.steps[location.index]!;
+  const step = waiting.kind === "disagreement" ? disagreementReview(declared) : declared;
+  if (waiting.kind === "disagreement" ? !isReviewBoundary(declared)
+      : waiting.kind !== "provider_session" && normalizedTarget(step.type) !== waiting.kind) {
     throw new AgentFlowRunStateError(
       `Agent Flow run ${runId} waiting state does not match workflow step ${waiting.stepId}.`,
       "AGENT_FLOW_RESUME_STATE"
@@ -2878,6 +3514,9 @@ function persistWaitingStepResume(
   const routingBudget = deserializeRoutingBudget(
     waiting.routing, workflow, notifications, beforeSuccessfulFinalization
   );
+  if (Date.now() >= activeLoopDeadline(store, runId, location.parentLoop)) {
+    return expireWaitingStep(store, runId, waiting, location, routingBudget, notifications);
+  }
   const completedSteps = [...waiting.completedSteps];
   let selectedTarget: string | undefined;
   let output: Record<string, AgentFlowRunStateValue>;
@@ -2951,6 +3590,8 @@ function persistWaitingStepResume(
         "AGENT_FLOW_INTERACTION_INVALID"
       );
     }
+    const decidedBy = response.decidedBy?.trim() || "human";
+    const reason = response.reason?.trim() ? redactAgentFlowSensitiveText(response.reason.trim()) : undefined;
     const decision = outcome === "approve" ? "approved"
       : outcome === "request_changes" ? "changes_requested" : undefined;
     const policy = parseAgentFlowDisagreementPolicy(mapping(workflow.collaboration)?.on_disagreement);
@@ -2991,7 +3632,7 @@ function persistWaitingStepResume(
       store.transitionRunWithEvent(runId, {
         status: "running",
         allowedFrom: ["paused"],
-        event: { type: "run.resume", stepId: waiting.stepId, payload: { outcome } }
+        event: { type: "run.resume", stepId: waiting.stepId, payload: { outcome, decidedBy, ...(reason ? { reason } : {}) } }
       });
       if (decision !== undefined) {
         publishReviewDisagreementDecision(
@@ -2999,7 +3640,7 @@ function persistWaitingStepResume(
           runId,
           step,
           decision,
-          `User selected ${outcome} for review disagreement ${waiting.stepId}.`,
+          userDisagreementSummary(waiting.stepId, outcome, response.reason),
           response.decidedBy?.trim() || "human",
           policy.strategy,
           Math.max(1, routingBudget.disagreementRounds.get(waiting.stepId) ?? 0),
@@ -3027,6 +3668,11 @@ function persistWaitingStepResume(
         routingBudget
       };
     }
+    routingBudget.visits.set(waiting.stepId, (routingBudget.visits.get(waiting.stepId) ?? 0) + 1);
+    recordReviewPathVisit(routingBudget, waiting.stepId);
+    // A human resolution bypasses normal step entry. If its outgoing route
+    // pauses, resume from the committed choice instead of asking again.
+    checkpointExecutionRouting(store, runId, routingBudget, waiting.stepId, waiting.attempt - 1);
     output = { attempt: waiting.attempt, outcome, decidedBy: response.decidedBy?.trim() || "human" };
     selectedTarget = outcome === "fail" ? "fail" : outcome === "cancel" ? "cancel" : undefined;
   } else if (waiting.kind === "manual_gate" || waiting.kind === "approval") {
@@ -3043,12 +3689,22 @@ function persistWaitingStepResume(
         "AGENT_FLOW_GATE_OUTCOME_INVALID"
       );
     }
+    if (response.decidedBy !== undefined && response.decidedBy.trim().length === 0) {
+      throw new AgentFlowRunStateError(
+        `Manual gate ${waiting.stepId} decision actor must be non-empty text.`,
+        "AGENT_FLOW_INTERACTION_INVALID"
+      );
+    }
+
+    const decidedBy = redactAgentFlowSensitiveText(response.decidedBy?.trim() ?? "human");
+    const reason = response.reason?.trim() ? redactAgentFlowSensitiveText(response.reason.trim()) : undefined;
     if (outcome === "pause" || outcome === "paused") {
+      store.recordActionTransition(runId, "paused");
       store.updateRun(runId, { context: store.getRun(runId)!.context });
       store.appendRunEvent(runId, {
         type: "manual_gate.paused",
         stepId: waiting.stepId,
-        payload: { outcome }
+        payload: { outcome, decidedBy, ...(reason ? { reason } : {}) }
       });
       return {
         result: {
@@ -3058,37 +3714,34 @@ function persistWaitingStepResume(
         }
       };
     }
-    if (response.decidedBy !== undefined && response.decidedBy.trim().length === 0) {
-      throw new AgentFlowRunStateError(
-        `Manual gate ${waiting.stepId} decision actor must be non-empty text.`,
-        "AGENT_FLOW_INTERACTION_INVALID"
-      );
+    if (outcome === "reject" && !response.refreshEvidence && step.require_change_reason === true
+        && !response.reason?.trim()) {
+      throw new AgentFlowRunStateError("Give a reason for rejecting this gate.", "AGENT_FLOW_GATE_OUTCOME_REQUIRED");
     }
-
     const approvalStatus = outcome === "cancel" || outcome === "cancelled"
       ? "cancelled"
-      : outcome === "reject"
+      : ["reject", "fail", "failed", "request_changes"].includes(outcome)
         ? "rejected"
         : "approved";
-    const decidedBy = response.decidedBy ?? (waiting.kind === "approval" ? "human" : undefined);
     let approvalArtifact: string | undefined;
     if (waiting.kind === "approval" && (approvalStatus === "approved" || approvalStatus === "rejected")) {
       const persistedApproval = store.listApprovals(runId)
         .find((approval) => approval.id === waiting.approvalId);
-      let currentEvidence: AgentFlowWaitingEvidence[] = [];
-      let evidenceChange = persistedApproval?.status === "stale"
+      const evidenceChange = response.refreshEvidence === true || persistedApproval?.status === "stale"
         ? "a configured approval dependency changed while the run was paused"
         : undefined;
-      if (evidenceChange === undefined) {
-        try {
-          currentEvidence = waiting.evidence!.map(({ path }) => {
-            const artifact = store.readArtifact(runId, path).artifact;
-            if (artifact.checksum === null) throw new Error(`Artifact ${path} does not have a persisted checksum.`);
-            return { path: artifact.declaredPath, checksum: artifact.checksum };
-          });
-        } catch (error) {
-          evidenceChange = `evidence is no longer available: ${error instanceof Error ? error.message : String(error)}`;
-        }
+      // Verify the replacement before retiring a stale request, including
+      // direct CLI resumes and evidence changes since the inspector snapshot.
+      const verifyDependency = (path: string) => {
+        const artifact = store.readArtifactForInspection(runId, path).artifact;
+        if (artifact.checksum === null) throw new AgentFlowRunStateError(
+          `Artifact ${path} does not have a persisted checksum.`, "AGENT_FLOW_ARTIFACT_UNAVAILABLE"
+        );
+        return { path: artifact.declaredPath, checksum: artifact.checksum };
+      };
+      const currentEvidence = waiting.evidence!.map(({ path }) => verifyDependency(path));
+      for (const path of store.approvalInvalidationPaths(runId, waiting.stepId)) {
+        if (!currentEvidence.some(entry => entry.path === path)) verifyDependency(path);
       }
       if (evidenceChange !== undefined || !isDeepStrictEqual(currentEvidence, waiting.evidence)) {
         const message = evidenceChange ?? "evidence changed while the run was paused";
@@ -3132,7 +3785,7 @@ function persistWaitingStepResume(
       store.transitionRunWithEvent(runId, {
         status: "running",
         allowedFrom: ["paused"],
-        event: { type: "run.resume", stepId: waiting.stepId, payload: { outcome } }
+        event: { type: "run.resume", stepId: waiting.stepId, payload: { outcome, decidedBy, ...(reason ? { reason } : {}) } }
       });
       if (waiting.kind === "approval" && (approvalStatus === "approved" || approvalStatus === "rejected")) {
         const outputPath = typeof step.output === "string" && step.output.trim().length > 0
@@ -3146,7 +3799,7 @@ function persistWaitingStepResume(
           path: outputPath,
           kind: "approval_output",
           contentType: "application/json; charset=utf-8",
-          content: `${JSON.stringify({ status: approvalStatus, decision: outcome })}\n`,
+          content: `${JSON.stringify({ status: approvalStatus, decision: reason ?? outcome })}\n`,
           overwrite: step.overwrite === true || existing?.producerStepId === waiting.stepId,
           requiredRunStatus: "running",
           requiredApproval: { id: waiting.approvalId!, status: "requested" },
@@ -3165,11 +3818,15 @@ function persistWaitingStepResume(
         runId,
         stepId: waiting.stepId,
         status: approvalStatus,
-        ...(decidedBy === undefined ? {} : { decidedBy }),
+        decidedBy,
+        ...(reason ? { context: {
+          ...store.listApprovals(runId).find((entry) => entry.id === waiting.approvalId)?.context,
+          reason
+        } } : {}),
         decision: outcome
       });
     });
-    output = { attempt: waiting.attempt, outcome, ...(approvalArtifact === undefined ? {} : { approvalArtifact }) };
+    output = { attempt: waiting.attempt, outcome, ...(reason ? { reason } : {}), ...(approvalArtifact === undefined ? {} : { approvalArtifact }) };
     selectedTarget = manualGateOutcomeTarget(step, outcome);
   } else {
     if (!("answer" in response)) {
@@ -3214,6 +3871,9 @@ function persistWaitingStepResume(
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       const { waiting: _waiting, ...failureContext } = store.getRun(runId)!.context;
+      // The request failed even though the run can pause for repair.
+      const request = store.actionRequest;
+      if (request?.acceptedRunId === runId) store.finishReceipt(request.runId, request.id, "failed");
       finalizePipelineRun(store, runId, routingBudget.terminalEffects, {
         intendedStatus: "paused",
         completedSteps,
@@ -3251,20 +3911,12 @@ function persistWaitingStepResume(
   };
 }
 
-function manualGateOutcomeTarget(step: AgentFlowWorkflowStep, outcome: string): string | undefined {
-  if (outcome === "approve") return normalizedTarget(step.on_approve);
-  if (outcome === "reject") return normalizedTarget(step.on_reject) ?? "cancel";
-  if (outcome === "cancel" || outcome === "cancelled") return normalizedTarget(step.on_cancel) ?? "cancel";
-  if (outcome === "fail" || outcome === "failed") return "fail";
-  if (outcome === "complete" || outcome === "completed") return "complete";
-  return undefined;
-}
-
 function serializeRoutingBudget(budget: SuccessfulRoutingBudget): SerializedSuccessfulRoutingBudget {
   return {
     ...(budget.maxRecoveryCycles === undefined ? {} : { maxRecoveryCycles: budget.maxRecoveryCycles }),
     ...(budget.maxReviewCycles === undefined ? {} : { maxReviewCycles: budget.maxReviewCycles }),
     stepAttemptLimits: Object.fromEntries([...budget.stepAttemptLimits].sort(([left], [right]) => left.localeCompare(right))),
+    ...(budget.reviewVisitOrder.size ? { reviewVisitOrder: [...budget.reviewVisitOrder] } : {}),
     visits: Object.fromEntries([...budget.visits].sort(([left], [right]) => left.localeCompare(right))),
     recoveryCycles: Object.fromEntries([...budget.recoveryCycles].sort(([left], [right]) => left.localeCompare(right))),
     recoveryInvocations: Object.fromEntries([...budget.recoveryInvocations].sort(([left], [right]) => left.localeCompare(right))),
@@ -3272,6 +3924,27 @@ function serializeRoutingBudget(budget: SuccessfulRoutingBudget): SerializedSucc
     disagreementRounds: Object.fromEntries([...budget.disagreementRounds].sort(([left], [right]) => left.localeCompare(right))),
     attempts: Object.fromEntries([...budget.attempts].sort(([left], [right]) => left.localeCompare(right)))
   };
+}
+
+export function hasPlainResumeCursor(run: AgentFlowRunRecord): boolean {
+  if (run.startedAt === null) return true;
+  const routing = mapping(run.context.executionRouting);
+  if (run.currentStepId !== null) return routing !== undefined;
+  // Startup persists empty routing before the first step can be claimed.
+  if (run.output === null && run.context.executionCheckpoint === undefined && routing) {
+    const visits = mapping(routing.visits);
+    const attempts = mapping(routing.attempts);
+    return !!visits && !!attempts && !Object.keys(visits).length && !Object.keys(attempts).length;
+  }
+  return pausedRouteStepId(run) !== undefined;
+}
+
+export function pausedRouteStepId(run: AgentFlowRunRecord): string | undefined {
+  const output = mapping(run.output);
+  const route = mapping(output?.continuation) ?? mapping(output?.terminalRoute);
+  if (route?.status !== "paused" || !Array.isArray(output?.completedSteps)
+      || output.completedSteps.at(-1) !== route.stepId) return undefined;
+  return normalizedTarget(route.stepId);
 }
 
 function persistedExecutionRouting(
@@ -3282,9 +3955,7 @@ function persistedExecutionRouting(
 }
 
 function completedStepsFromExecutionEvents(store: AgentFlowRunStateStore, runId: string): string[] {
-  return store.listEvents(runId).flatMap((event) =>
-    event.type === "step.completed" && event.stepId !== null ? [event.stepId] : []
-  );
+  return store.completedStepIds(runId);
 }
 
 function incompleteRecoveryRoutePayload(
@@ -3395,16 +4066,18 @@ function readRecoveryWorkspaceSnapshot(
   return result;
 }
 
+function hasExplicitFailureRetry(run: AgentFlowRunRecord, stepId: string, attempt: number): boolean {
+  const continuation = mapping(mapping(run.output)?.continuation);
+  return continuation?.mode === "retry" && continuation.stepId === stepId &&
+    (continuation.attempt === undefined || continuation.attempt === attempt);
+}
+
 function hasUnroutedFailureOrRecoveryDecision(
   store: AgentFlowRunStateStore,
   runId: string,
   stepId: string,
-  attempt: number
+  failure: AgentFlowFailureRecord
 ): boolean {
-  const failure = [...store.listFailures(runId)].reverse().find((entry) =>
-    entry.stepId === stepId && entry.attempt === attempt
-  );
-  if (failure === undefined) return false;
   if (failure.resolvedAt === null) return true;
   return [...store.listEvents(runId)].reverse().some((event) => {
     if (event.stepId !== stepId || event.type !== "recovery.completed") return false;
@@ -3484,8 +4157,9 @@ function latestPersistedStepFailure(
   store: AgentFlowRunStateStore,
   runId: string,
   stepId: string
-): { exitCode: number | null; timedOut: boolean; message: string } {
-  const failure = [...store.listFailures(runId)].reverse().find((entry) => entry.stepId === stepId);
+) {
+  const attempt = store.latestStepRecoveryState(runId, stepId)?.attempt;
+  const failure = [...store.listFailures(runId)].reverse().find((entry) => entry.stepId === stepId && entry.attempt === attempt && isExecutionFailure(entry));
   if (failure === undefined) {
     throw new AgentFlowRunStateError(
       `Agent Flow run ${runId} cannot recover failed step ${stepId} because its persisted failure was not found.`,
@@ -3496,6 +4170,7 @@ function latestPersistedStepFailure(
   return {
     exitCode: payload?.exitCode === null || typeof payload?.exitCode === "number" ? payload.exitCode : null,
     timedOut: payload?.timedOut === true,
+    outcome: failure.outcome,
     message: failure.message
   };
 }
@@ -3504,12 +4179,15 @@ function checkpointExecutionRouting(
   store: AgentFlowRunStateStore,
   runId: string,
   budget: SuccessfulRoutingBudget,
-  currentStepId?: string
+  currentStepId?: string,
+  completedAttempts?: number
 ): void {
   const persist = (): void => {
     const run = store.getRun(runId)!;
     store.updateRun(runId, {
-      ...(currentStepId === undefined ? {} : { currentStepId }),
+      // Retain a paused route until its successor is durable, then retire
+      // the old progress snapshot in the same transaction as that cursor.
+      ...(currentStepId === undefined ? {} : { currentStepId, output: null }),
       context: {
         ...run.context,
         executionRouting: serializeRoutingBudget(budget) as unknown as AgentFlowRunStateValue,
@@ -3517,7 +4195,7 @@ function checkpointExecutionRouting(
           executionCheckpoint: {
             stepId: currentStepId,
             visit: budget.visits.get(currentStepId) ?? 0,
-            completedAttempts: budget.attempts.get(currentStepId) ?? 0
+            completedAttempts: completedAttempts ?? budget.attempts.get(currentStepId) ?? 0
           }
         })
       }
@@ -3546,6 +4224,7 @@ function deserializeRoutingBudget(
     stepAttemptLimits: configured.stepAttemptLimits,
     reviewCyclePathReviewIds: configured.reviewCyclePathReviewIds,
     reviewCycleStepIds: configured.reviewCycleStepIds,
+    reviewVisitOrder: new Set(serialized.reviewVisitOrder),
     visits: new Map(Object.entries(serialized.visits)),
     recoveryCycles: new Map(Object.entries(serialized.recoveryCycles)),
     recoveryInvocations: new Map(Object.entries(serialized.recoveryInvocations)),
@@ -3704,8 +4383,13 @@ function parseSerializedRoutingBudget(value: AgentFlowYamlMapping): SerializedSu
       : parseMap("disagreementRounds", (entry) => Number.isSafeInteger(entry) && (entry as number) >= 0),
     attempts: parseMap("attempts", (entry) => Number.isSafeInteger(entry) && (entry as number) >= 0)
   };
+  const order = value.reviewVisitOrder;
+  if (order !== undefined && (!Array.isArray(order) || !order.every(entry => typeof entry === "string"))) {
+    throw new AgentFlowRunStateError("Invalid persisted review visit order.", "AGENT_FLOW_RESUME_STATE");
+  }
   return {
     ...parsed,
+    ...(order === undefined ? {} : { reviewVisitOrder: order }),
     ...(Number.isSafeInteger(value.maxRecoveryCycles) && (value.maxRecoveryCycles as number) > 0
       ? { maxRecoveryCycles: value.maxRecoveryCycles as number }
       : {}),
@@ -3799,7 +4483,8 @@ function validateRuntimeRecoveryTargets(
   workflow: AgentFlowWorkflow,
   providers: AgentFlowSessionProviderRegistry,
   workflows: AgentFlowWorkflowRegistry,
-  stepIds: ReadonlySet<string>
+  stepIds: ReadonlySet<string>,
+  reachable = workflow.style === "recovery_pipeline" ? executionReachability(workflow.steps).reachable : undefined
 ): void {
   for (const step of steps) {
     const stepId = requiredStepId(step);
@@ -3868,7 +4553,7 @@ function validateRuntimeRecoveryTargets(
             || normalizedPrompt.startsWith("../") || prompt.endsWith("/")) {
           throw invalidRuntimeRecoveryRoute(stepId, "session prompt must be a normalized repo-relative file path");
         }
-        if (provider === undefined || providers.get(provider) === undefined) {
+        if (provider === undefined || (reachable?.has(stepId) && providers.get(provider) === undefined)) {
           throw new AgentFlowRunStateError(
             `Recovery session ${sessionId} for step ${stepId} does not have a registered provider adapter.`,
             "AGENT_FLOW_RECOVERY_SESSION_UNKNOWN"
@@ -3910,7 +4595,7 @@ function validateRuntimeRecoveryTargets(
       const nested = step[field];
       if (Array.isArray(nested)) {
         validateRuntimeRecoveryTargets(
-          nested.filter(isWorkflowStep), workflow, providers, workflows, stepIds
+          nested.filter(isWorkflowStep), workflow, providers, workflows, stepIds, reachable
         );
       }
     }
@@ -4012,12 +4697,17 @@ async function routeAfterFailedStep(
   sessionProviders: AgentFlowSessionProviderRegistry,
   mcpCalls: AgentFlowMcpCallRegistry,
   notifications: AgentFlowNotificationRegistry,
-  workflows: AgentFlowWorkflowRegistry
+  workflows: AgentFlowWorkflowRegistry,
+  ancestorDeadline: number
 ): Promise<SuccessfulRoute | undefined> {
+  const parent = stepLocations.get(stepId)?.parentLoop;
+  const deadline = Math.min(activeLoopDeadline(store, runId, parent), ancestorDeadline);
+  const timeout = { steps: currentSteps, nextIndex: currentSteps.length };
+  if (Date.now() >= deadline) return timeout;
   const onFailure = mapping(step.on_failure);
   const route = mapping(onFailure?.route_to);
   if (route === undefined) return undefined;
-  const failure = [...store.listFailures(runId)].reverse().find((entry) => entry.stepId === stepId);
+  const failure = [...store.listFailures(runId)].reverse().find((entry) => entry.stepId === stepId && isExecutionFailure(entry));
   if (failure === undefined) {
     throw new AgentFlowRunStateError(
       `Recovery route for step ${stepId} cannot start because its persisted failure was not found.`,
@@ -4119,6 +4809,8 @@ async function routeAfterFailedStep(
     });
   }
 
+  // Capturing the workspace can itself exhaust the remaining interval.
+  if (Date.now() >= deadline) return timeout;
   let status: AgentFlowRecoveryStatus = "unresolved";
   let recoveryRunId: string | undefined;
   let message: string | undefined;
@@ -4128,20 +4820,17 @@ async function routeAfterFailedStep(
     if (routeKind === "workflow") {
       const nested = await executeNestedRecoveryWorkflow(
         store, runId, workflow, stepId, step, failure.id, failure.attempt ?? 1, route,
-        transforms, sessionProviders, mcpCalls, notifications, workflows
+        transforms, sessionProviders, mcpCalls, notifications, workflows, deadline
       );
       status = nested.status;
       recoveryRunId = nested.runId;
       message = nested.message;
     } else {
-      const sessionResult = resumingInterruptedRoute
-        ? recoveredRecoverySessionResult(store, runId, stepId, failure.id, target)
-          ?? await executeRecoverySession(
-            store, runId, workflow, stepId, step, failure.id, failure.payloadPath, route, sessionProviders
-          )
-        : await executeRecoverySession(
-          store, runId, workflow, stepId, step, failure.id, failure.payloadPath, route, sessionProviders
-        );
+      const recovered = resumingInterruptedRoute
+        ? recoveredRecoverySessionResult(store, runId, stepId, failure.id, target) : undefined;
+      const sessionResult = recovered ?? await executeRecoverySession(
+        store, runId, workflow, stepId, step, failure.id, failure.payloadPath, route, sessionProviders, deadline
+      );
       status = sessionResult.status;
       message = sessionResult.message;
     }
@@ -4223,6 +4912,7 @@ async function routeAfterFailedStep(
       })
     };
   }
+  if (Date.now() >= deadline) return timeout;
   if (unavailableSessionError !== undefined) {
     const providerMessage = redactAgentFlowSensitiveText(unavailableSessionError.message);
     const attempt = Math.max(1, failure.attempt ?? 1);
@@ -4391,6 +5081,32 @@ function recoveryOperationFileScopes(
   return [];
 }
 
+interface RecoveryGuardDecision {
+  eventType:
+    | "recovery.limit_reached"
+    | "recovery.short_circuited"
+    | "recovery.short_circuit_failed"
+    | "recovery.workspace_scope_violated"
+    | "recovery.workspace_snapshot_failed";
+  classification:
+    | "recovery_duration_limit"
+    | "recovery_short_circuit"
+    | "recovery_short_circuit_evaluation"
+    | "recovery_unrelated_files"
+    | "recovery_workspace_snapshot"
+    | "failure_classification_invalid"
+    | "failure_classification_unknown";
+  message: string;
+  payload: Record<string, AgentFlowRunStateValue>;
+  forcePause?: boolean;
+}
+
+class ReviewerGuardError extends Error {
+  constructor(readonly memberId: string, readonly decision: RecoveryGuardDecision) {
+    super(decision.message);
+  }
+}
+
 function recoveryGuardFailure(
   store: AgentFlowRunStateStore,
   runId: string,
@@ -4398,24 +5114,29 @@ function recoveryGuardFailure(
   completedSteps: string[],
   stepId: string,
   step: AgentFlowWorkflowStep,
-  budget: SuccessfulRoutingBudget
+  budget: SuccessfulRoutingBudget,
+  cursorStepId = stepId
 ): AgentFlowCommandPipelineResult | undefined {
+  const decision = evaluateRecoveryGuard(store, runId, workflow, step);
+  if (decision) return finishRecoveryGuardFailure(
+    store, runId, workflow, completedSteps, stepId, budget.terminalEffects, decision, cursorStepId
+  );
+}
+
+function evaluateRecoveryGuard(
+  store: AgentFlowRunStateStore, runId: string, workflow: AgentFlowWorkflow, step: AgentFlowWorkflowStep
+): RecoveryGuardDecision | undefined {
   if (workflow.style !== "recovery_pipeline") return undefined;
   const run = store.getRun(runId)!;
-  const limits = mapping(workflow.limits);
-  const duration = typeof limits?.max_duration_seconds === "number"
-    ? { name: "max_duration_seconds", value: limits.max_duration_seconds, milliseconds: limits.max_duration_seconds * 1_000 }
-    : typeof limits?.max_duration_minutes === "number"
-      ? { name: "max_duration_minutes", value: limits.max_duration_minutes, milliseconds: limits.max_duration_minutes * 60_000 }
-      : undefined;
+  const duration = recoveryDuration(workflow);
   if (duration !== undefined && run.startedAt !== null &&
       Date.parse(store.currentTimestamp()) - Date.parse(run.startedAt) >= duration.milliseconds) {
-    return finishRecoveryGuardFailure(store, runId, workflow, completedSteps, stepId, budget.terminalEffects, {
+    return {
       eventType: "recovery.limit_reached",
       classification: "recovery_duration_limit",
       message: `Recovery duration exceeded limits.${duration.name} ${duration.value}.`,
       payload: { limit: duration.name, configured: duration.value }
-    });
+    };
   }
 
   const declarations = [workflow.short_circuit_if, step.short_circuit_if]
@@ -4448,7 +5169,7 @@ function recoveryGuardFailure(
       }
       const classificationError = error instanceof AgentFlowFailureClassificationError ? error : undefined;
       const evaluationError = redactAgentFlowSensitiveText(error instanceof Error ? error.message : String(error));
-      return finishRecoveryGuardFailure(store, runId, workflow, completedSteps, stepId, budget.terminalEffects, {
+      return {
         eventType: "recovery.short_circuit_failed",
         classification: classificationError?.code === "AGENT_FLOW_FAILURE_CLASSIFICATION_UNKNOWN"
           ? "failure_classification_unknown"
@@ -4456,16 +5177,16 @@ function recoveryGuardFailure(
         message: `Recovery short circuit ${JSON.stringify(expression)} could not be evaluated: ${evaluationError}`,
         payload: { expression, error: evaluationError },
         forcePause: true
-      });
+      };
     }
     if (matched) {
-      return finishRecoveryGuardFailure(store, runId, workflow, completedSteps, stepId, budget.terminalEffects, {
+      return {
         eventType: "recovery.short_circuited",
         classification: "recovery_short_circuit",
         message: `Recovery short circuit matched ${JSON.stringify(expression)}.`,
         payload: { expression },
         forcePause: true
-      });
+      };
     }
   }
   return undefined;
@@ -4594,7 +5315,7 @@ function runtimeRecoveryLimitSteps(
   steps.forEach((step, index) => {
     const path = `${basePath}[${index}]`;
     result.push({ step, path });
-    for (const field of ["body", "steps", "branches"] as const) {
+    for (const field of nestedExecutionFields(step)) {
       const nested = step[field];
       if (Array.isArray(nested)) {
         result.push(...runtimeRecoveryLimitSteps(nested.filter(isWorkflowStep), `${path}.${field}`));
@@ -4617,6 +5338,12 @@ function recoveryBudgetReference(
   return Math.max(0, configured - (store.getBudget(runId, `model:${kind}`)?.used ?? 0));
 }
 
+// Match consumedAttempts(): guard ordinals can coincide with real attempts.
+function isExecutionFailure(failure: Pick<AgentFlowFailureRecord, "id" | "classification">): boolean {
+  return failure.classification !== "step_attempt_limit" && !failure.id.startsWith("routing:")
+    && !/^recovery:.*:attempt-/.test(failure.id);
+}
+
 function recoveryFailureReference(
   store: AgentFlowRunStateStore,
   runId: string,
@@ -4624,8 +5351,9 @@ function recoveryFailureReference(
 ): AgentFlowRunStateValue | undefined {
   if (segments.length < 2 || segments.at(-1) !== "attempts") return undefined;
   const stepId = segments.slice(0, -1).join(".");
-  const attempts = store.listFailures(runId)
-    .filter((failure) => failure.stepId === stepId)
+  // Guard decisions have their own ordinals and never consumed a step attempt.
+  const attempts = store.listFailureMetadata(runId)
+    .filter(failure => failure.stepId === stepId && isExecutionFailure(failure))
     .map((failure) => failure.attempt ?? 1);
   return attempts.length === 0 ? undefined : Math.max(...attempts);
 }
@@ -4637,25 +5365,8 @@ function finishRecoveryGuardFailure(
   completedSteps: string[],
   stepId: string,
   terminalEffects: AgentFlowPipelineTerminalEffects,
-  decision: {
-    eventType:
-      | "recovery.limit_reached"
-      | "recovery.short_circuited"
-      | "recovery.short_circuit_failed"
-      | "recovery.workspace_scope_violated"
-      | "recovery.workspace_snapshot_failed";
-    classification:
-      | "recovery_duration_limit"
-      | "recovery_short_circuit"
-      | "recovery_short_circuit_evaluation"
-      | "recovery_unrelated_files"
-      | "recovery_workspace_snapshot"
-      | "failure_classification_invalid"
-      | "failure_classification_unknown";
-    message: string;
-    payload: Record<string, AgentFlowRunStateValue>;
-    forcePause?: boolean;
-  }
+  decision: RecoveryGuardDecision,
+  cursorStepId = stepId
 ): AgentFlowCommandPipelineResult {
   const outcome = decision.forcePause === true ? "pause" : recoveryLimitOutcome(workflow);
   const attempt = Math.max(1, store.listFailures(runId).filter((failure) => failure.stepId === stepId).length + 1);
@@ -4677,7 +5388,7 @@ function finishRecoveryGuardFailure(
     stepId,
     payload: { ...decision.payload, message: decision.message, outcome }
   });
-  return finishFailure(store, runId, completedSteps, stepId, {
+  return finishFailure(store, runId, completedSteps, cursorStepId, {
     exitCode: null,
     timedOut: false,
     message: decision.message
@@ -4698,7 +5409,7 @@ function recordModelLimitDecision(
   error: AgentFlowSessionPolicyError,
   persistFailure = true
 ): void {
-  if (workflow.style !== "recovery_pipeline" || error.code !== "policy.budget.exhausted") return;
+  if (workflow.style === "pipeline" || error.code !== "policy.budget.exhausted") return;
   const details = modelLimitDetails(error)!;
   if (persistFailure) {
     const attempt = Math.max(1, store.listFailures(runId).filter((failure) => failure.stepId === stepId).length + 1);
@@ -4780,7 +5491,8 @@ async function executeNestedRecoveryWorkflow(
   sessionProviders: AgentFlowSessionProviderRegistry,
   mcpCalls: AgentFlowMcpCallRegistry,
   notifications: AgentFlowNotificationRegistry,
-  workflows: AgentFlowWorkflowRegistry
+  workflows: AgentFlowWorkflowRegistry,
+  deadline: number
 ): Promise<{ status: AgentFlowRecoveryStatus; runId: string; message?: string }> {
   const workflowName = normalizedTarget(route.workflow)!;
   const nestedWorkflow = workflows.get(workflowName);
@@ -4806,7 +5518,7 @@ async function executeNestedRecoveryWorkflow(
   );
   const inputs = preparedInputs.inputs;
   assertNestedRecoveryRequiredInputs(nestedWorkflow, inputs);
-  const recoveryRunId = `${parentRunId}:recovery:${safeId(stepId)}:attempt-${attempt}`;
+  const recoveryRunId = recoveryChildId(parentRunId, stepId, attempt);
   const existing = store.getRun(recoveryRunId);
   if (existing !== null) {
     assertExistingRecoveryRunIdentity(existing, workflowName, nestedWorkflow, inputs, parentRunId);
@@ -4834,7 +5546,11 @@ async function executeNestedRecoveryWorkflow(
         inputs,
         parentRunId,
         recoveryOfRunId: parentRunId,
-        context: nestedWorkflowRunContext(store.getRun(parentRunId)!, workflowName, nestedWorkflow, workflows)
+        context: {
+          ...nestedWorkflowRunContext(store.getRun(parentRunId)!, workflowName, nestedWorkflow, workflows),
+          // The recovery child can remain paused after its parent retires the loop frame.
+          ...(Number.isFinite(deadline) ? { recoveryDeadline: deadline } : {})
+        }
       });
       if (result.changed) {
         copyRecoveryInputArtifacts(store, parentRunId, recoveryRunId, preparedInputs);
@@ -5080,7 +5796,7 @@ function nestedWorkflowOutputPaths(steps: AgentFlowWorkflowStep[]): string[] {
       if (typeof value === "string" && value.trim().length > 0) outputs.add(value.trim());
     }
     for (const value of normalizedStringList(step.outputs)) outputs.add(value);
-    for (const field of ["body", "steps", "branches"]) {
+    for (const field of nestedExecutionFields(step)) {
       const nested = step[field];
       if (Array.isArray(nested)) nested.filter(isWorkflowStep).forEach(visit);
     }
@@ -5145,8 +5861,12 @@ async function executeRecoverySession(
   failureId: string,
   failurePath: string | null,
   route: AgentFlowYamlMapping,
-  providers: AgentFlowSessionProviderRegistry
+  providers: AgentFlowSessionProviderRegistry,
+  deadline: number
 ): Promise<{ status: AgentFlowRecoveryStatus; message?: string }> {
+  const assertTimeRemaining = () => {
+    if (Date.now() >= deadline) throw new Error("Recovery session loop deadline expired.");
+  };
   const sessionId = normalizedTarget(route.session)!;
   const session = mapping(workflow.sessions?.[sessionId])!;
   const provider = normalizedTarget(session.provider)!;
@@ -5186,7 +5906,8 @@ async function executeRecoverySession(
   }
   const run = store.getRun(runId)!;
   const resolvedInputs = resolveRecoveryInputs(route.inputs, run.inputs, stepId, failurePath);
-  const inputPaths = new Set<string>();
+  const handoff = pendingHandoff(store, runId, sessionId);
+  const inputPaths = new Set(handoff.paths.keys());
   const sensitiveInputPaths = new Set<string>();
   collectRecoveryArtifactPaths(store, runId, resolvedInputs, inputPaths, sensitiveInputPaths);
   collectRecoveryReferencedSensitiveArtifactPaths(
@@ -5264,6 +5985,7 @@ async function executeRecoverySession(
       throw error;
     }
     const sourceInput = readAgentFlowSessionInput(store, runId, recoveryStepId, artifactPath);
+    handoff.verify(artifactPath, sourceInput.checksum);
     sourceInputChecksums.set(artifactPath, sourceInput.checksum);
     totalSourceInputBytes += artifactPath === inputManifestPath
       ? sourceInputManifestBytes
@@ -5414,6 +6136,7 @@ async function executeRecoverySession(
   let contextInputWasRedacted = false;
   try {
     while (true) {
+      assertTimeRemaining();
       const activeSession = store.getSession(runId, sessionId)!;
       const activeRevision = recoveryContextRevision(activeSession.state);
       let rerunRevision: number | undefined;
@@ -5464,6 +6187,7 @@ async function executeRecoverySession(
         failureId,
         appliedContextRevision
       );
+      assertTimeRemaining();
       reserveAgentFlowSessionModelCallBudgets(
         store, runId, workflow, recoveryStepId, sessionId, provider, providerDescriptor.kind
       );
@@ -5508,6 +6232,7 @@ async function executeRecoverySession(
             : {})
       }));
       try {
+        assertTimeRemaining();
         response = await invokeAgentFlowSessionProvider(adapter, {
           runId,
           stepId: recoveryStepId,
@@ -5581,7 +6306,8 @@ async function executeRecoverySession(
               externalSessionId: reported
             });
           }
-        }, () => activeStopStatus(store, runId), () => store.runLockInterruption());
+        }, () => activeStopStatus(store, runId) ?? (Date.now() >= deadline ? "cancelled" : undefined),
+        () => store.runLockInterruption());
       } catch (error) {
         if (activeStopStatus(store, runId) === undefined
             && recoveryContextRevision(store.getSession(runId, sessionId)?.state ?? {}) !== appliedContextRevision) {
@@ -5682,6 +6408,9 @@ async function executeRecoverySession(
           resume,
           prompt: evidencePrompt,
           inputs: evidenceInputs,
+          // The injected context is guarded by its revision. Check all backing
+          // artifacts, including handoffs, in the same settlement transaction.
+          requiredArtifacts: Array.from(sourceInputChecksums, ([path, checksum]) => ({ path, checksum })),
           outputs: [],
           ...(externalSessionId === undefined ? {} : { externalSessionId }),
           ...(metadata === undefined
@@ -5690,6 +6419,7 @@ async function executeRecoverySession(
           recoveryFailureId: failureId,
           recoveryContextRevision: appliedContextRevision
         });
+        handoff.consume();
         return { requestArtifact: requestArtifact.declaredPath };
       });
       if (!settled.settled) continue;
@@ -6190,7 +6920,7 @@ function nestedWorkflowCommandLogPrefixes(steps: AgentFlowWorkflowStep[]): strin
     if (normalizedTarget(step.type) === "command" && typeof step.id === "string") {
       prefixes.push(`logs/${safeId(step.id.trim())}/`);
     }
-    for (const field of ["body", "steps", "branches"]) {
+    for (const field of nestedExecutionFields(step)) {
       const nested = step[field];
       if (Array.isArray(nested)) nested.filter(isWorkflowStep).forEach(visit);
     }
@@ -6598,6 +7328,7 @@ function routeRecoveredCompletedStep(
   if (recoveryFailure !== undefined) return { result: recoveryFailure };
   const stepType = normalizedTarget(step.type);
   if (stepType === "result") {
+    if (output?.loopContinue === true) return { steps: currentSteps, nextIndex: currentSteps.length };
     const resultStatus = normalizedTarget(output?.resultStatus);
     if (resultStatus === undefined || ![
       "cancelled", "completed", "continue", "failed", "paused", "remediated", "unresolved"
@@ -6654,7 +7385,7 @@ function routeRecoveredCompletedStep(
           ? normalizedTarget(step.on_reject) ?? "cancel"
           : approvalStatus === "cancelled" ? normalizedTarget(step.on_cancel) ?? "cancel" : undefined
       : manualGateOutcomeTarget(step, outcome);
-  } else if (stepType === "review") {
+  } else if (isReviewBoundary(step)) {
     const outcome = normalizedTarget(output?.outcome);
     selectedTarget = outcome === "fail" || outcome === "cancel" ? outcome : undefined;
   }
@@ -6704,6 +7435,24 @@ function recoveredConsultWasBlocked(
   }
 }
 
+function retireExitedLoops(
+  store: AgentFlowRunStateStore, runId: string, parent: RuntimeStepLocation,
+  destination: RuntimeStepLocation, target: string
+): void {
+  const retained = new Set<RuntimeStepLocation>();
+  for (let loop = destination.parentLoop; loop; loop = loop.parentLoop) retained.add(loop);
+  store.withRunStateTransaction(runId, () => {
+    for (let loop: RuntimeStepLocation | undefined = parent; loop && !retained.has(loop); loop = loop.parentLoop) {
+      const stepId = requiredStepId(loop.steps[loop.index]!);
+      const frame = store.latestStepRecoveryState(runId, stepId);
+      if (frame?.status !== "running") continue;
+      const output = { attempt: frame.attempt, termination: "routed", target };
+      store.upsertStep({ runId, stepId, attempt: frame.attempt, status: "skipped", output });
+      store.appendRunEvent(runId, { type: "loop.exited", stepId, payload: output });
+    }
+  });
+}
+
 function routeAfterSuccessfulStep(
   store: AgentFlowRunStateStore,
   runId: string,
@@ -6721,13 +7470,25 @@ function routeAfterSuccessfulStep(
   const target = selectedTarget ?? (normalizedTarget(step.type) === "condition"
     ? undefined
     : normalizedTarget(step.then) ?? normalizedTarget(step.goto));
+  // An expired frame must settle before either implicit or explicit routing
+  // can stop at the next step's budget. A terminal cancellation still wins.
+  // Disagreement cancellation and failure are final operator decisions, even
+  // if a workflow has a step named after the selected outcome.
+  const terminalDecision = isReviewBoundary(step) && (selectedTarget === "cancel" || selectedTarget === "fail");
+  const nextLocation = terminalDecision || target === undefined ? undefined : stepLocations.get(target);
+  const parent = stepLocations.get(stepId)?.parentLoop;
+  if (parent && (nextLocation || target !== "cancel") && Date.now() >= activeLoopDeadline(store, runId, parent)) {
+    return { steps: currentSteps, nextIndex: currentSteps.length };
+  }
   if (target === undefined) {
     return fallthroughAfterStep(store, runId, completedSteps, stepId, currentSteps, stepIndex, budget);
   }
-  const nextLocation = stepLocations.get(target);
   if (nextLocation !== undefined) {
     const failure = successfulTransitionFailure(store, runId, completedSteps, stepId, target, budget);
     if (failure !== undefined) return { result: failure };
+    if (parent && parent !== nextLocation.parentLoop) {
+      retireExitedLoops(store, runId, parent, nextLocation, target);
+    }
     return { steps: nextLocation.steps, nextIndex: nextLocation.index };
   }
   if (target === "continue" || target === "ignore") {
@@ -6821,9 +7582,11 @@ function successfulTransitionFailure(
 ): AgentFlowCommandPipelineResult | undefined {
   const entersDisagreement = budget.reviewCycleStepIds.has(target)
     && budget.maxReviewCycles !== undefined
-    && (budget.attempts.get(target) ?? 0) >= budget.maxReviewCycles;
+    && store.completedReviewCycles(runId, target) >= budget.maxReviewCycles;
   const attemptLimit = budget.stepAttemptLimits.get(target);
-  if (!entersDisagreement && attemptLimit !== undefined && (budget.attempts.get(target) ?? 0) + 1 > attemptLimit) {
+  // External dispatch budgets require the latest approval and its durable receipt at step entry.
+  if (!entersDisagreement && attemptLimit !== undefined && (budget.attempts.get(target) ?? 0) + 1 > attemptLimit
+      && !budget.terminalEffects.workflow.steps.some(step => normalizedTarget(step.id) === target && normalizedTarget(step.type) === "external_action")) {
     return finishRoutingFailure(store, runId, completedSteps, stepId, target, {
       exitCode: null,
       timedOut: false,
@@ -6831,7 +7594,7 @@ function successfulTransitionFailure(
     }, budget, "max_step_attempts");
   }
   const staysWithinBoundedReviewCycle = budget.maxReviewCycles !== undefined
-    && advancesBoundedReviewCycle(stepId, target, budget);
+    && advancesBoundedReviewCycle(stepId, target, budget, budget.visits);
   if (staysWithinBoundedReviewCycle) return undefined;
   if ((budget.visits.get(target) ?? 0) === 0) return undefined;
   if (budget.maxRecoveryCycles === undefined) {
@@ -6849,19 +7612,6 @@ function successfulTransitionFailure(
     timedOut: false,
     message: `Step ${stepId} exceeded limits.max_recovery_cycles ${budget.maxRecoveryCycles} while routing to ${target}.`
   }, budget, "max_recovery_cycles");
-}
-
-function advancesBoundedReviewCycle(
-  stepId: string,
-  target: string,
-  budget: SuccessfulRoutingBudget
-): boolean {
-  const sourceReviewIds = budget.reviewCyclePathReviewIds.get(stepId);
-  const targetReviewIds = budget.reviewCyclePathReviewIds.get(target);
-  if (sourceReviewIds === undefined || targetReviewIds === undefined) return false;
-  return [...sourceReviewIds].some((reviewId) => targetReviewIds.has(reviewId)
-    && (target === reviewId
-      || (budget.visits.get(target) ?? 0) < (budget.attempts.get(reviewId) ?? 0)));
 }
 
 function recoveryInvocationBudgetFailure(
@@ -6934,11 +7684,15 @@ function finishSuccessfulTerminalRoute(
 ): AgentFlowCommandPipelineResult {
   const target = status === "failed" ? "fail" : status === "paused" ? "pause" : "cancel";
   const message = `Step ${stepId} routed the pipeline to ${target}.`;
+  const latest = status === "paused" ? store.latestStepRecoveryState(runId, stepId) : null;
+  const retry = latest?.status === "failed";
   const finalized = finalizePipelineRun(store, runId, terminalEffects, {
     intendedStatus: status,
     completedSteps,
-    currentStepId: null,
-    output: { completedSteps, terminalRoute: { status, stepId } },
+    currentStepId: retry ? stepId : null,
+    output: { completedSteps, terminalRoute: { status, stepId },
+      ...(status === "paused" ? { continuation: { status, stepId,
+        ...(retry ? { mode: "retry", attempt: latest.attempt } : { mode: "after" }) } } : {}) },
     message,
     eventPayload: { routedByStepId: stepId, completedSteps, message }
   });
@@ -6967,7 +7721,7 @@ function createSuccessfulRoutingBudget(
     && collaboration.max_review_cycles > 0
     ? collaboration.max_review_cycles
     : undefined;
-  const reviewCycleStepIds = collectAgentFlowReviewCycleStepIds(workflow.steps);
+  const reviewCycleStepIds = workflowReviewCycleStepIds(workflow);
   const reviewCyclePathReviewIds = collectAgentFlowReviewCyclePathReviewIds(workflow.steps);
   return {
     terminalEffects: {
@@ -6980,6 +7734,7 @@ function createSuccessfulRoutingBudget(
     stepAttemptLimits,
     reviewCyclePathReviewIds,
     reviewCycleStepIds,
+    reviewVisitOrder: new Set(),
     visits: new Map(),
     recoveryCycles: new Map(),
     recoveryInvocations: new Map(),
@@ -6989,9 +7744,79 @@ function createSuccessfulRoutingBudget(
   };
 }
 
+// Project the screened receipt into step details without exposing arbitrary
+// installer output in the inspector or duplicating it in the timeline.
+function serviceIdentifiers(result: AgentFlowRunStateValue): Record<string, string> {
+  const receipt = mapping(result);
+  const service: Record<string, string> = {};
+  for (const field of ["id", "url", "meetUrl", "channel", "sha", "repository", "environment"]) {
+    const value = receipt?.[field];
+    if (typeof value === "string" && Buffer.byteLength(value) <= 2048) service[field] = value;
+  }
+  return service;
+}
+
+export function interruptedWorkflowChild(store: AgentFlowRunStateStore, runId: string, stepId: string) {
+  const latest = store.latestStepRecoveryState(runId, stepId);
+  if (!latest) return;
+  const incomplete = latest.status === "running";
+  if (!incomplete && latest.status !== "paused") return;
+  const childRunId = workflowChildId(runId, stepId, latest.attempt);
+  const child = store.getRun(childRunId);
+  if (incomplete && !child) return;
+  if ((!incomplete && mapping(latest.output)?.childRunId !== childRunId)
+      || child?.parentRunId !== runId || child.recoveryOfRunId !== null) {
+    throw new AgentFlowRunStateError("Invalid interrupted child workflow link.", "AGENT_FLOW_RESUME_STATE");
+  }
+  return { attempt: latest.attempt, childRunId };
+}
+
+// Direct child actions do not traverse resumeNestedWorkflowWaitingStep. Follow
+// the persisted links before accepting a response or changing a paused cursor.
+export function assertAncestorLoopDeadlines(store: AgentFlowRunStateStore, run: AgentFlowRunRecord): number {
+  if (run.parentRunId === null) return Infinity;
+  let deadline = Infinity;
+  let child = run;
+  const seen = new Set([run.id]);
+  while (child.parentRunId) {
+    const parent = store.getRun(child.parentRunId);
+    if (!parent || seen.has(parent.id)) throw new AgentFlowRunStateError("Invalid run ancestry.", "AGENT_FLOW_RESUME_STATE");
+    seen.add(parent.id);
+    const waiting = mapping(parent.context.waiting);
+    let stepId = waiting?.kind === "workflow" && waiting.childRunId === child.id
+      ? String(waiting.stepId) : parent.status === "running" ? parent.currentStepId : null;
+    if (child.recoveryOfRunId === parent.id) {
+      // The failed step, not the current parent cursor, owns this recovery.
+      // The deterministic ID also works before recovery.completed commits.
+      const source = store.listFailures(parent.id).find(failure => failure.stepId &&
+        recoveryChildId(parent.id, failure.stepId, failure.attempt ?? 1) === child.id);
+      if (!source?.stepId) throw new AgentFlowRunStateError("Invalid recovery workflow link.", "AGENT_FLOW_RESUME_STATE");
+      stepId = source.stepId;
+      if (typeof child.context.recoveryDeadline === "number") deadline = Math.min(deadline, child.context.recoveryDeadline);
+    } else if (!stepId && (parent.status === "paused" || parent.status === "pending") &&
+        parent.currentStepId && !waiting) {
+      const interrupted = interruptedWorkflowChild(store, parent.id, parent.currentStepId);
+      if (interrupted?.childRunId === child.id) stepId = parent.currentStepId;
+    }
+    if (stepId) {
+      const workflow = mapping(parent.context.workflow) as AgentFlowWorkflow;
+      const location = collectRuntimeStepLocations(workflow.steps).get(stepId);
+      deadline = Math.min(deadline, activeLoopDeadline(store, parent.id, location?.parentLoop));
+      if (Date.now() >= deadline) {
+        throw new AgentFlowRunStateError(
+          `Enclosing loop deadline expired. Resume parent run ${parent.id} to settle the timeout.`, "AGENT_FLOW_RESUME_STATE"
+        );
+      }
+    }
+    child = parent;
+  }
+  return deadline;
+}
+
 function collectRuntimeStepLocations(
   steps: AgentFlowWorkflowStep[],
-  locations = new Map<string, RuntimeStepLocation>()
+  locations = new Map<string, RuntimeStepLocation>(),
+  parentLoop?: RuntimeStepLocation
 ): Map<string, RuntimeStepLocation> {
   steps.forEach((step, index) => {
     if (normalizedTarget(step.type) !== undefined) {
@@ -7002,30 +7827,49 @@ function collectRuntimeStepLocations(
           "AGENT_FLOW_STEP_AMBIGUOUS"
         );
       }
-      locations.set(stepId, { steps, index });
+      locations.set(stepId, { steps, index, parentLoop });
     }
 
     for (const field of ["body", "steps"] as const) {
       const nested = step[field];
       if (Array.isArray(nested)) {
-        collectRuntimeStepLocations(nested.filter(isWorkflowStep), locations);
+        const loop = field === "body" && normalizedTarget(step.type) === "loop"
+          ? locations.get(requiredStepId(step)) : parentLoop;
+        collectRuntimeStepLocations(nested.filter(isWorkflowStep), locations, loop);
       }
     }
 
     if (normalizedTarget(step.type) === "parallel" && Array.isArray(step.branches)) {
-      collectRuntimeStepLocations(step.branches.filter(isWorkflowStep), locations);
+      collectRuntimeStepLocations(step.branches.filter(isWorkflowStep), locations, parentLoop);
     }
   });
 
   return locations;
 }
 
-function allocateStepAttempt(budget: SuccessfulRoutingBudget, stepId: string): number | undefined {
-  const attempt = (budget.attempts.get(stepId) ?? 0) + 1;
+// Keep immutable attempt history, but only charge attempts that could dispatch a new effect.
+function allocateExternalAttempt(
+  store: AgentFlowRunStateStore, runId: string, budget: SuccessfulRoutingBudget, stepId: string, recovering: boolean
+): number | undefined {
+  const previous = budget.attempts.get(stepId) ?? 0;
   const limit = budget.stepAttemptLimits.get(stepId);
-  if (limit !== undefined && attempt > limit) return undefined;
+  // Only a durable claim can precede a dispatch. A rejected preflight or
+  // reconciliation still gets a history row but consumes no dispatch budget.
+  if (!recovering && limit !== undefined && store.externalDispatchCount(runId, stepId) + 1 > limit) return undefined;
+  budget.attempts.set(stepId, previous + 1);
+  return previous + 1;
+}
+
+function allocateStepAttempt(budget: SuccessfulRoutingBudget, stepId: string): number | undefined {
+  if (stepAttemptExhausted(budget, stepId)) return undefined;
+  const attempt = (budget.attempts.get(stepId) ?? 0) + 1;
   budget.attempts.set(stepId, attempt);
   return attempt;
+}
+
+function stepAttemptExhausted(budget: SuccessfulRoutingBudget, stepId: string): boolean {
+  const limit = budget.stepAttemptLimits.get(stepId);
+  return limit !== undefined && (budget.attempts.get(stepId) ?? 0) + 1 > limit;
 }
 
 function stepAttemptLimitResult(
@@ -7033,7 +7877,8 @@ function stepAttemptLimitResult(
   runId: string,
   completedSteps: string[],
   stepId: string,
-  budget: SuccessfulRoutingBudget
+  budget: SuccessfulRoutingBudget,
+  cursorStepId = stepId
 ): AgentFlowCommandPipelineResult {
   const limit = budget.stepAttemptLimits.get(stepId)!;
   const attempt = (budget.attempts.get(stepId) ?? 0) + 1;
@@ -7062,7 +7907,7 @@ function stepAttemptLimitResult(
     payload: { limit: "max_step_attempts", configured: limit, message: failure.message, outcome }
   });
   return finishFailure(
-    store, runId, completedSteps, stepId, failure,
+    store, runId, completedSteps, cursorStepId, failure,
     outcome === "fail" ? "failed" : "paused", budget.terminalEffects
   );
 }
@@ -7495,12 +8340,6 @@ function finalizationErrorCode(error: AgentFlowRunStateValue | undefined): strin
     return "pipeline.finalization.failed";
   }
   return typeof error.code === "string" ? error.code : "pipeline.finalization.failed";
-}
-
-function normalizedTarget(value: unknown): string | undefined {
-  if (typeof value !== "string" || value.trim().length === 0) return undefined;
-  const target = value.trim();
-  return target.includes("{{") || target.includes("}}") ? undefined : target;
 }
 
 function persistMcpCallFailure(
@@ -7991,22 +8830,33 @@ async function runWorkspaceLockedCommand(
   repoRoot: string,
   command: string,
   timeoutMs: number | undefined,
+  deadline: number,
   stopStatus: () => AgentFlowRunStopStatus | undefined,
   interruptError: () => Error | undefined
 ): Promise<CommandAttemptResult> {
   const controller = new AbortController();
-  const timer = setInterval(() => {
+  const expired = new Error("Loop deadline expired while waiting for the workspace write lock.");
+  const checkWait = () => {
     const interruption = interruptError();
     if (interruption !== undefined) controller.abort(interruption);
     else {
       const status = stopStatus();
       if (status !== undefined) controller.abort(new AgentFlowSessionRequestInterruptedError(status));
+      else if (Date.now() >= deadline) controller.abort(expired);
     }
-  }, 25);
+  };
+  const timer = setInterval(checkWait, 25);
   try {
-    return await withAgentFlowWorkspaceWriteLock(repoRoot, controller.signal, () =>
-      runCommand(repoRoot, command, timeoutMs, stopStatus, interruptError)
-    );
+    return await withAgentFlowWorkspaceWriteLock(repoRoot, controller.signal, () => {
+      clearInterval(timer);
+      checkWait();
+      controller.signal.throwIfAborted();
+      return runCommand(repoRoot, command, timeoutMs, stopStatus, interruptError);
+    });
+  } catch (error) {
+    if (!(error instanceof Error) || (error !== expired && !(error instanceof AgentFlowSessionRequestInterruptedError))) throw error;
+    return { exitCode: null, signal: null, timedOut: error === expired, message: error.message,
+      stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
   } finally {
     clearInterval(timer);
   }
@@ -8604,6 +9454,14 @@ function workflowStepArtifactReferenceIsSensitive(
   ].some(agentFlowInputKeyLooksSensitive);
 }
 
+function recoveryChildId(parentRunId: string, stepId: string, attempt: number): string {
+  return `${parentRunId}:recovery:${safeId(stepId)}:attempt-${attempt}`;
+}
+
+function workflowChildId(parentRunId: string, stepId: string, attempt: number): string {
+  return `${parentRunId}:workflow:${safeId(stepId)}:attempt-${attempt}`;
+}
+
 async function executeNestedWorkflowStep(
   store: AgentFlowRunStateStore,
   parentRunId: string,
@@ -8614,7 +9472,8 @@ async function executeNestedWorkflowStep(
   sessionProviders: AgentFlowSessionProviderRegistry,
   mcpCalls: AgentFlowMcpCallRegistry,
   notifications: AgentFlowNotificationRegistry,
-  workflows: AgentFlowWorkflowRegistry
+  workflows: AgentFlowWorkflowRegistry,
+  resumeInterruptedChild: boolean
 ): Promise<{ status: AgentFlowCommandPipelineResult["status"]; runId: string; message?: string; outputs: string[] }> {
   const stepId = requiredStepId(step);
   const workflowName = normalizedTarget(step.workflow)!;
@@ -8632,7 +9491,7 @@ async function executeNestedWorkflowStep(
   const prepared = prepareNestedRecoveryInputs(
     store, parentRunId, `workflow:${stepId}`, step.inputs, rawInputs, null, parentWorkflow, workflow, true
   );
-  const childRunId = `${parentRunId}:workflow:${safeId(stepId)}:attempt-${attempt}`;
+  const childRunId = workflowChildId(parentRunId, stepId, attempt);
   const existing = store.getRun(childRunId);
   if (existing !== null && !(existing.workflowName === workflow.name
       && existing.workflowVersion === workflow.version
@@ -8667,9 +9526,8 @@ async function executeNestedWorkflowStep(
       : [];
     return { status: current.status as "completed" | "failed" | "cancelled", runId: childRunId, outputs };
   }
-  if (current.status === "paused") {
-    return { status: "paused", runId: childRunId, outputs: [], message: `Child workflow ${workflowName} is paused.` };
-  }
+  const restart = resumeInterruptedChild && current.status === "paused" && current.context.waiting === undefined &&
+    hasPlainResumeCursor(current);
   const propagateParentStop = (): void => {
     const stopped = activeStopStatus(store, parentRunId);
     const child = store.getRun(childRunId);
@@ -8694,7 +9552,7 @@ async function executeNestedWorkflowStep(
       outputs
     };
   }
-  if (childBeforeStart.status === "paused") {
+  if (childBeforeStart.status === "paused" && (!restart || activeStopStatus(store, parentRunId))) {
     return {
       status: "paused",
       runId: childRunId,
@@ -8706,26 +9564,19 @@ async function executeNestedWorkflowStep(
   let result: AgentFlowCommandPipelineResult;
   let promotedOutputs: string[] | undefined;
   try {
-    result = await executeAgentFlowCommandPipeline(
-      store,
-      childRunId,
-      workflow,
-      transforms,
-      sessionProviders,
-      mcpCalls,
-      notifications,
-      workflows,
-      propagateParentStop,
-      undefined,
-      () => {
-        const parentStatus = store.getRun(parentRunId)?.status;
-        if (parentStatus === "running" || parentStatus === "paused") {
-          promotedOutputs = promoteWorkflowStepOutputs(
-            store, parentRunId, childRunId, step, parentStatus
-          );
-        }
+    const promote = () => {
+      const parentStatus = store.getRun(parentRunId)?.status;
+      if (parentStatus === "running" || parentStatus === "paused") {
+        promotedOutputs = promoteWorkflowStepOutputs(store, parentRunId, childRunId, step, parentStatus);
       }
-    );
+    };
+    result = restart
+      ? await restartPlainPausedNestedWorkflow(store, parentRunId, childRunId, workflow, transforms,
+          sessionProviders, mcpCalls, notifications, workflows, () => {
+            if (activeStopStatus(store, parentRunId)) throw new Error("Parent stopped before child restart.");
+          }, promote)
+      : await executeAgentFlowCommandPipeline(store, childRunId, workflow, transforms,
+          sessionProviders, mcpCalls, notifications, workflows, propagateParentStop, undefined, promote);
   } catch (error) {
     terminalizeNestedWorkflowAfterExecutionError(store, childRunId, workflow, error);
     throw error;
@@ -8898,13 +9749,7 @@ function staleApprovalStepIdsAcrossDescendants(
     if (visited.has(runId)) continue;
     visited.add(runId);
     latestStaleApprovalStepIds(store, runId).forEach((approvalId) => stale.add(approvalId));
-    const latestPromotedChildByStep = new Map<string, string>();
-    for (const event of store.listEvents(runId)) {
-      if (event.type !== "workflow.outputs.promoted" || event.stepId === null) continue;
-      const childRunId = normalizedTarget(mapping(event.payload)?.childRunId);
-      if (childRunId !== undefined) latestPromotedChildByStep.set(event.stepId, childRunId);
-    }
-    for (const childRunId of latestPromotedChildByStep.values()) {
+    for (const childRunId of store.latestPromotedChildren(runId)) {
       const child = store.getRun(childRunId);
       if (child?.parentRunId === runId && child.status === "completed") pending.push(childRunId);
     }
@@ -8948,7 +9793,8 @@ function pauseForNestedWorkflow(
   childRunId: string,
   completedSteps: string[],
   routingBudget: SuccessfulRoutingBudget,
-  childMessage?: string
+  childMessage?: string,
+  alreadyPaused = false
 ): AgentFlowCommandPipelineResult {
   const stepId = requiredStepId(step);
   const prompt = childMessage ?? `Child workflow ${String(step.workflow)} is paused.`;
@@ -8969,6 +9815,7 @@ function pauseForNestedWorkflow(
     currentStepId: stepId,
     context: { ...store.getRun(runId)!.context, waiting: waiting as unknown as AgentFlowRunStateValue }
   });
+  if (alreadyPaused) return { status: "paused", completedSteps, failedStep: stepId, failureOutcome: "pause", message: prompt };
   store.upsertStep({ runId, stepId, attempt, status: "waiting", input: { childRunId, workflow: step.workflow as string } });
   store.appendRunEvent(runId, { type: "workflow.waiting", stepId, payload: { attempt, childRunId, prompt } });
   store.transitionRunWithEvent(runId, {
@@ -9007,6 +9854,20 @@ async function resumeNestedWorkflowWaitingStep(
     throw new AgentFlowRunStateError("Paused child workflow no longer matches the persisted registry.", "AGENT_FLOW_RESUME_STATE");
   }
   const persistedChild = assertPersistedWorkflowIdentity(store, waiting.childRunId, childWorkflow);
+  if (persistedChild.parentRunId !== runId) {
+    throw new AgentFlowRunStateError("Paused child workflow has a different parent.", "AGENT_FLOW_RESUME_STATE");
+  }
+  if (Date.now() >= activeLoopDeadline(store, runId, location.parentLoop)) {
+    const routingBudget = deserializeRoutingBudget(waiting.routing, workflow, notifications, beforeSuccessfulFinalization);
+    const expire = () => store.withRunStateTransaction(runId, () => {
+      prepareResume?.();
+      return expireWaitingStep(store, runId, waiting, location, routingBudget, notifications);
+    });
+    // Expiry skips child execution, so fence the same lease explicitly.
+    return hasInterruptedExecution(persistedChild)
+      ? store.withRunLock(persistedChild.id, "resume", async () => expire())
+      : expire();
+  }
   let promotedOutputs: string[] | undefined;
   const promoteOutputs = (): void => {
     promotedOutputs = promoteWorkflowStepOutputs(store, runId, waiting.childRunId!, step, "paused");
@@ -9039,6 +9900,11 @@ async function resumeNestedWorkflowWaitingStep(
         store, waiting.childRunId, childWorkflow, response,
         transforms, sessionProviders, mcpCalls, notifications, workflows, prepareResume, promoteOutputs
       );
+  if (Date.now() >= activeLoopDeadline(store, runId, location.parentLoop)) {
+    const budget = deserializeRoutingBudget(waiting.routing, workflow, notifications, beforeSuccessfulFinalization);
+    return store.withRunStateTransaction(runId, () =>
+      expireWaitingStep(store, runId, waiting, location, budget, notifications));
+  }
   if (childResult.status === "paused") {
     const current = store.getRun(runId)!;
     store.updateRun(runId, {
@@ -9049,13 +9915,18 @@ async function resumeNestedWorkflowWaitingStep(
   const routingBudget = deserializeRoutingBudget(
     waiting.routing, workflow, notifications, beforeSuccessfulFinalization
   );
-  const { waiting: _waiting, ...resumedContext } = store.getRun(runId)!.context;
-  store.transitionRunWithEvent(runId, {
-    status: "running",
-    allowedFrom: ["paused"],
-    event: { type: "run.resume", stepId: waiting.stepId, payload: { childRunId: waiting.childRunId } }
+  store.withRunStateTransaction(runId, () => {
+    const { waiting: _waiting, ...resumedContext } = store.getRun(runId)!.context;
+    store.transitionRunWithEvent(runId, {
+      status: "running",
+      allowedFrom: ["paused"],
+      event: { type: "run.resume", stepId: waiting.stepId, payload: { childRunId: persistedChild.id } }
+    });
+    // A crash before output promotion or settlement must reattach the
+    // same child, including when the operator interrupted the parent.
+    store.upsertStep({ runId, stepId: waiting.stepId, attempt: waiting.attempt, status: "running" });
+    store.updateRun(runId, { context: resumedContext, error: null });
   });
-  store.updateRun(runId, { context: resumedContext, error: null });
   const routeFailure = (message: string): ResumedWaitingStep => {
     const retryable = waiting.retryAttemptIndex! <= failureRetries(step);
     persistWorkflowStepFailure(
@@ -9134,6 +10005,9 @@ async function restartPlainPausedNestedWorkflow(
     mcpCalls,
     notifications,
     workflows,
+    undefined,
+    // Make a paused child's interrupted workers eligible for stale-lease
+    // recovery before the executor tries to claim their sessions again.
     () => {
       store.withRunStateTransaction(childRunId, () => {
         prepareResume?.();
@@ -9144,6 +10018,9 @@ async function restartPlainPausedNestedWorkflow(
             "AGENT_FLOW_RESUME_STATE"
           );
         }
+        if (!hasPlainResumeCursor(child)) {
+          throw new AgentFlowRunStateError("Paused child has no unambiguous continuation.", "AGENT_FLOW_RESUME_STATE");
+        }
         store.transitionRunWithEvent(childRunId, {
           status: "pending",
           allowedFrom: ["paused"],
@@ -9151,7 +10028,6 @@ async function restartPlainPausedNestedWorkflow(
         });
       });
     },
-    undefined,
     beforeSuccessfulFinalization
   );
 }
@@ -9188,7 +10064,9 @@ function codexMcpCallRegistry(
   runId: string,
   workflow: AgentFlowWorkflow,
   step: AgentFlowWorkflowStep,
-  providers: AgentFlowSessionProviderRegistry
+  providers: AgentFlowSessionProviderRegistry,
+  handoff: ReturnType<typeof pendingHandoff>,
+  stopStatus: () => AgentFlowRunStopStatus | undefined
 ): AgentFlowMcpCallRegistry {
   const server = normalizedTarget(step.server)!;
   const registry = createAgentFlowMcpCallRegistry();
@@ -9252,7 +10130,7 @@ function codexMcpCallRegistry(
         content: promptContent,
         checksum: `sha256:${createHash("sha256").update(promptContent).digest("hex")}`
       },
-      inputs: [],
+      inputs: prepareSessionEvidence(store, runId, workflow, mcpRequest.stepId, "Codex MCP", handoff).inputs,
       outputs: [...mcpRequest.outputs],
       repoRoot: store.repoRoot,
       canModifyFiles: false,
@@ -9322,7 +10200,7 @@ function codexMcpCallRegistry(
       response = await invokeAgentFlowSessionProvider(
         adapter,
         providerRequest,
-        () => activeStopStatus(store, runId),
+        stopStatus,
         () => mcpRequest.signal.aborted
           ? mcpRequest.signal.reason instanceof Error
             ? mcpRequest.signal.reason

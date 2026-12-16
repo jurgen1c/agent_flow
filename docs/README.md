@@ -1,51 +1,38 @@
-# Agent Flow Documentation
+# Agent Flow documentation
 
-Agent Flow is the independently installable workflow runtime and CLI published
-as `@jurgen1c/agent-flow`. It runs persistent, policy-aware pipelines inside a
-repository. It can use Agent Memory context through an explicit adapter, but it
-does not replace Agent Memory or depend on it.
+[Project home](../README.md) · [Examples](../examples/README.md) · [Command reference](command-reference.md)
 
-> Earlier planning called the package `@jurgen1c/agentflow-cli`, the executable
-> `agentflow`, and the integration package `@jurgen1c/agent-tools`. The current
-> names are `@jurgen1c/agent-flow`, `agent-flow`, and
-> `@jurgen1c/agentic-development`. These docs use the current names.
+## Start with a working example
 
-## Start here
+| Your goal | Follow this guide | How you'll know it worked |
+|---|---|---|
+| Run a workflow without a model | [Release note](../README.md#run-your-first-workflow) | You approve a note and see three saved artifacts. |
+| Watch the review process | [Inspector walkthrough](inspector.md) | Two reviewers finish and you can request a revision. |
+| Write your own YAML | [Quickstart](quickstart.md) | You validate a repository check and inspect the result. |
+| Have an agent design a workflow | [Authoring skills](quickstart.md#have-an-agent-author-a-workflow) | Your agent proposes a workflow for you to review. |
+| Connect a real project | [Live Dev Flow](dev-flow.md) | You can check configured destinations and review each proposed action. |
 
-1. Follow the [quickstart](quickstart.md) to install `agent-flow`, validate a
-   workflow, run it, and inspect its persisted state.
-2. Use the [command reference](command-reference.md) for exact command syntax.
-3. Read [concepts and safety](concepts-and-safety.md) before enabling file
-   writes, model sessions, approvals, recovery loops, or cleanup.
-4. Read [execution security](execution-security.md) for command policy,
-   adapter capabilities, sensitive-input redaction, and unsafe-channel defaults.
-5. Read [session provider boundaries](session-providers.md) before configuring
-   local, frontier, pass-through Codex, named Codex-profile, MCP, or custom
-   adapters.
-6. Read [packages and Memory integration](packages-and-memory.md) when a
-   repository also uses Agent Memory.
-7. Use [operations and packaging](operations-and-packaging.md) to promote a
-   workflow from draft to execution and to validate a package or release.
-8. Use the [run inspection API](run-inspection-api.md) to expose token-protected
-   local run summaries, timelines, failures, approvals, and decisions.
+These pages describe the code in this checkout. Run `agent-flow help` to see what your installed release supports. [Troubleshooting](troubleshooting.md) covers mismatched versions, paused runs, missing evidence and uncertain deliveries.
 
-## Deeper references
+## Build a workflow
 
-- [Architecture](architecture.md) defines source, dependency, persistence, and
-  publication boundaries.
-- [Execution security](execution-security.md) defines command, adapter,
-  sensitive-input, and unsafe-channel enforcement.
-- [Session provider boundaries](session-providers.md) defines typed provider
-  registration, pass-through Codex and MCP behavior, live opt-in,
-  request/response evidence, and failure behavior.
-- [Example workflows](../examples/README.md) cover pipeline, recovery, and
-  collaborative flows with offline fixtures.
-- [Workflow specifications](specifications/) define the supported workflow
-  styles and runtime behavior in detail.
-- [Release checklist](releasing.md) documents the maintainer release process.
-- [Run inspection API](run-inspection-api.md) defines the loopback, token, and
-  freshness-guard boundaries for persisted run data and guarded UI actions.
+- [Concepts and safety](concepts-and-safety.md) explains pipeline styles, authority, budgets and what belongs in Git.
+- [Inputs and context](workflow-reference.md#inputs-and-context) shows how to pass a ticket key, a JSON value or an artifact.
+- [Model setup](quickstart.md#configure-local-or-cloud-models) covers local endpoints, hosted APIs and coding CLIs. Check [provider boundaries](session-providers.md) before granting access.
+- [Reviews and approvals](workflow-reference.md#reviews-and-approvals) covers independent reviews, decisions and evidence that can go stale.
+- [Loops and parallel execution](workflow-reference.md#loops-and-parallel-execution) explains how to bound retries and share evidence.
+- [Custom providers and child workflows](workflow-reference.md#custom-providers-and-child-workflows) covers programmatic integrations, child inputs and output promotion.
 
-Documentation in this directory is versioned with the runtime. That keeps
-commands, schemas, examples, and operational guidance reviewable at the same
-commit instead of maintaining a separate, drifting wiki copy.
+## Operate a run
+
+| Task | Reference |
+|---|---|
+| Determine why a run stopped | [Diagnose a paused run](troubleshooting.md#why-did-my-run-pause) |
+| Inspect runs from another tool | [Loopback HTTP API](run-inspection-api.md) |
+| Check what a provider can access | [Execution security](execution-security.md) |
+| Review a delivery before retrying | [Reconciliation](dev-flow.md#recovery) |
+| Keep evidence or reclaim storage | [Cleanup and portable ZIPs](operations-and-packaging.md#inspect-and-retain-runs) |
+
+## Integrate and maintain
+
+[TypeScript example](../README.md#use-the-typescript-api) · [Package exports](workflow-reference.md#package-exports) · [Architecture](architecture.md) · [Agent Core and Memory](packages-and-memory.md) · [Workflow specifications](specifications/) · [Release checklist](releasing.md)
