@@ -349,6 +349,10 @@ function collectReviewCycleGraph(steps: AgentFlowWorkflowStep[]): {
   return { graph, reviewIds };
 }
 
+export function loopCanCompleteNormally(loop: AgentFlowWorkflowStep): boolean {
+  return loop.until !== undefined || loop.max_iterations !== undefined;
+}
+
 export function executionReachability(steps: AgentFlowWorkflowStep[]) {
   const { reachable, untypedFallthrough } = executionGraph(steps, collectStepLocations(steps));
   return { reachable, untypedFallthrough };
@@ -473,8 +477,7 @@ function executionGraph(steps: AgentFlowWorkflowStep[], locations: Map<string, S
       const header = locations.get(frame)!;
       const loop = header.steps[header.index]!;
       // Duration alone can only time out. Explicit body jumps were followed above.
-      if (loop.until !== undefined || loop.max_iterations !== undefined)
-        exit(frame, { id: frame, from: from ?? id });
+      if (loopCanCompleteNormally(loop)) exit(frame, { id: frame, from: from ?? id });
     }
   }
   // Keep disconnected routes available to definition-time cycle checks.

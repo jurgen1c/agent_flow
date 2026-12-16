@@ -5,7 +5,7 @@ import type {
   AgentFlowYamlMapping,
   AgentFlowYamlValue
 } from "./workflow";
-import { isReviewBoundary, reviewMembers, manualGateOutcomeTarget, stepControlRoutes, successRoutes } from "./disagreement";
+import { isReviewBoundary, loopCanCompleteNormally, reviewMembers, manualGateOutcomeTarget, stepControlRoutes, successRoutes } from "./disagreement";
 import { assertAgentFlowSuccessTargetsAreUnambiguous } from "./success_routing";
 import { normalizeRepoPattern } from "./policy_utils";
 import { defaultAgentFlowApprovalOutputPath } from "./approval";
@@ -155,8 +155,9 @@ export function buildAgentFlowWorkflowGraph(workflow: AgentFlowWorkflow): AgentF
       continue;
     }
 
-    const targets = explicitTargets(step);
     const type = nonEmptyString(step.type);
+    if (type === "loop" && !loopCanCompleteNormally(step)) continue;
+    const targets = explicitTargets(step);
     let success = stepControlRoutes(step, stepIds).canAdvance ? nextId : undefined;
     if (success) edges.push({ from: source, to: success, kind: "next" });
     if (type === "approval") {

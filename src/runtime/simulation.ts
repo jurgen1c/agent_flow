@@ -2048,6 +2048,9 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
       const worker = availableAt.length < concurrency ? availableAt.length :
         availableAt.reduce((earliest, time, index) => time < availableAt[earliest]! ? index : earliest, 0);
       state.elapsedMs = availableAt[worker] ?? startedAt;
+      // Even the earliest available worker would start after the timeout.
+      // Keep results from branches that actually started before the deadline.
+      if (state.elapsedMs >= state.loopDeadlineMs) break;
       state.handoffs = new Map(initialHandoffs);
       state.artifacts = new Set(initialArtifacts);
       state.artifactValues = new Map(initialArtifactValues);

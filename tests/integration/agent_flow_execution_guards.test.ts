@@ -4305,3 +4305,33 @@ test("a recovery handler can still route to a step named fail", () => {
   expect(sim.status).toBe("completed");
   expect(sim.visitedSteps.map(step => step.id)).toEqual(["check", "fail"]);
 });
+
+for (const concurrency of [1, 2]) test("queued simulation workers respect the loop deadline, concurrency=" + concurrency, () => {
+  const split = { id: "split", type: "parallel", strategy: "fail_fast", max_concurrency: concurrency, steps: [
+    { id: "wait", type: "loop", max_iterations: 2, every_seconds: 3, body: [{ id: "tick", type: "command", command: "true" }] },
+    { id: "publish", type: "command", command: "true", outputs: ["report.md"] }
+  ] };
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "outer", type: "loop", max_iterations: 1, max_duration_seconds: 2, body: [split] }, done
+  ])));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const sim = simulateAgentFlowWorkflow(workflow, { steps: { publish: { outputs: { "report.md": "ok" } } } });
+  expect(sim.status).toBe("timed_out");
+  expect(sim.visitedSteps.some(step => step.id === "publish")).toBe(concurrency === 2);
+  expect(sim.availableArtifacts.includes("report.md")).toBe(concurrency === 2);
+});
+
+for (const bound of [{ max_duration_seconds: 1 }, { max_duration_minutes: 1 }])
+test("graph limits duration-only exits to explicit body routes " + JSON.stringify(bound), () => {
+  const loop = { id: "poll", type: "loop", ...bound, body: [{ id: "tick", type: "command", command: "true" }] };
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([loop, done])));
+  const sources = () => buildAgentFlowWorkflowGraph(workflow).edges.filter(edge => edge.to === "done").map(edge => edge.from);
+  expect(sources()).toEqual([]);
+  workflow.steps[0]!.then = "done";
+  expect(sources()).toEqual([]);
+  workflow.steps[0]!.body = [{ ...loop.body[0]!, then: "done" }];
+  expect(sources()).toEqual(["tick"]);
+  workflow.steps[0]!.body = loop.body;
+  workflow.steps[0]!.max_iterations = 2;
+  expect(sources()).toEqual(["poll"]);
+});
