@@ -39,6 +39,8 @@ export class AgentFlowReviewError extends Error {
 }
 
 export function reviewFocus(role: unknown, focus: unknown, transform: (value: string, field: string) => string): string {
+  if (focus !== undefined && (typeof focus !== "string" || !focus.trim()))
+    throw new AgentFlowReviewError("Review focus must be a non-empty string.");
   return [role, focus].filter((value): value is string => typeof value === "string")
     .map(value => transform(value, "focus")).join(" — ");
 }

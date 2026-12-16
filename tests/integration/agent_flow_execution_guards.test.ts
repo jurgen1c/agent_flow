@@ -4262,3 +4262,46 @@ for (const mode of ["interrupted", "invalid", "rejected"]) test("reviewer guards
   expect(store.latestStepRecoveryState(id, "right")?.status).toBe("failed");
   expect(store.latestStepRecoveryState(id, "left")?.status).toBe(mode === "interrupted" ? "cancelled" : "failed");
 });
+
+for (const policy of ["fail", "pause", "continue", "ignore"]) test("loop failure policy precedes named " + policy, async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "once", type: "loop", max_iterations: 1, body: [
+      { id: "check", type: "command", command: "false", on_failure: { then: policy, allowed: true } }
+    ] }, done, { id: policy, type: "result", status: "completed" }
+  ])));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  const actual = await executeAgentFlowCommandPipeline(store, id, workflow);
+  const sim = simulateAgentFlowWorkflow(workflow, { steps: { check: { outcome: "failed" } } });
+  expect(sim.status).toBe(actual.status);
+  expect(sim.visitedSteps.map(step => step.id)).not.toContain(policy);
+});
+
+for (const field of ["serial", "branches", "steps"]) test("review focus must be a nonempty string in " + field, () => {
+  const workflow = reviewCycle("cancel");
+  const group = workflow.steps[0]!;
+  const members = group.steps as typeof workflow.steps;
+  const member = members[0]!;
+  workflow.steps = [field === "serial" ? member : { id: "reviews", type: "parallel", strategy: "fail_fast", [field]: members }, done];
+  if (field === "branches") for (const review of members) review.session = review.reviewer;
+  member.focus = "Check performance";
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  for (const invalid of ["", "  ", ["correctness", "performance"], 1, null]) {
+    member.focus = invalid;
+    expect(validateAgentFlowWorkflow(workflow).errors).toContainEqual(expect.objectContaining({
+      code: "workflow.review.focus", path: field === "serial" ? "steps[0].focus" : "steps[0]." + field + "[0].focus"
+    }));
+  }
+});
+
+test("a recovery handler can still route to a step named fail", () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "check", type: "command", command: "false", on_failure: {
+      route_to: { session: "fixer", prompt: "fix.md" }, on_remediated: { then: "fail" }, on_unresolved: { then: "pause" } } },
+    { id: "fail", type: "result", status: "completed" }
+  ], { style: "recovery_pipeline", sessions: { fixer: { provider: "fixture" } } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const sim = simulateAgentFlowWorkflow(workflow, { steps: { check: { outcome: "failed", recovery: "remediated" } } });
+  expect(sim.status).toBe("completed");
+  expect(sim.visitedSteps.map(step => step.id)).toEqual(["check", "fail"]);
+});

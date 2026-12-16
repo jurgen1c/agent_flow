@@ -224,6 +224,8 @@ export function validateAgentFlowWorkflow(
         addStepIssue(errors,context,"workflow.external.approval","approval",
           "Each top-level action needs a dedicated human approval on matching evidence and a separate receipt path.");
     }
+    if (type === "review" && step.focus !== undefined && nonEmptyString(step.focus) === undefined)
+      addStepIssue(errors, context, "workflow.review.focus", "focus", "Review focus must be a non-empty string.");
     if (type === "parallel" && step.max_concurrency !== undefined &&
         (!Number.isSafeInteger(step.max_concurrency) || Number(step.max_concurrency) < 1))
       addStepIssue(errors, context, "workflow.parallel.concurrency", "max_concurrency", "Expected a positive concurrency limit.");
@@ -4722,6 +4724,7 @@ export function executableReviewGroup(workflow: AgentFlowWorkflow, group: AgentF
   let evidence: string | undefined;
   for (const member of members) {
     if (!isRecord(member) || nonEmptyString(member.type) !== "review" || typeof member.reviewer !== "string" ||
+        (member.focus !== undefined && nonEmptyString(member.focus) === undefined) ||
         member.then || member.goto || member.on_failure || member.steps || member.body ||
         !Array.isArray(member.artifacts) || !member.artifacts.length ||
         !member.artifacts.every(isNormalizedStaticAgentFlowArtifactPath) ||

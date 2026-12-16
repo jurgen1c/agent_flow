@@ -2216,7 +2216,16 @@ function failureControl(
   }
   state.retryAttempts.delete(id);
 
-  const target = nonEmptyString(onFailure?.then) ?? nonEmptyString(onFailure?.goto);
+  // Direct failure policies are instructions, even when a step has the same
+  // name. Routed recovery handlers below resolve named destinations first.
+  const policy = nonEmptyString(onFailure?.then);
+  if (policy === "continue" || policy === "ignore") return { kind: "done" };
+  if (policy === "pause" || policy === "fail") {
+    const status = statusFromTerminal(policy);
+    state.terminalStates.push({ stepId: id, status });
+    return { kind: "terminal", status };
+  }
+  const target = policy ?? nonEmptyString(onFailure?.goto);
   if (target !== undefined) return controlForTarget(target, id, state);
 
   if (onFailure?.route_to !== undefined) {
