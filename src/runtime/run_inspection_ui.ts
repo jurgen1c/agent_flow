@@ -632,7 +632,9 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
       setConnection("Load failed", "failed");
       state.listMessage = "Could not load runs. Refresh to retry.";
       renderRunList();
-      if (railOnly || selection !== state.detailRequestId) return;
+      // The selected run loads and polls independently of the list. Keep
+      // its workspace, including pending decisions, attached during retries.
+      if (railOnly || state.selectedRunId) return;
       renderError(error, function () { void loadRuns(); });
     }
   }

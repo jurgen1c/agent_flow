@@ -2394,7 +2394,9 @@ test("inspector drafts survive availability changes only for matching evidence",
 
 test("failed inspector filters stay visible through detail refreshes until the list recovers", async () => {
   const { AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT: js } = await import("../../src/runtime/run_inspection_ui");
-  const state = { token: "token", review: true, listRequestId: 0, listQuery: "q=&review=0", runs: [{ id: "old" }] };
+  const state = { token: "token", review: true, listRequestId: 0, listQuery: "q=&review=0", runs: [{ id: "old" }],
+    selectedRunId: "old", model: { run: { id: "old" } } };
+  let workspaceErrors = 0;
   let failed = true;
   let rail = "";
   const { loadRuns, renderRunList } = vm.runInNewContext(`(function () {
@@ -2402,6 +2404,7 @@ test("failed inspector filters stay visible through detail refreshes until the l
     return { loadRuns, renderRunList };
   })()`, {
     state, document: {}, URLSearchParams, setConnection() {}, renderRailState(message: string) { rail = message; },
+    renderError() { workspaceErrors++; },
     elements: { tokenPanel: { hidden: true }, filter: { value: "" }, runList: {
       scrollTop: 0, contains() { return false; }, replaceChildren() { rail = ""; }, append() { rail = "run card"; }
     } },
@@ -2415,6 +2418,9 @@ test("failed inspector filters stay visible through detail refreshes until the l
   expect(rail).toContain("Could not load runs");
   renderRunList();
   expect(rail).toContain("Could not load runs");
+  await loadRuns(state.selectedRunId);
+  expect(rail).toContain("Could not load runs");
+  expect(workspaceErrors).toBe(0);
   failed = false;
   await loadRuns(null, true);
   expect(rail).toBe("No pending reviews.");
