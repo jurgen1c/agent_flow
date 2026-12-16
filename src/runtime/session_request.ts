@@ -882,6 +882,7 @@ async function prepareSessionStep(
     : kind === "disagreement" ? [options.disagreementOutput]
       : kind === "approval" ? [typeof step.output === "string" ? step.output : defaultAgentFlowApprovalOutputPath(stepId)] : step.outputs;
   const outputPaths = normalizedArtifactPaths(rawOutputs, `${label} ${stepId} outputs`);
+  let promptPath: string | undefined;
   try {
     if (priorExternalSessionId !== undefined) {
       assertAgentFlowAdapterStringSafe(workflow, "Session adapter external session ID", priorExternalSessionId);
@@ -889,7 +890,12 @@ async function prepareSessionStep(
     for (const outputPath of outputPaths) {
       assertAgentFlowAdapterStringSafe(workflow, "Session adapter output path", outputPath);
     }
+    if (kind === "session_request") {
+      promptPath = requiredName(step.prompt, `Session request ${stepId} prompt`);
+      preflightAgentFlowTextInputPath(workflow, `${label} ${stepId} prompt`, promptPath);
+    }
   } catch (error) {
+    if (error instanceof AgentFlowSessionRequestError) throw sanitizedSessionRequestError(error);
     if (error instanceof AgentFlowSensitiveInputError) {
       throw new AgentFlowSessionRequestError(errorMessage(error), error.code, { cause: sanitizedErrorCause(error) });
     }
@@ -995,16 +1001,8 @@ async function prepareSessionStep(
         "AGENT_FLOW_SESSION_PROMPT_PATH"
       );
     };
-    const sourcePrompt = kind === "session_request"
-      ? (() => {
-        const promptPath = requiredName(step.prompt, `Session request ${stepId} prompt`);
-        preflightAgentFlowTextInputPath(
-          workflow,
-          `${label} ${stepId} prompt`,
-          promptPath
-        );
-        return readAgentFlowSessionPrompt(store.repoRoot, promptPath);
-      })()
+    const sourcePrompt = promptPath !== undefined
+      ? readAgentFlowSessionPrompt(store.repoRoot, promptPath)
       : createGeneratedPrompt((value) => value);
     sourcePromptChecksum = sourcePrompt.checksum;
     if (kind === "session_request") {

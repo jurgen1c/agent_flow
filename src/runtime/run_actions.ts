@@ -417,17 +417,10 @@ export function resolveActionProviders(
     return restoreActionProviders(store, run, runtime);
   } catch (error) {
     if (error instanceof AgentFlowRunStateError || error instanceof AgentFlowRunActionError) throw error;
-    // Configuration parsers and integration preflight can include installer
-    // paths or raw configuration in their errors. Keep those out of the API.
-    throw actionRuntimeConflict();
+    throw new AgentFlowRunActionError(
+      error instanceof Error ? error.message : "Cannot restore providers.", "AGENT_FLOW_ACTION_RUNTIME", 409
+    );
   }
-}
-
-function actionRuntimeConflict(): AgentFlowRunActionError {
-  return new AgentFlowRunActionError(
-    "Restore the provider configuration, fixture and required integrations before retrying this action.",
-    "AGENT_FLOW_ACTION_RUNTIME", 409
-  );
 }
 
 function restoreActionProviders(
@@ -445,7 +438,7 @@ function restoreActionProviders(
   if (!providers) {
     const resolved = resolveResumeRuntime(run, { cwd: store.repoRoot, ...runtime.config }, store, runtime.mcpCalls);
     if ("exitCode" in resolved) {
-      throw actionRuntimeConflict();
+      throw new AgentFlowRunActionError(resolved.stderr ?? "Cannot restore providers.", "AGENT_FLOW_ACTION_RUNTIME", 409);
     }
     providers = resolved.providers;
   }

@@ -36,6 +36,7 @@ export const DEFAULT_AGENT_FLOW_RUN_INSPECTION_API_PORT = 4318;
 export const AGENT_FLOW_RUN_INSPECTION_TOKEN_HEADER = "x-agent-flow-token";
 export const AGENT_FLOW_RUN_INSPECTION_RUN_ID_HEADER = "x-agent-flow-run-id";
 export const MAX_AGENT_FLOW_RUN_ACTION_BODY_BYTES = 64 * 1024;
+const ACTION_RUNTIME_WARNING = "Restore the provider configuration, fixture and required integrations before retrying this action.";
 const AGENT_FLOW_ACTION_CONFLICT_CODES = new Set([
   "AGENT_FLOW_APPROVAL_INVALID",
   "AGENT_FLOW_APPROVAL_STALE",
@@ -165,7 +166,7 @@ async function handleInspectionRequest(
             try {
               resolveActionProviders(store, store.getRun(runId)!, context.actionRuntime ?? {});
             } catch {
-              const reason = "Could not restore the provider configuration or fixture. Check the CLI configuration before continuing.";
+              const reason = ACTION_RUNTIME_WARNING;
               snapshot.warnings.push({ code: "action.runtime", message: reason, severity: "danger" });
               for (const action of snapshot.actions) {
                 if (action.action !== "cancel") Object.assign(action, { enabled: false, reason });
@@ -325,7 +326,9 @@ async function handleInspectionRequest(
       return;
     }
     if (error instanceof AgentFlowRunActionError) {
-      sendJson(response, error.status, { error: error.message, code: error.code });
+      // Local provider diagnostics may include installer paths or raw config.
+      const message = error.code === "AGENT_FLOW_ACTION_RUNTIME" ? ACTION_RUNTIME_WARNING : error.message;
+      sendJson(response, error.status, { error: message, code: error.code });
       return;
     }
     if (error instanceof AgentFlowRunStateError && error.code === "AGENT_FLOW_RUN_NOT_FOUND") {
