@@ -3936,10 +3936,15 @@ export function hasPlainResumeCursor(run: AgentFlowRunRecord): boolean {
     const attempts = mapping(routing.attempts);
     return !!visits && !!attempts && !Object.keys(visits).length && !Object.keys(attempts).length;
   }
+  return pausedRouteStepId(run) !== undefined;
+}
+
+export function pausedRouteStepId(run: AgentFlowRunRecord): string | undefined {
   const output = mapping(run.output);
   const route = mapping(output?.continuation) ?? mapping(output?.terminalRoute);
-  return route?.status === "paused" && normalizedTarget(route.stepId) !== undefined
-    && Array.isArray(output?.completedSteps) && output.completedSteps.at(-1) === route.stepId;
+  if (route?.status !== "paused" || !Array.isArray(output?.completedSteps)
+      || output.completedSteps.at(-1) !== route.stepId) return undefined;
+  return normalizedTarget(route.stepId);
 }
 
 function persistedExecutionRouting(

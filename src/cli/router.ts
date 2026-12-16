@@ -6,12 +6,11 @@ import {
   missingDirectMcp,
   persistedProviderOverrides,
   readRunFixture,
-  fixtureSessionSteps,
+  inheritedFixturePath,
+  resolveFixtureAdapter,
   collectRequiredWorkflowProviders,
-  duplicateFixtureSessionStep,
   collectWorkflowSteps,
-  reachableWorkflowRegistry,
-  providerForSessionRequestStep
+  reachableWorkflowRegistry
 } from "../runtime/resume_runtime";
 import fs from "node:fs";
 import path from "node:path";
@@ -28,7 +27,6 @@ import {
   applyAgentFlowRetention,
   createAgentFlowLifecycleRun,
   createAgentFlowNotificationRegistry,
-  createAgentFlowFixtureSessionProvider,
   createAgentFlowConfiguredProviderRegistry,
   executeAgentFlowCommandPipeline,
   defaultAgentFlowArchivePath,
@@ -522,7 +520,9 @@ async function runLifecycleCommand(
         };
       }
       const workflowSnapshot = serializeAgentFlowWorkflowRegistry(workflows);
-      const fixture = runArgs.fixturePath === undefined ? null : readRunFixture(runArgs.fixturePath, options.cwd);
+      const fixturePath = runArgs.fixturePath ?? (existingRun && hasInterruptedExecution(existingRun)
+        ? inheritedFixturePath(existingRun, store) : undefined);
+      const fixture = fixturePath === undefined ? null : readRunFixture(fixturePath, options.cwd);
       if (fixture !== null && "exitCode" in fixture) return fixture;
       const inputFile = runArgs.inputFilePath === undefined
         ? { ok: true as const, inputs: {} }
@@ -531,7 +531,7 @@ async function runLifecycleCommand(
       const explicitInputs = parseRunInputs(runArgs.inputValues);
       if (!explicitInputs.ok) return explicitInputs.result;
       const providedInputs = {
-        ...(fixture === null ? {} : fixture.inputs),
+        ...(fixture === null || runArgs.fixturePath === undefined ? {} : fixture.inputs),
         ...inputFile.inputs,
         ...explicitInputs.inputs
       };
@@ -565,7 +565,6 @@ async function runLifecycleCommand(
       const inputs = existingRun?.inputs ?? providedInputs;
       const inputError = validateRunInputs(workflowResult!.workflow, inputs);
       if (inputError !== undefined) return { exitCode: 2, stderr: inputError };
-      const sessionRequestSteps = fixtureSessionSteps(workflows, registeredWorkflows);
       const live = existingRun ? existingRun.context.livePin !== undefined : runArgs.live;
       // Guarded preflight checks every declared session, including review subjects.
       const requiredProviders = registeredWorkflows.flatMap((registeredWorkflow) => live
@@ -629,25 +628,8 @@ async function runLifecycleCommand(
             : `CLI fixture mode supports only provider "fixture" unless other providers are configured; unsupported providers: ${missingProviders.join(", ")}.`
         };
       }
-      if (fixture !== null) {
-        const duplicateFixtureStep = duplicateFixtureSessionStep(sessionRequestSteps);
-        if (duplicateFixtureStep !== undefined) {
-          return {
-            exitCode: 2,
-            stderr: `Run fixture step ID ${JSON.stringify(duplicateFixtureStep.stepId)} is used by multiple reachable workflows (${duplicateFixtureStep.workflows.join(", ")}); fixture-backed session step IDs must be unique across the reachable workflow registry.`
-          };
-        }
-        const unsupportedOutputStep = sessionRequestSteps.find(({ workflow, step }) =>
-          fixture.arrayOutputSteps.has(String(step.id ?? "").trim())
-          && providerForSessionRequestStep(workflow, step) === "fixture"
-        );
-        if (unsupportedOutputStep !== undefined) {
-          return {
-            exitCode: 2,
-            stderr: `Run fixture step ${String(unsupportedOutputStep.step.id).trim()}.outputs must be an object with materializable output values; array-form outputs are simulation-only.`
-          };
-        }
-      }
+      const resolved = resolveFixtureAdapter(store, runArgs.runId, fixture, workflows, registeredWorkflows, options.cwd);
+      if ("exitCode" in resolved) return resolved;
       const serializedBindings = serializeAgentFlowProviderBindings(
         [...new Map(registeredWorkflows.flatMap((registeredWorkflow) =>
           providerBindingsForWorkflow(registeredWorkflow, catalog).map((binding) => [binding.alias, binding] as const)
@@ -677,11 +659,7 @@ async function runLifecycleCommand(
         context: initialContext,
         allowInterruptedRecovery: true
       });
-      if (fixture !== null) providers.register("fixture", createAgentFlowFixtureSessionProvider(
-        fixture.responses,
-        fixture.outcomes,
-        fixture.disagreements, store
-      ));
+      if (resolved.adapter) providers.register("fixture", resolved.adapter);
       const terminalNotifications: string[] = [];
       const notifications = createAgentFlowNotificationRegistry({
         terminal: (notification) => {
@@ -698,15 +676,15 @@ async function runLifecycleCommand(
         notifications,
         workflows,
         fixture === null ? undefined : () => {
-          if (usesFixtureProvider) {
+          if (usesFixtureProvider && runArgs.fixturePath !== undefined) {
             store!.updateRun(result.run.id, {
               context: {
                 ...store!.getRun(result.run.id)!.context,
-                cliFixturePath: path.resolve(options.cwd ?? process.cwd(), runArgs.fixturePath!)
+                cliFixturePath: path.resolve(options.cwd ?? process.cwd(), runArgs.fixturePath)
               }
             });
           }
-          if (result.run.status !== "pending") return;
+          if (result.run.status !== "pending" || hasInterruptedExecution(result.run)) return;
           for (const [index, [artifactPath, value]] of Object.entries(fixture.artifacts)
             .sort(([left], [right]) => left.localeCompare(right)).entries()) {
             store!.writeArtifact({

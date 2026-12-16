@@ -7,7 +7,7 @@ import path from "node:path";
 import { AgentFlowRunStateError, normalizeAgentFlowArtifactPath, type AgentFlowRunRecord, type AgentFlowRunStateStore, type AgentFlowRunStateValue } from "./run_state";
 import { parseAgentFlowSimulationFixture } from "./simulation";
 import type { AgentFlowWorkflow, AgentFlowWorkflowStep } from "./workflow";
-import { createAgentFlowFixtureSessionProvider, type AgentFlowSessionProviderResponse } from "./session_request";
+import { createAgentFlowFixtureSessionProvider, type AgentFlowSessionProviderAdapter, type AgentFlowSessionProviderResponse } from "./session_request";
 import { createAgentFlowConfiguredProviderRegistry } from "./provider_drivers";
 import { loadAgentFlowProviderCatalog } from "./provider_config";
 import { createAgentFlowWorkflowRegistry, createAgentFlowWorkflowRegistryFromSnapshot, type AgentFlowWorkflowRegistry } from "./recovery";
@@ -25,7 +25,7 @@ export interface ResumeOptions {
 
 // Keep one source of truth for a CLI fixture. A later explicit override
 // belongs to that run and its descendants, including existing paused children.
-function inheritedFixturePath(run: AgentFlowRunRecord, store: AgentFlowRunStateStore): string | undefined {
+export function inheritedFixturePath(run: AgentFlowRunRecord, store: AgentFlowRunStateStore): string | undefined {
   const visited = new Set<string>();
   let current: AgentFlowRunRecord | null = run;
   while (current && !visited.has(current.id)) {
@@ -78,66 +78,8 @@ export function resolveResumeRuntime(
       stderr: `Stock Agent Flow CLI cannot execute direct MCP step ${String(directMcp.step.id)} in workflow ${directMcp.workflow.name}; use via: codex with a named Codex session or run through a host that registers MCP adapters.`
     };
   }
-  const fixtures = new Map<string, Exclude<ReturnType<typeof readRunFixture>, ResolutionError>>();
-  if (fixture !== null) {
-    fixtures.set(runId, fixture);
-    const childArrays = new Map<string, Set<string>>();
-    // A child can be resumed directly with a different fixture and pause
-    // again. Validate those overrides before consuming a parent decision.
-    let current = run;
-    const visited = new Set<string>();
-    while (!visited.has(current.id)) {
-      visited.add(current.id);
-      const waiting = current.context.waiting;
-      let childId: string | undefined;
-      if (waiting && typeof waiting === "object" && !Array.isArray(waiting) &&
-          waiting.kind === "workflow" && typeof waiting.childRunId === "string") {
-        childId = waiting.childRunId;
-      } else if (waiting === undefined && current.currentStepId) {
-        // A pause during a child call can precede creation of the parent wait.
-        const definition = current.context.workflow as unknown as AgentFlowWorkflow;
-        const cursor = collectWorkflowSteps(definition.steps).find(step =>
-          String(step.id).trim() === current.currentStepId && String(step.type).trim() === "workflow");
-        if (cursor) childId = interruptedWorkflowChild(store, current.id, current.currentStepId)?.childRunId;
-      }
-      if (!childId) break;
-      const child = store.getRun(childId);
-      if (!child || child.parentRunId !== current.id ||
-          (child.status !== "paused" && !hasInterruptedExecution(child))) break;
-      current = child;
-      if (typeof child.context.cliFixturePath !== "string") continue;
-      const override = readRunFixture(child.context.cliFixturePath, options.cwd);
-      if ("exitCode" in override) return override;
-      fixtures.set(child.id, override);
-      if (override.arrayOutputSteps.size) {
-        const entry = String(child.context.workflowRegistryName ?? child.workflowName);
-        for (const name of reachableWorkflowRegistry(workflows, entry).names()) {
-          const steps = childArrays.get(name) ?? new Set<string>();
-          for (const stepId of override.arrayOutputSteps) steps.add(stepId);
-          childArrays.set(name, steps);
-        }
-      }
-    }
-    const sessionRequestSteps = fixtureSessionSteps(workflows, registeredWorkflows);
-    const duplicateFixtureStep = duplicateFixtureSessionStep(sessionRequestSteps);
-    if (duplicateFixtureStep !== undefined) {
-      return {
-        exitCode: 2,
-        stderr: `Run fixture step ID ${JSON.stringify(duplicateFixtureStep.stepId)} is used by multiple reachable workflows (${duplicateFixtureStep.workflows.join(", ")}); fixture-backed session step IDs must be unique across the reachable workflow registry.`
-      };
-    }
-    const unsupportedOutputStep = sessionRequestSteps.find(({ registryName, workflow: registeredWorkflow, step }) => {
-      const id = String(step.id ?? "").trim();
-      return (fixture.arrayOutputSteps.has(id) || childArrays.get(registryName)?.has(id))
-        && providerForSessionRequestStep(registeredWorkflow, step) === "fixture";
-    });
-    if (unsupportedOutputStep !== undefined) {
-      return {
-        exitCode: 2,
-        stderr: `Run fixture step ${String(unsupportedOutputStep.step.id).trim()}.outputs must be an object with materializable output values; array-form outputs are simulation-only.`
-      };
-    }
-  }
+  const resolved = resolveFixtureAdapter(store, runId, fixture, workflows, registeredWorkflows, options.cwd);
+  if ("exitCode" in resolved) return resolved;
   const usesFixtureProvider = registeredWorkflows.some((registeredWorkflow) =>
     collectRequiredWorkflowProviders(registeredWorkflow).includes("fixture")
   );
@@ -152,24 +94,94 @@ export function resolveResumeRuntime(
     aliases: pinnedOverrides.map((override) => override.slice(0, override.indexOf("=")))
   });
   const providers = createAgentFlowConfiguredProviderRegistry(catalog, { env: options.env });
-  if (fixture !== null) {
-    const adapters = new Map(Array.from(fixtures, ([id, source]) => [id, createAgentFlowFixtureSessionProvider(
-      source.responses, source.outcomes, source.disagreements, store
-    )]));
-    providers.register("fixture", request => {
-      // Descendants started during this continuation inherit the nearest override.
-      let id: string | null | undefined = request.runId;
-      const visited = new Set<string>();
-      while (id && !visited.has(id)) {
-        const adapter = adapters.get(id);
-        if (adapter) return adapter(request);
-        visited.add(id);
-        id = store.getRun(id)?.parentRunId;
-      }
-      throw new Error("Cannot resolve fixture for run " + request.runId);
-    });
-  }
+  if (resolved.adapter) providers.register("fixture", resolved.adapter);
   return { providers, workflows, persistedWorkflow, usesFixtureProvider };
+}
+
+export function resolveFixtureAdapter(
+  store: AgentFlowRunStateStore,
+  runId: string,
+  fixture: Exclude<ReturnType<typeof readRunFixture>, ResolutionError> | null,
+  workflows: AgentFlowWorkflowRegistry,
+  registeredWorkflows: AgentFlowWorkflow[],
+  cwd?: string
+): { adapter?: AgentFlowSessionProviderAdapter } | ResolutionError {
+  if (fixture === null) return {};
+  const fixtures = new Map<string, Exclude<ReturnType<typeof readRunFixture>, ResolutionError>>();
+  fixtures.set(runId, fixture);
+  const childArrays = new Map<string, Set<string>>();
+  // A child can be resumed directly with a different fixture and pause
+  // again. Validate those overrides before consuming a parent decision.
+  let current = store.getRun(runId);
+  const visited = new Set<string>();
+  while (current && !visited.has(current.id)) {
+    visited.add(current.id);
+    const waiting = current.context.waiting;
+    let childId: string | undefined;
+    if (waiting && typeof waiting === "object" && !Array.isArray(waiting) &&
+        waiting.kind === "workflow" && typeof waiting.childRunId === "string") {
+      childId = waiting.childRunId;
+    } else if (waiting === undefined && current.currentStepId) {
+      // A pause during a child call can precede creation of the parent wait.
+      const definition = current.context.workflow as unknown as AgentFlowWorkflow;
+      const stepId = current.currentStepId;
+      const cursor = collectWorkflowSteps(definition.steps).find(step =>
+        String(step.id).trim() === stepId && String(step.type).trim() === "workflow");
+      if (cursor) childId = interruptedWorkflowChild(store, current.id, current.currentStepId)?.childRunId;
+    }
+    if (!childId) break;
+    const child = store.getRun(childId);
+    if (!child || child.parentRunId !== current.id ||
+        (child.status !== "paused" && !hasInterruptedExecution(child))) break;
+    current = child;
+    if (typeof child.context.cliFixturePath !== "string") continue;
+    const override = readRunFixture(child.context.cliFixturePath, cwd);
+    if ("exitCode" in override) return override;
+    fixtures.set(child.id, override);
+    if (override.arrayOutputSteps.size) {
+      const entry = String(child.context.workflowRegistryName ?? child.workflowName);
+      for (const name of reachableWorkflowRegistry(workflows, entry).names()) {
+        const steps = childArrays.get(name) ?? new Set<string>();
+        for (const stepId of override.arrayOutputSteps) steps.add(stepId);
+        childArrays.set(name, steps);
+      }
+    }
+  }
+  const sessionRequestSteps = fixtureSessionSteps(workflows, registeredWorkflows);
+  const duplicateFixtureStep = duplicateFixtureSessionStep(sessionRequestSteps);
+  if (duplicateFixtureStep !== undefined) {
+    return {
+      exitCode: 2,
+      stderr: `Run fixture step ID ${JSON.stringify(duplicateFixtureStep.stepId)} is used by multiple reachable workflows (${duplicateFixtureStep.workflows.join(", ")}); fixture-backed session step IDs must be unique across the reachable workflow registry.`
+    };
+  }
+  const unsupportedOutputStep = sessionRequestSteps.find(({ registryName, workflow: registeredWorkflow, step }) => {
+    const id = String(step.id ?? "").trim();
+    return (fixture.arrayOutputSteps.has(id) || childArrays.get(registryName)?.has(id))
+      && providerForSessionRequestStep(registeredWorkflow, step) === "fixture";
+  });
+  if (unsupportedOutputStep !== undefined) {
+    return {
+      exitCode: 2,
+      stderr: `Run fixture step ${String(unsupportedOutputStep.step.id).trim()}.outputs must be an object with materializable output values; array-form outputs are simulation-only.`
+    };
+  }
+  const adapters = new Map(Array.from(fixtures, ([id, source]) => [id, createAgentFlowFixtureSessionProvider(
+    source.responses, source.outcomes, source.disagreements, store
+  )]));
+  const adapter: AgentFlowSessionProviderAdapter = request => {
+    // Descendants started during this continuation inherit the nearest override.
+    let id: string | null | undefined = request.runId;
+    const visited = new Set<string>();
+    while (id && !visited.has(id)) {
+      const adapter = adapters.get(id);
+      if (adapter) return adapter(request);
+      visited.add(id);
+      id = store.getRun(id)?.parentRunId;
+    }
+    throw new Error("Cannot resolve fixture for run " + request.runId);
+  };
+  return { adapter };
 }
 
 export function persistedProviderOverrides(

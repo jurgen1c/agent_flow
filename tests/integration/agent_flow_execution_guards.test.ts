@@ -4096,7 +4096,7 @@ for (const phase of ["receipt", "finalization"]) test("receipt recovery after a 
   expect(fs.readFileSync(file("trace"), "utf8")).toBe(phase === "receipt" ? "execute\nreconcile\n" : "execute\n");
 });
 
-for (const interrupted of [false, true, "running", "paused"]) test("parent restores the child fixture override, interrupted=" + interrupted, async () => {
+for (const interrupted of [false, true, "running", "paused", "run", "inherited"]) test("parent restores the child fixture override, interrupted=" + interrupted, async () => {
   const writeStep = (id: string, output: string) => ({ id, type: "session_request", session: "writer",
     prompt: "prompt.md", inputs: [], context: { task: "write" }, outputs: [output] });
   const sessions = { writer: { provider: "fixture" } };
@@ -4122,7 +4122,7 @@ for (const interrupted of [false, true, "running", "paused"]) test("parent resto
     store.updateRun(id, { context, currentStepId: "call" });
     store.upsertStep({ runId: id, stepId: "call", attempt: 1, status: "paused", output: { childRunId: childId } });
     expect(store.getRun(childId)?.context.waiting).toBeUndefined();
-    if (interrupted === "running" || interrupted === "paused") {
+    if (interrupted === "running" || interrupted === "paused" || interrupted === "run" || interrupted === "inherited") {
       store.acquireRunLock(childId, "run", { ttlMs: 60_000 });
       store.transitionRunWithEvent(childId, { status: "running", allowedFrom: ["paused"], event: { type: "run.resume" } });
       store.updateRun(childId, { currentStepId: "draft" });
@@ -4135,8 +4135,18 @@ for (const interrupted of [false, true, "running", "paused"]) test("parent resto
       store = await openAgentFlowRunState({ cwd });
     }
   }
-  const action = interrupted ? "resume" : "approve";
-  expect((await executeAgentFlowRunAction(store, id, { action, guard: snapshot().guard })).status).toBe("completed");
+  if (interrupted === "run" || interrupted === "inherited") {
+    write("parent.yml", parent);
+    store.acquireRunLock(id, "run", { ttlMs: 60_000 });
+    store.transitionRunWithEvent(id, { status: "running", allowedFrom: ["paused"], event: { type: "run.resume" } });
+    store.close();
+    store = await openAgentFlowRunState({ cwd });
+    const result = await cli("run", "parent.yml", "--id", id, ...(interrupted === "run" ? ["--fixture", "parent.json"] : []));
+    expect(result.code, result.output).toBe(0);
+  } else {
+    const action = interrupted ? "resume" : "approve";
+    expect((await executeAgentFlowRunAction(store, id, { action, guard: snapshot().guard })).status).toBe("completed");
+  }
   expect(store.readArtifact(id, "x.md").content.toString().trim()).toBe("child");
   expect(store.readArtifact(id, "y.md").content.toString().trim()).toBe("parent");
 });
@@ -5345,4 +5355,23 @@ for (const branch of ["chain", "fork", "root", "watched", "unrelated"]) test("in
   }
   expect(store.getRun(id)?.status).toBe("completed");
   expect(snapshot().staleApprovals).toEqual([]);
+});
+
+test("plain resume reaches a replacement approval after a loop overwrites evidence", async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "loop", type: "loop", max_iterations: 2, body: [
+      { id: "write", type: "command", command: "echo draft >> draft.md", outputs: ["draft.md"], overwrite: true, then: "pause" },
+      { id: "confirm", type: "approval", reviewer: "human", artifacts: ["draft.md"] }
+    ] }, done
+  ])));
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  await executeAgentFlowCommandPipeline(store, id, workflow);
+  for (const iteration of [1, 2]) {
+    expect(snapshot().staleApprovals).toHaveLength(iteration - 1);
+    const result = await cli("resume", id);
+    expect(result.code, result.output).toBe(3);
+    expect(snapshot().waiting?.stepId).toBe("confirm");
+    await executeAgentFlowRunAction(store, id, { action: "approve", guard: snapshot().guard });
+  }
+  expect(store.getRun(id)?.status).toBe("completed");
 });

@@ -1,6 +1,6 @@
 import { findWorkflowStep } from "./step_traversal";
 import { normalizedTarget } from "./success_routing";
-import { manualGateOutcomeTarget } from "./disagreement";
+import { executionReachability, manualGateOutcomeTarget, reachableFrom } from "./disagreement";
 import { approvalAttempt, compareApprovalRecency } from "./approval_state";
 import { missingDirectMcp, collectRequiredWorkflowProviders, resolveResumeRuntime, type ResumeOptions } from "./resume_runtime";
 import crypto from "node:crypto";
@@ -11,6 +11,7 @@ import {
   executeAgentFlowCommandPipeline,
   hasInterruptedExecution,
   hasPlainResumeCursor,
+  pausedRouteStepId,
   preflightExecutionBindings,
   reachableProviderBindingWorkflows,
   resumeAgentFlowCommandPipeline,
@@ -370,9 +371,22 @@ export function buildAgentFlowRunActionSnapshot(
   });
   // Renewing one decision does not retire the others. Keep their warnings
   // and all completion, promotion and privileged operation checks in force.
-  const renewing = interactionKind === "approval" && activeApproval?.status === "requested"
-    && staleApprovals.length > 0 && staleApprovals.length === staleInWaitingRun.length
-    && approvalEvidenceValid && renewingSharedEvidence(store, approvals, activeApproval, staleInWaitingRun);
+  const localInvalidations = approvalEvidenceValid && staleApprovals.length > 0
+    && staleApprovals.length === staleInWaitingRun.length && staleInWaitingRun.every(item => !item.detected);
+  const renewing = localInvalidations && interactionKind === "approval" && activeApproval?.status === "requested"
+    && renewingSharedEvidence(store, approvals, activeApproval, staleInWaitingRun);
+  // An authored pause may separate a rewrite from its replacement gate.
+  // Resume only advances the cursor. It never clears the invalidations.
+  let canReachRenewal = false;
+  if (localInvalidations && workflowValid && run.status === "paused"
+      && (waiting === null || waiting.childStatus === "paused")) {
+    const cursor = waitingRun.currentStepId ?? pausedRouteStepId(waitingRun);
+    const definition = persistedWorkflow(waitingRun);
+    if (cursor && Array.isArray(definition?.steps)) {
+      const reachable = reachableFrom(cursor, executionReachability(definition.steps).graph);
+      canReachRenewal = staleInWaitingRun.every(item => item.stepId !== null && reachable.has(item.stepId));
+    }
+  }
   const actions = actionAvailability(
     run,
     waitingRun,
@@ -381,7 +395,8 @@ export function buildAgentFlowRunActionSnapshot(
     staleApprovals.length > 0,
     activeApprovalBlockReason,
     refreshable,
-    renewing
+    renewing,
+    canReachRenewal
   );
   if (run.parentRunId && run.status === "paused") {
     try {
@@ -843,7 +858,8 @@ function actionAvailability(
   hasStaleApprovals: boolean,
   activeApprovalBlockReason: string | null,
   refreshable: boolean,
-  renewing: boolean
+  renewing: boolean,
+  canReachRenewal: boolean
 ): AgentFlowRunActionAvailability[] {
   const unavailable = actionStateValid ? null : "The persisted workflow, waiting state, and approval evidence must be valid before actions can run.";
   const outcomeReason = hasStaleApprovals
@@ -864,7 +880,7 @@ function actionAvailability(
   const pausedChildBlocked = waiting?.kind === "workflow" && waiting.childStatus === "paused"
     && !hasPlainResumeCursor(waitingRun);
   const canContinueWorkflow = waiting?.kind === "workflow" && waiting.childStatus !== undefined && !pausedChildBlocked;
-  const staleApprovalBlocksResume = hasStaleApprovals
+  const staleApprovalBlocksResume = hasStaleApprovals && !canReachRenewal
     && (!canContinueWorkflow || (waiting.childStatus !== "failed" && waiting.childStatus !== "cancelled"));
   const hasCursor = hasPlainResumeCursor(run);
   const canResume = (hasCursor || canContinueWorkflow) && actionStateValid && !staleApprovalBlocksResume && run.status === "paused"
@@ -902,7 +918,7 @@ function actionAvailability(
     action("resume", canContinueWorkflow
       ? waiting?.childStatus === "paused" ? "Resume child"
         : waiting.childStatus === "running" || waiting.childStatus === "pending" ? "Recover child" : "Settle child"
-      : "Resume", canResume, unavailable ?? (waiting === null
+      : "Resume", canResume, unavailable ?? (staleApprovalBlocksResume ? outcomeReason! : waiting === null
       ? "Only a paused run can resume."
       : pausedChildBlocked ? "The paused child has no unambiguous continuation."
       : canContinueWorkflow
