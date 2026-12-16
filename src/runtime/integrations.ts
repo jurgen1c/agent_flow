@@ -79,7 +79,13 @@ function decimalValue(token: string): string {
   return (token.startsWith("-") ? "-" : "") + significant + "e" + power;
 }
 
-function checkJiraFieldTokens(source: string): void {
+export function parseIntegrationJson(source: string) {
+  const result = JSON.parse(source);
+  checkIntegrationTokens(source);
+  return result;
+}
+
+function checkIntegrationTokens(source: string): void {
   // JSON.parse has already checked the grammar. Inspect the original keys
   // and numbers before duplicate keys and rounded values can be hidden.
   const objects: Set<string>[] = [];
@@ -89,12 +95,12 @@ function checkJiraFieldTokens(source: string): void {
     else if (colon) {
       const key = JSON.parse(string);
       const keys = objects.at(-1)!;
-      if (keys.has(key)) throw new Error("Jira fields cannot contain duplicate keys.");
+      if (keys.has(key)) throw new Error("Integration JSON cannot contain duplicate keys.");
       keys.add(key);
     } else if (!string) {
       const value = Number(token);
       if (!Number.isFinite(value) || decimalValue(token) !== decimalValue(String(value)))
-        throw new Error("Jira field number would change during serialization.");
+        throw new Error("Integration JSON number would change during serialization.");
     }
   }
 }
@@ -125,7 +131,7 @@ export function validateDeliverySettings(target: Target): void {
     let fields: unknown;
     try { fields = JSON.parse(settings.fields); } catch { throw new Error("Invalid Jira fields JSON."); }
     if (!record(fields)) throw new Error("Jira fields must be a JSON object.");
-    checkJiraFieldTokens(settings.fields);
+    checkIntegrationTokens(settings.fields);
     if (["project", "issuetype", "summary", "description"].some(key => Object.hasOwn(fields, key)))
       throw new Error("Jira fields cannot override project, issuetype, summary or description.");
     if (!isSafeIntegrationJson(fields, settings.fields)) throw new Error("Sensitive Jira fields are not allowed.");
@@ -309,7 +315,7 @@ export function isolatedAdapter(target: Target, config: AgentFlowConfiguredTarge
       "/",
       request.signal
     );
-    const response = JSON.parse(raw);
+    const response = parseIntegrationJson(raw);
     if (request.kind === "recovery" && record(response) && Object.hasOwn(response, "recovery_status")) {
       const status = response.recovery_status;
       const metadata = response.metadata ?? {};

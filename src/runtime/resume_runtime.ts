@@ -8,7 +8,7 @@ import { createAgentFlowFixtureSessionProvider, type AgentFlowSessionProviderRes
 import { createAgentFlowConfiguredProviderRegistry } from "./provider_drivers";
 import { loadAgentFlowProviderCatalog } from "./provider_config";
 import { createAgentFlowWorkflowRegistry, createAgentFlowWorkflowRegistryFromSnapshot, type AgentFlowWorkflowRegistry } from "./recovery";
-import { executionReachability, disagreementReview, isReviewBoundary, workflowReviewCycleStepIds, parseAgentFlowDisagreementPolicy, type AgentFlowDisagreementDecision } from "./disagreement";
+import { executionReachability, reviewMembers, disagreementReview, isReviewBoundary, workflowReviewCycleStepIds, parseAgentFlowDisagreementPolicy, type AgentFlowDisagreementDecision } from "./disagreement";
 
 interface ResolutionError { exitCode: number; stderr?: string }
 
@@ -264,34 +264,31 @@ export function readRunFixture(
   };
 }
 
-export function collectSessionRequestSteps(
-  steps: AgentFlowWorkflowStep[]
-): AgentFlowWorkflowStep[] {
-  const requests: AgentFlowWorkflowStep[] = [];
-  const visit = (step: AgentFlowWorkflowStep): void => {
-    if (typeof step.type === "string" && (
-      ["challenge", "consult", "review", "session_request"].includes(step.type.trim())
-      || (step.type.trim() === "parallel" && isReviewBoundary(step))
-      || (step.type.trim() === "approval" && String(step.reviewer ?? "").trim() !== "human")
-    )) requests.push(step);
-    for (const field of ["body", "steps", "branches"] as const) {
-      const nested = step[field];
-      if (!Array.isArray(nested)) continue;
-      for (const entry of nested) {
-        if (entry !== null && typeof entry === "object" && !Array.isArray(entry)) {
-          visit(entry as AgentFlowWorkflowStep);
-        }
-      }
-    }
-  };
-  steps.forEach(visit);
-  return requests;
+function reachableProviderSteps(steps: AgentFlowWorkflowStep[]): AgentFlowWorkflowStep[] {
+  const { reachable } = executionReachability(steps);
+  const all = collectWorkflowSteps(steps);
+  // Parallel members run as part of the group and have no independent entry edge.
+  for (const step of all) {
+    if (String(step.type).trim() !== "parallel" || !reachable.has(String(step.id).trim()) || !isReviewBoundary(step)) continue;
+    for (const member of reviewMembers(step)) reachable.add(String(member.id).trim());
+  }
+  return all.filter(step => reachable.has(String(step.id).trim()));
 }
 
-export function collectRequiredWorkflowProviders(
-  workflow: AgentFlowWorkflow,
-  sessionRequestSteps = collectSessionRequestSteps(workflow.steps)
-): string[] {
+function isSessionRequestStep(step: AgentFlowWorkflowStep): boolean {
+  const type = String(step.type ?? "").trim();
+  return ["challenge", "consult", "review", "session_request"].includes(type)
+    || (type === "parallel" && isReviewBoundary(step))
+    || (type === "approval" && String(step.reviewer ?? "").trim() !== "human");
+}
+
+export function collectSessionRequestSteps(steps: AgentFlowWorkflowStep[]): AgentFlowWorkflowStep[] {
+  return reachableProviderSteps(steps).filter(isSessionRequestStep);
+}
+
+export function collectRequiredWorkflowProviders(workflow: AgentFlowWorkflow): string[] {
+  const reachable = reachableProviderSteps(workflow.steps);
+  const sessionRequestSteps = reachable.filter(isSessionRequestStep);
   const configuredSessionNames = [
     ...sessionRequestSteps.map((step) => {
       const type = typeof step.type === "string" ? step.type.trim() : "";
@@ -300,8 +297,8 @@ export function collectRequiredWorkflowProviders(
     })
       .filter((session): session is string => typeof session === "string"),
     ...collectDisagreementResolverSessions(workflow, sessionRequestSteps),
-    ...collectRecoveryRouteSessions(workflow.steps)
-    , ...collectWorkflowSteps(workflow.steps)
+    ...collectRecoveryRouteSessions(reachable),
+    ...reachable
       .filter((step) => String(step.type ?? "").trim() === "mcp_call" && String(step.via ?? "direct").trim() === "codex")
       .flatMap((step) => typeof step.session === "string" ? [step.session] : [])
   ];
@@ -432,12 +429,12 @@ function collectDisagreementResolverSessions(
   if (collaboration === null || typeof collaboration !== "object" || Array.isArray(collaboration)
       || collaboration.on_disagreement === undefined) return [];
   const policy = parseAgentFlowDisagreementPolicy(collaboration.on_disagreement);
-  if (policy.arbiter !== undefined) return [policy.arbiter];
-  if (policy.strategy !== "owner_decides") return [];
+  if (policy.arbiter === undefined && policy.strategy !== "owner_decides") return [];
   const reviewCycleIds = workflowReviewCycleStepIds(workflow);
-  return sessionRequestSteps
-    .filter((step) => isReviewBoundary(step) && reviewCycleIds.has(String(step.id ?? "").trim()))
-    .map((step) => String(disagreementReview(step).subject ?? "").trim())
+  const reviews = sessionRequestSteps.filter(step =>
+    isReviewBoundary(step) && reviewCycleIds.has(String(step.id ?? "").trim()));
+  if (policy.arbiter !== undefined) return reviews.length ? [policy.arbiter] : [];
+  return reviews.map((step) => String(disagreementReview(step).subject ?? "").trim())
     .filter((session) => session.length > 0);
 }
 
@@ -445,7 +442,7 @@ function collectRecoveryRouteSessions(
   steps: AgentFlowWorkflowStep[]
 ): string[] {
   const sessions: string[] = [];
-  const visit = (step: AgentFlowWorkflowStep): void => {
+  for (const step of steps) {
     const onFailure = step.on_failure;
     if (onFailure !== null && typeof onFailure === "object" && !Array.isArray(onFailure)) {
       const route = (onFailure as Record<string, unknown>).route_to;
@@ -454,16 +451,6 @@ function collectRecoveryRouteSessions(
         if (typeof session === "string" && session.trim().length > 0) sessions.push(session.trim());
       }
     }
-    for (const field of ["body", "steps", "branches"] as const) {
-      const nested = step[field];
-      if (!Array.isArray(nested)) continue;
-      for (const entry of nested) {
-        if (entry !== null && typeof entry === "object" && !Array.isArray(entry)) {
-          visit(entry as AgentFlowWorkflowStep);
-        }
-      }
-    }
-  };
-  steps.forEach(visit);
+  }
   return sessions;
 }

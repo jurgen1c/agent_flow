@@ -3128,7 +3128,7 @@ function collectSimulationStepIdCounts(
       }
     }
 
-    if (step.type === "parallel" && Array.isArray(step.branches)) {
+    if (nonEmptyString(step.type) === "parallel" && Array.isArray(step.branches)) {
       collectSimulationStepIdCounts(step.branches.filter(isRecord) as AgentFlowWorkflowStep[], counts);
     }
   }
@@ -3155,7 +3155,7 @@ function collectSimulationStepLocations(
       }
     }
 
-    if (step.type === "parallel" && Array.isArray(step.branches)) {
+    if (nonEmptyString(step.type) === "parallel" && Array.isArray(step.branches)) {
       const branches = step.branches.filter(isRecord) as AgentFlowWorkflowStep[];
       collectSimulationStepLocations(branches, locations);
     }

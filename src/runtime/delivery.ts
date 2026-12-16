@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import { spawn } from "node:child_process";
 import { MAX_EXTERNAL_EVIDENCE_BYTES } from "./execution_security";
-import { type Target, program, validateDeliverySettings, calendarInstant, MAX_INTEGRATION_RESPONSE_BYTES } from "./integrations";
+import { type Target, program, parseIntegrationJson, validateDeliverySettings, calendarInstant, MAX_INTEGRATION_RESPONSE_BYTES } from "./integrations";
 import type { AgentFlowRunStateValue } from "./run_state";
 
 interface Delivery {
@@ -102,7 +102,7 @@ async function workspace(d: Delivery) {
   const sha = revision(head);
   if (parent !== base)
     throw new WorkspaceVerificationFailure("Workspace commit parent changed.", { stage: "base", tree, base, sha });
-  const report = JSON.parse(await program(d.target.program!, { sha, tree, base, mode: "check" }, tree, d.signal));
+  const report = parseIntegrationJson(await program(d.target.program!, { sha, tree, base, mode: "check" }, tree, d.signal));
   if (
     report.sha !== sha ||
     report.passed !== true ||
@@ -158,7 +158,7 @@ async function responseJson(response: Response) {
   } finally {
     reader.releaseLock();
   }
-  return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, bytes)));
+  return parseIntegrationJson(new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, bytes)));
 }
 
 export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
@@ -166,7 +166,7 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
   const key = (name: string) => required(s[name]);
   const text = d.inputs[0]!.text;
   // Ignore a BOM only for local JSON parsing. Programs receive the original input bytes.
-  const data = () => JSON.parse(text.startsWith("\uFEFF") ? text.slice(1) : text);
+  const data = () => parseIntegrationJson(text.startsWith("\uFEFF") ? text.slice(1) : text);
   const request = async (base: string, suffix: string, body?: unknown, method = body ? "POST" : "GET") => {
     const url = new URL((endpoint ?? base).replace(/\/$/, "") + suffix);
     const options: RequestInit = {
@@ -211,7 +211,7 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
       d.signal,
       d.token
     );
-    const receipt = JSON.parse(raw);
+    const receipt = parseIntegrationJson(raw);
     required(receipt.id);
     if (receipt.verified !== true) throw new Error("Unverified operation.");
     if (d.reconcile || Object.hasOwn(receipt, "idempotencyKey")) {

@@ -3997,6 +3997,11 @@ for (const field of ["branches", "steps"]) test("normalized parallel review grap
   expect(graph.edges.filter(edge => edge.kind === "branch").map(edge => edge.to)).toEqual(["left", "right"]);
   expect(graph.edges.filter(edge => edge.kind === "join").map(edge => edge.to)).toEqual(["done", "done"]);
   expect(graph.edges.some(edge => edge.from === "left" && edge.to === "right")).toBe(false);
+  const approved = { status: "approved", findings: [] };
+  const simulation = simulateAgentFlowWorkflow(workflow, { artifacts: { "patch.md": "patch" }, steps: {
+    left: { outputs: { "left.json": approved } }, right: { outputs: { "right.json": approved } }
+  } });
+  expect(simulation.status, JSON.stringify(simulation)).toBe("completed");
   createAgentFlowLifecycleRun(store, { id, workflow });
   store.writeArtifact({ id: "patch", runId: id, path: "patch.md", content: "patch", kind: "fixture", contentType: "text/plain" });
   const providers = createAgentFlowSessionProviderRegistry().register("fixture", request => ({
@@ -4075,4 +4080,28 @@ test("parent inspector uses the child's fixture override only for the child", as
   expect((await executeAgentFlowRunAction(store, id, { action: "approve", guard: snapshot().guard })).status).toBe("completed");
   expect(store.readArtifact(id, "x.md").content.toString().trim()).toBe("child");
   expect(store.readArtifact(id, "y.md").content.toString().trim()).toBe("parent");
+});
+
+test("offline approvals ignore providers behind a terminal result", async () => {
+  const workflow = reviewCycle("cancel");
+  const member = (workflow.steps[0]!.steps as typeof workflow.steps)[0]!;
+  workflow.steps = [gate("check"), done, member];
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  expect((await executeAgentFlowCommandPipeline(store, id, workflow)).status).toBe("paused");
+  expect((await executeAgentFlowRunAction(store, id, { action: "approve", guard: snapshot().guard })).status).toBe("completed");
+});
+
+for (const issue of ["duplicates", "rounding"]) test("program evidence rejects " + issue + " on execute and reconcile", async () => {
+  const { deliver } = await import("../../src/runtime/delivery");
+  const digest = "a".repeat(64);
+  const evidence = issue === "duplicates" ? '"verified":false,"veri\\u0066ied":true' : '"verified":true,"job":9007199254740993';
+  const program = file("echo-receipt");
+  fs.writeFileSync(program, "#!/bin/sh\ncat >/dev/null\necho '" +
+    '{"id":"one","idempotencyKey":"' + digest + '",' + evidence + "}'\n", { mode: 0o700 });
+  for (const reconcile of [false, true]) {
+    await expect(deliver({ target: { driver: "program", program, settings: {} },
+      inputs: [{ path: "note", text: "hello", checksum: "test" }], signal: new AbortController().signal,
+      root: cwd, digest, reconcile })).rejects.toThrow(/duplicate keys|change during serialization/);
+  }
 });
