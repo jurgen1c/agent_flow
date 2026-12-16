@@ -5357,10 +5357,13 @@ for (const branch of ["chain", "fork", "root", "watched", "unrelated"]) test("in
   expect(snapshot().staleApprovals).toEqual([]);
 });
 
-test("plain resume reaches a replacement approval after a loop overwrites evidence", async () => {
+for (const stage of ["pause", "input", "manual"]) test("plain resume reaches a replacement approval after a loop overwrites evidence, stage=" + stage, async () => {
   const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
     { id: "loop", type: "loop", max_iterations: 2, body: [
-      { id: "write", type: "command", command: "echo draft >> draft.md", outputs: ["draft.md"], overwrite: true, then: "pause" },
+      { id: "write", type: "command", command: "echo draft >> draft.md", outputs: ["draft.md"], overwrite: true,
+        ...(stage === "pause" ? { then: "pause" } : {}) },
+      ...(stage === "input" ? [{ id: "ask", type: "input_request", question: "Comment?", save_as: "note.md", overwrite: true }]
+        : stage === "manual" ? [gate("proceed")] : []),
       { id: "confirm", type: "approval", reviewer: "human", artifacts: ["draft.md"] }
     ] }, done
   ])));
@@ -5368,10 +5371,41 @@ test("plain resume reaches a replacement approval after a loop overwrites eviden
   await executeAgentFlowCommandPipeline(store, id, workflow);
   for (const iteration of [1, 2]) {
     expect(snapshot().staleApprovals).toHaveLength(iteration - 1);
-    const result = await cli("resume", id);
-    expect(result.code, result.output).toBe(3);
+    if (stage === "pause") {
+      const result = await cli("resume", id);
+      expect(result.code, result.output).toBe(3);
+    } else {
+      const response = stage === "input" ? { action: "provide_input" as const, answer: "ok" } : { action: "approve" as const };
+      await executeAgentFlowRunAction(store, id, { ...response, guard: snapshot().guard });
+    }
     expect(snapshot().waiting?.stepId).toBe("confirm");
     await executeAgentFlowRunAction(store, id, { action: "approve", guard: snapshot().guard });
   }
   expect(store.getRun(id)?.status).toBe("completed");
+});
+
+test("a persisted gate pause invalidates the action guard at a fixed timestamp", async () => {
+  store.close();
+  store = await openAgentFlowRunState({ cwd, now: () => "2026-01-01T00:00:00.000Z" });
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { ...gate("review"), options: ["proceed", "pause"] }, done
+  ])));
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  await executeAgentFlowCommandPipeline(store, id, workflow);
+  const choice = { action: "choose" as const, outcome: "pause", guard: snapshot().guard };
+  await executeAgentFlowRunAction(store, id, choice);
+  await expect(executeAgentFlowRunAction(store, id, choice)).rejects.toMatchObject({ code: "AGENT_FLOW_ACTION_STALE" });
+  expect(store.listEvents(id).filter(event => event.type === "manual_gate.paused")).toHaveLength(1);
+});
+
+test("fixture adapters use the persisted run ID for padded CLI input", async () => {
+  write("flow.yml", definition([
+    { id: "draft", type: "session_request", session: "writer", prompt: "prompt.md",
+      inputs: [], context: { task: "write" }, outputs: ["x.md"] }
+  ], { sessions: { writer: { provider: "fixture" } } }));
+  fs.writeFileSync(file("prompt.md"), "Write.");
+  write("fixture.json", { steps: { draft: { outputs: { "x.md": "ok" } } } });
+  const execution = await cli("run", "flow.yml", "--id", " check ", "--fixture", "fixture.json");
+  expect(execution.code, execution.output).toBe(0);
+  expect(store.readArtifact(id, "x.md").content.toString()).toBe("ok");
 });

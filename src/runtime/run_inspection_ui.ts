@@ -392,6 +392,7 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
     model: null,
     sectionViews: {},
     listRequestId: 0,
+    loadingList: false,
     detailRequestId: 0
   };
   var elements = {
@@ -445,7 +446,7 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
     var current = state.model;
     var request = state.detailRequestId;
     try {
-      if (!state.lastList || Date.now() - state.lastList > 5000) await loadRuns(null, true);
+      if (!state.loadingList && (!state.lastList || Date.now() - state.lastList > 5000)) await loadRuns(null, true);
       if (!current || request !== state.detailRequestId || current !== state.model) return;
       var runId = current.run.id;
       var headers = Object.fromEntries([[RUN_ID_HEADER, encodeURIComponent(runId)]]);
@@ -585,6 +586,7 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
       renderRailState("Loading runs…");
     }
     state.lastList = Date.now();
+    state.loadingList = true;
     try {
       var params = new URLSearchParams({ q: elements.filter.value.trim(), review: state.review ? "1" : "0" });
       var query = params.toString();
@@ -636,6 +638,8 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
       // its workspace, including pending decisions, attached during retries.
       if (railOnly || state.selectedRunId) return;
       renderError(error, function () { void loadRuns(); });
+    } finally {
+      if (requestId === state.listRequestId) state.loadingList = false;
     }
   }
 
@@ -894,7 +898,7 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
         await poll();
         if (state.model && state.model.actionSnapshot === snapshot) await selectRun(snapshot.runId);
       }
-      void loadRuns(null, true);
+      if (!state.loadingList) void loadRuns(null, true);
     } catch (error) {
       Array.from(controls.querySelectorAll("textarea")).forEach(function (control) { control.disabled = false; });
       status.textContent = (error.code ? error.code + ": " : "") + (error.message || String(error));

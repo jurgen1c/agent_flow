@@ -108,7 +108,7 @@ export function resolveFixtureAdapter(
 ): { adapter?: AgentFlowSessionProviderAdapter } | ResolutionError {
   if (fixture === null) return {};
   const fixtures = new Map<string, Exclude<ReturnType<typeof readRunFixture>, ResolutionError>>();
-  fixtures.set(runId, fixture);
+  fixtures.set(runId.trim(), fixture);
   const childArrays = new Map<string, Set<string>>();
   // A child can be resumed directly with a different fixture and pause
   // again. Validate those overrides before consuming a parent decision.

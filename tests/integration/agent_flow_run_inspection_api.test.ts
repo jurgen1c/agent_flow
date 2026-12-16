@@ -2245,7 +2245,13 @@ test("inspector refreshes loaded review pages without keeping resolved runs", as
       return { runs: rows.slice(start, end), nextCursor: end < rows.length ? String(end) : null };
     }
   });
-  for (let i = 0; i < 5; i++) await loadRuns(null, true, state.nextCursor);
+  await loadRuns(null, true);
+  // Trigger an overdue poll before the pagination response is committed.
+  const nextPage = loadRuns(null, true, state.nextCursor);
+  state.lastList = 0;
+  await Promise.all([poll(), nextPage]);
+  expect(state.runs.length).toBe(100);
+  for (let i = 0; i < 3; i++) await loadRuns(null, true, state.nextCursor);
   expect(state.runs.length).toBe(250);
   rows.splice(224, 1);
   rows.unshift(-1);

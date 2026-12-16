@@ -375,11 +375,12 @@ export function buildAgentFlowRunActionSnapshot(
     && staleApprovals.length === staleInWaitingRun.length && staleInWaitingRun.every(item => !item.detected);
   const renewing = localInvalidations && interactionKind === "approval" && activeApproval?.status === "requested"
     && renewingSharedEvidence(store, approvals, activeApproval, staleInWaitingRun);
-  // An authored pause may separate a rewrite from its replacement gate.
-  // Resume only advances the cursor. It never clears the invalidations.
+  // Pauses and intermediate interactions may separate a rewrite from its
+  // replacement gate. Advancing never clears the invalidations.
   let canReachRenewal = false;
   if (localInvalidations && workflowValid && run.status === "paused"
-      && (waiting === null || waiting.childStatus === "paused")) {
+      && (waiting === null || waiting.childStatus === "paused" || interactionKind === "input_request"
+          || interactionKind === "manual_gate" || interactionKind === "disagreement")) {
     const cursor = waitingRun.currentStepId ?? pausedRouteStepId(waitingRun);
     const definition = persistedWorkflow(waitingRun);
     if (cursor && Array.isArray(definition?.steps)) {
@@ -411,6 +412,8 @@ export function buildAgentFlowRunActionSnapshot(
   const guardPayload = {
     repository: store.repoRoot,
     lineage: guardedLineage,
+    // Choosing pause may leave both the gate and its timestamp unchanged.
+    gateSequence: interactionKind === "manual_gate" ? store.lastEventSequence(waitingRun.id) : undefined,
     waiting,
     disagreementEvidence,
     staleApprovals,
@@ -868,15 +871,16 @@ function actionAvailability(
       ? "This run is not waiting for a gate decision."
       : null;
   const interactionKind = effectiveWaitingKind(waiting);
-  const canApprove = actionStateValid && (!hasStaleApprovals || renewing) && activeApprovalBlockReason === null
+  const canRespond = actionStateValid && (!hasStaleApprovals || renewing || canReachRenewal);
+  const canApprove = canRespond && activeApprovalBlockReason === null
     && waiting !== null
     && (interactionKind === "approval" || interactionKind === "manual_gate" || interactionKind === "disagreement")
     && waiting.validOutcomes.includes("approve");
-  const canReject = actionStateValid && (!hasStaleApprovals || renewing) && activeApprovalBlockReason === null
+  const canReject = canRespond && activeApprovalBlockReason === null
     && waiting !== null
     && (interactionKind === "approval" || interactionKind === "manual_gate" || interactionKind === "disagreement")
     && waiting.validOutcomes.includes(interactionKind === "disagreement" ? "request_changes" : "reject");
-  const canInput = actionStateValid && !hasStaleApprovals && interactionKind === "input_request";
+  const canInput = canRespond && interactionKind === "input_request";
   const pausedChildBlocked = waiting?.kind === "workflow" && waiting.childStatus === "paused"
     && !hasPlainResumeCursor(waitingRun);
   const canContinueWorkflow = waiting?.kind === "workflow" && waiting.childStatus !== undefined && !pausedChildBlocked;
@@ -909,12 +913,12 @@ function actionAvailability(
       && choice !== (interactionKind === "disagreement" ? "request_changes" : "reject")
       && ["manual_gate", "approval", "disagreement"].includes(interactionKind ?? ""))
       .map((choice) => ({
-        ...action("choose", choice === "cancel" ? "Cancel at gate" : "Choose " + choice, actionStateValid && !hasStaleApprovals && !activeApprovalBlockReason,
+        ...action("choose", choice === "cancel" ? "Cancel at gate" : "Choose " + choice, canRespond && !activeApprovalBlockReason,
           unavailable ?? activeApprovalBlockReason ?? outcomeReason ?? "Decision unavailable.",
           "Submit the declared outcome " + choice + " for this step?"),
         outcome: choice
       })),
-    action("provide_input", "Provide input", canInput, unavailable ?? "This run is not waiting for input.", null),
+    action("provide_input", "Provide input", canInput, unavailable ?? outcomeReason ?? "This run is not waiting for input.", null),
     action("resume", canContinueWorkflow
       ? waiting?.childStatus === "paused" ? "Resume child"
         : waiting.childStatus === "running" || waiting.childStatus === "pending" ? "Recover child" : "Settle child"
