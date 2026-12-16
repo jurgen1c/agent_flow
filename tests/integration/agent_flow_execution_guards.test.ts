@@ -1283,9 +1283,10 @@ test("unresolved recovery pauses retry the failed command after manual repair", 
   expect(store.latestStepRecoveryState(id, "check")).toMatchObject({ status: "completed", attempt: 2 });
 });
 
-for (const consume of [false, true]) test("simulation tracks pending handoffs, consumed=" + consume, () => {
+for (const type of [undefined, "review", " review "]) test("simulation tracks pending handoffs for " + JSON.stringify(type), () => {
+  const consume = type !== undefined;
   const handoff = { id: "pass", type: "handoff", from: "author", to: " reader ", artifacts: ["audit.json"] };
-  const read = { id: "read", type: "review", reviewer: "reader", subject: "author", artifacts: ["plan.md"], outputs: ["review.json"] };
+  const read = { id: "read", type, reviewer: "reader", subject: "author", artifacts: ["plan.md"], outputs: ["review.json"] };
   const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
     handoff, ...(consume ? [read] : []), { ...handoff, id: "next", to: "reader" }, done
   ], { style: "collaborative", collaboration: { enabled: true }, sessions: { author, reader: reviewer } })));
@@ -3625,4 +3626,37 @@ test("parallel overview lists distinct running providers in member order", () =>
   expect(buildAgentFlowRunInspectionOverview(store, id).provider).toBe("frontier, local");
   store.upsertSession({ runId: id, id: "left", stepId: "left", provider: "frontier", status: "waiting" });
   expect(buildAgentFlowRunInspectionOverview(store, id).provider).toBe("local");
+});
+
+test("cycle validation follows successful pause continuations unless pause is a named target", async () => {
+  const steps = [{ id: "one", type: "command", command: "touch ran", then: "pause" },
+    { id: "two", type: "command", command: "touch late", then: "one" }];
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition(steps)));
+  expect(validateAgentFlowWorkflow(workflow).errors.map(e => e.code)).toContain("workflow.control_flow.cycle.unbounded");
+  write("flow.yml", definition(steps));
+  expect((await cli("run", "flow.yml", "--id", id)).code).toBe(2);
+  expect(fs.existsSync(file("ran"))).toBe(false);
+  workflow.steps.push({ ...done, id: "pause" });
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+});
+
+test("serial reviewers awaiting atomic publication are excluded from active providers", async () => {
+  const workflow = reviewCycle("cancel");
+  workflow.steps = [{ ...workflow.steps[0]!, max_concurrency: 1 }];
+  workflow.sessions!.left!.provider = "first";
+  workflow.sessions!.right!.provider = "second";
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  store.writeArtifact({ id: "patch", runId: id, path: "patch.md", kind: "fixture", contentType: "text/plain", content: "diff" });
+  const observed: Array<string | null> = [];
+  const providers = createAgentFlowSessionProviderRegistry();
+  for (const provider of ["first", "second"]) providers.registerConfigured({
+    name: provider, kind: "local", target: provider, driver: "openai-compatible", model: "test", fingerprint: provider
+  }, request => {
+    observed.push(buildAgentFlowRunInspectionOverview(store, id).provider);
+    expect(store.getArtifact(id, "left.json")).toBeNull();
+    return { outputs: { [request.outputs[0]!]: JSON.stringify({ status: "approved", findings: [] }) } };
+  });
+  expect((await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers)).status).toBe("completed");
+  expect(observed).toEqual(["first", "second"]);
+  expect(store.getArtifact(id, "left.json")).not.toBeNull();
 });

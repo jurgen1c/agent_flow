@@ -353,41 +353,46 @@ export function reachableExecutionSteps(steps: AgentFlowWorkflowStep[]): Set<str
   return executionGraph(steps, collectStepLocations(steps)).reachable;
 }
 
+export function stepControlRoutes(step: AgentFlowWorkflowStep, locations: { has(id: string): boolean }) {
+  const type = nonEmptyString(step.type);
+  if (type === "result") return { targets: [], canAdvance: false };
+  const targets = successRoutes(step);
+  // Successful pauses advance on resume. Recovery pauses retry this step.
+  const resumesAtSibling = !locations.has("pause") && targets.some(target => nonEmptyString(target) === "pause");
+  const failure = isRecord(step.on_failure) ? step.on_failure : undefined;
+  let failureContinues = false;
+  if (failure) {
+    // Direct continue/ignore always falls through. A recovery handler first
+    // resolves a named step, then applies built-in continuation semantics.
+    failureContinues = ["continue", "ignore"].includes(nonEmptyString(failure.then) ?? "");
+    for (const handler of [failure.on_remediated, failure.on_unresolved]) {
+      if (!isRecord(handler)) continue;
+      const target = nonEmptyString(handler.return_to) ?? nonEmptyString(handler.then);
+      if (!target) continue;
+      targets.push(target);
+      if (!hasStaticSuccessTarget(target, locations)) failureContinues = true;
+    }
+  }
+  const hasExplicitSuccess = type === "manual_gate" ? manualGateRoutes(step).every(target => hasStaticSuccessTarget(target, locations))
+    : type === "condition"
+    ? conditionHasExplicitRoutes(step, locations)
+    : type === "approval"
+      ? !approvalCanFallThrough(step, locations)
+      : hasStaticSuccessTarget(normalizedTarget(step.then) ?? normalizedTarget(step.goto), locations);
+  const canAdvance = !hasExplicitSuccess || resumesAtSibling || failureContinues;
+  return { targets, canAdvance };
+}
+
 function executionGraph(steps: AgentFlowWorkflowStep[], locations: Map<string, StepLocation>) {
   const routes = new Map<string, Set<string>>([...locations.keys()].map((id) => [id, new Set()]));
   const fallsThrough = new Set<string>();
   for (const [id, location] of locations) {
     const step = location.steps[location.index]!;
-    const type = nonEmptyString(step.type);
-    if (type === "result") continue;
-    const targets = successRoutes(step);
-    // Successful pauses advance on resume. Recovery pauses retry this step.
-    const resumesAtSibling = !locations.has("pause") && targets.some(target => nonEmptyString(target) === "pause");
-    const failure = isRecord(step.on_failure) ? step.on_failure : undefined;
-    let failureContinues = false;
-    if (failure) {
-      // Direct continue/ignore always falls through. A recovery handler first
-      // resolves a named step, then applies built-in continuation semantics.
-      failureContinues = ["continue", "ignore"].includes(nonEmptyString(failure.then) ?? "");
-      for (const handler of [failure.on_remediated, failure.on_unresolved]) {
-        if (!isRecord(handler)) continue;
-        const target = nonEmptyString(handler.return_to) ?? nonEmptyString(handler.then);
-        if (!target) continue;
-        targets.push(target);
-        if (!hasStaticSuccessTarget(target, locations)) failureContinues = true;
-      }
-    }
+    const { targets, canAdvance } = stepControlRoutes(step, locations);
     for (const target of targets) {
       const normalized = nonEmptyString(target);
       if (normalized !== undefined && locations.has(normalized)) routes.get(id)!.add(normalized);
     }
-    const hasExplicitSuccess = type === "manual_gate" ? manualGateRoutes(step).every(target => hasStaticSuccessTarget(target, locations))
-      : type === "condition"
-      ? conditionHasExplicitRoutes(step, locations)
-      : type === "approval"
-        ? !approvalCanFallThrough(step, locations)
-        : hasStaticSuccessTarget(step.then, locations) || hasStaticSuccessTarget(step.goto, locations);
-    const canAdvance = !hasExplicitSuccess || resumesAtSibling || failureContinues;
     const next = canAdvance ? nonEmptyString(location.steps[location.index + 1]?.id) : undefined;
     if (next !== undefined && locations.has(next)) routes.get(id)!.add(next);
     else if (canAdvance) fallsThrough.add(id);

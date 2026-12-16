@@ -511,6 +511,8 @@ function simulatedArtifactChecksum(state: SimulationState, artifact: string): st
 function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop: boolean): SequenceControl {
   const id = nonEmptyString(step.id) ?? "(unnamed)";
   const type = nonEmptyString(step.type) ?? "unknown";
+  // All simulation helpers must see the same step kind as the executor.
+  if (step.type !== type) step = { ...step, type };
   const priorVisits = state.visits.get(id) ?? 0;
   const stepFixture = state.fixture.steps?.[id] ?? {};
   if (state.reviewCycleStepIds.has(id) && isReviewBoundary(step)

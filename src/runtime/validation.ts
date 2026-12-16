@@ -36,9 +36,7 @@ import { defaultAgentFlowApprovalOutputPath } from "./approval";
 import { defaultAgentFlowDecisionRecordPath } from "./decision_record";
 import {
   AgentFlowDisagreementError,
-  approvalCanFallThrough,
-  manualGateRoutes,
-  conditionHasExplicitRoutes,
+  stepControlRoutes,
   successRoutes,
   reachableExecutionSteps,
   isReviewBoundary,
@@ -3520,8 +3518,9 @@ function buildControlFlowGraph(contexts: StepContext[]): Map<string, string[]> {
       const id = first === undefined ? undefined : nonEmptyString(first.id);
       return id !== undefined && ids.has(id) ? [id] : [];
     });
-    const explicit = [...directTargets(context.step).filter((target) => ids.has(target)), ...nestedEntries];
-    const next = !hasPrimaryControlTarget(context.step, ids) && context.type !== "result" ? fallthrough.get(context.id) : undefined;
+    const { targets, canAdvance } = stepControlRoutes(context.step, ids);
+    const explicit = [...targets.filter(target => ids.has(target)), ...nestedEntries];
+    const next = canAdvance ? fallthrough.get(context.id) : undefined;
     return [[context.id, [...new Set(next === undefined ? explicit : [...explicit, next])]] as const];
   }));
 }
@@ -3623,25 +3622,6 @@ function controlFlowDominators(contexts: StepContext[]): Map<string, Set<string>
   }
 
   return dominators;
-}
-
-function hasPrimaryControlTarget(step: AgentFlowWorkflowStep, ids: ReadonlySet<string>): boolean {
-  if (nonEmptyString(step.type) === "condition") {
-    return conditionHasExplicitRoutes(step, ids);
-  }
-
-  if (nonEmptyString(step.type) === "approval") return !approvalCanFallThrough(step, ids);
-  if (nonEmptyString(step.type) === "manual_gate") return manualGateRoutes(step).every(target => hasStaticControlTarget(target, ids));
-
-  // Only result steps interpret return_to. Ordinary success routes follow then or goto.
-  return hasStaticControlTarget(step.then ?? step.goto, ids);
-}
-
-function hasStaticControlTarget(value: AgentFlowYamlValue | undefined, ids: ReadonlySet<string>): boolean {
-  const target = nonEmptyString(value);
-  return target !== undefined
-    && (ids.has(target) || !["continue", "ignore"].includes(target))
-    && !isDynamicReference(target);
 }
 
 function nodeParticipatesInCycle(node: string, graph: Map<string, string[]>): boolean {

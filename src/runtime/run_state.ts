@@ -2449,6 +2449,7 @@ export class AgentFlowRunStateStore {
     this.assertOpen();
     const rows = this.database.all<{ step_id: string; provider: string }>(
       `SELECT step_id, provider FROM sessions WHERE run_id = ? AND step_id IS NOT NULL AND status = 'running'
+       AND json_extract(state_json, '$.providerResponded') IS NOT 1
        ORDER BY updated_at, id`, [runId]
     );
     return new Map(rows.map(row => [row.step_id, row.provider]));
