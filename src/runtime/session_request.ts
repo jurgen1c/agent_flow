@@ -227,6 +227,7 @@ export interface PersistAgentFlowSessionProviderEvidenceInput {
   providerMetadata?: Record<string, AgentFlowRunStateValue>;
   recoveryFailureId: string;
   recoveryContextRevision: number;
+  requiredArtifacts?: Array<{ path: string; checksum: string }>;
 }
 
 export interface AgentFlowSessionRequestExecutionResult {
@@ -252,6 +253,7 @@ export interface ExecuteAgentFlowSessionRequestOptions {
 
 interface ExecuteAgentFlowSessionStepOptions extends ExecuteAgentFlowSessionRequestOptions {
   deferred?: boolean;
+  peerFailed?: () => boolean;
   kind?: "review" | "consult" | "challenge" | "approval" | "disagreement";
   resolverSessionId?: string;
   disagreementRound?: number;
@@ -507,6 +509,7 @@ export function persistAgentFlowSessionProviderEvidence(
     content: `${stableJson(requestMetadata)}\n`,
     overwrite: existing !== null,
     requiredRunStatus: "running",
+    requiredArtifacts: input.requiredArtifacts,
     metadata: {
       sessionId: input.sessionId,
       provider: input.provider,
@@ -1189,7 +1192,10 @@ async function prepareSessionStep(
       adapter,
       request,
       options.stopStatus,
-      () => options.interruptError?.() ?? staleMergeApprovalError(false)
+      // Stop work still in flight, without replacing an independent rejection
+      // that has already settled by the time the catch handler runs.
+      () => options.interruptError?.() ?? (options.peerFailed?.()
+        ? new AgentFlowSessionRequestInterruptedError("cancelled") : staleMergeApprovalError(false))
     );
   } catch (error) {
     const interruption = options.interruptError?.();
@@ -2519,7 +2525,7 @@ export async function prepareReviewGroup(
   const started: Array<{runId: string; attempt: number; parentStepId: string; stepId: string; sessionId: string}> = [];
   let next = 0;
   let failure: Error | undefined;
-  let failedMember: typeof started[number] | undefined;
+  const failures = new Map<typeof started[number], Error>();
   const worker = async () => {
     while (!failure && next < members.length) {
       const index = next++;
@@ -2537,7 +2543,8 @@ export async function prepareReviewGroup(
         store.appendRunEvent(runId, { type: "step.started", stepId, payload: { parentStepId, attempt, sessionId } });
         running = record;
         publishers[index] = await prepareSessionStep(store, runId, workflow, member, registry, {
-          kind: "review", deferred: true, attempt, stopStatus, interruptError: () => store.runLockInterruption() ?? failure,
+          kind: "review", deferred: true, attempt, stopStatus, interruptError: () => store.runLockInterruption(),
+          peerFailed: () => failure !== undefined,
           finalize(result) {
             const output = { parentStepId, attempt, outputs: result.outputArtifacts.map(a => a.declaredPath) };
             store.upsertStep({ ...record, status: "completed", output });
@@ -2545,11 +2552,10 @@ export async function prepareReviewGroup(
           }
         });
       } catch (error) {
-        if (!failure) {
-          failure = error instanceof Error ? error : new Error("Reviewer failed.");
-          if (!(failure instanceof AgentFlowSessionPolicyError || failure instanceof AgentFlowSessionRequestInterruptedError))
-            failedMember = running;
-        }
+        const cause = error instanceof Error ? error : new Error("Reviewer failed.");
+        failure ??= cause;
+        if (running && !(cause instanceof AgentFlowSessionPolicyError || cause instanceof AgentFlowSessionRequestInterruptedError))
+          failures.set(running, cause);
       }
     }
   };
@@ -2558,8 +2564,9 @@ export async function prepareReviewGroup(
     if (store.runLockInterruption()) return;
     const stopped = stopStatus();
     for (const record of started) {
-      if (!stopped && failure && record === failedMember) {
-        recordFailure(record, failure);
+      const cause = failures.get(record);
+      if (!stopped && cause) {
+        recordFailure(record, cause);
       } else {
         const status = stopped ?? "cancelled";
         const output = { parentStepId, attempt: record.attempt, status };

@@ -6343,6 +6343,9 @@ async function executeRecoverySession(
           resume,
           prompt: evidencePrompt,
           inputs: evidenceInputs,
+          // The injected context is guarded by its revision. Check all backing
+          // artifacts, including handoffs, in the same settlement transaction.
+          requiredArtifacts: Array.from(sourceInputChecksums, ([path, checksum]) => ({ path, checksum })),
           outputs: [],
           ...(externalSessionId === undefined ? {} : { externalSessionId }),
           ...(metadata === undefined

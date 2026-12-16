@@ -1521,7 +1521,7 @@ test("merge simulation enforces the declared staging approval", () => {
   expect(simulate().status).toBe("completed");
 });
 
-test("the next recovery session receives and consumes pending handoff evidence", async () => {
+for (const stale of [false, true]) test("recovery session checks handoff evidence at settlement, stale=" + stale, async () => {
   fs.writeFileSync(file("prompt.md"), "Fix.");
   const handoff = { id: "pass", type: "handoff", from: "author", to: "fixer", artifacts: ["audit.md"] };
   const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
@@ -1535,10 +1535,19 @@ test("the next recovery session receives and consumes pending handoff evidence",
   const received: string[] = [];
   const providers = createAgentFlowSessionProviderRegistry().register("fixture", request => {
     received.push(...request.inputs.map(input => input.checksum));
+    if (stale) store.writeArtifact({ runId: id, id: "audit", path: "audit.md", content: "changed",
+      contentType: "text/plain", kind: "fixture", overwrite: true });
     return { outputs: {}, metadata: { recovery_status: "remediated" } };
   });
   const result = await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers);
   expect(received).toEqual([evidence.checksum!]);
+  if (stale) {
+    expect(result.status).not.toBe("completed");
+    expect(store.getRun(id)?.context.handoffs).toMatchObject({ fixer: { evidence: [{ path: "audit.md", checksum: evidence.checksum }] } });
+    expect(store.getSession(id, "fixer")?.state.recoveryStatus).toBeUndefined();
+    expect(store.latestStepRecoveryState(id, "again")).toBeNull();
+    return;
+  }
   expect(result.status).toBe("completed");
   const sim = simulateAgentFlowWorkflow(workflow, { artifacts: { "audit.md": "note" },
     steps: { check: { outcome: "failed", recovery: "remediated" } } });
@@ -4219,7 +4228,7 @@ for (const limit of ["count", "bytes"]) test("handoff enforces aggregate session
   expect(store.getRun(id)!.context.handoffs).toBeUndefined();
 });
 
-test("failed reviewer stops a guarded retry without charging interrupted siblings", async () => {
+for (const mode of ["interrupted", "invalid", "rejected"]) test("reviewer guards count independent failures, sibling=" + mode, async () => {
   const workflow = reviewCycle("cancel");
   workflow.style = "recovery_pipeline";
   const group = workflow.steps[0]!;
@@ -4232,15 +4241,16 @@ test("failed reviewer stops a guarded retry without charging interrupted sibling
   const calls: string[] = [];
   const sessionProviders = createAgentFlowSessionProviderRegistry().register("fixture", async request => {
     calls.push(request.sessionId);
-    if (request.sessionId === "right") throw new Error("Review failed");
-    await Bun.sleep(25);
+    if (mode === "invalid") return { outputs: { [request.outputs[0]!]: "invalid" } };
+    if (mode === "rejected" || request.sessionId === "right") throw new Error("Review failed");
+    await Bun.sleep(50);
     return { outputs: { "left.json": JSON.stringify({ status: "approved", findings: [] }) } };
   });
   expect((await executeAgentFlowCommandPipeline(store, id, workflow, undefined, sessionProviders)).status).toBe("paused");
   const failures = store.listFailureMetadata(id).map(row => row.stepId).sort();
   await executeAgentFlowRunAction(store, id, { action: "resume", guard: snapshot().guard }, { sessionProviders });
   expect(calls.sort()).toEqual(["left", "right"]);
-  expect(failures).toEqual(["reviews", "right"]);
+  expect(failures).toEqual(mode === "interrupted" ? ["reviews", "right"] : ["left", "reviews", "right"]);
   expect(store.latestStepRecoveryState(id, "right")?.status).toBe("failed");
-  expect(store.latestStepRecoveryState(id, "left")?.status).toBe("cancelled");
+  expect(store.latestStepRecoveryState(id, "left")?.status).toBe(mode === "interrupted" ? "cancelled" : "failed");
 });
