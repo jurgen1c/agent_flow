@@ -1432,7 +1432,9 @@ async function prepareSessionStep(
         const stopped = error instanceof AgentFlowSessionRequestInterruptedError
           ? error.status
           : options.stopStatus?.();
-        if (stopped === undefined) throw error;
+        // Only a persisted run transition can commit an interruption here.
+        // A local deadline must roll back the outputs and handoff together.
+        if (stopped === undefined || store.getRun(runId)?.status !== stopped) throw error;
         store.upsertSession({
           id: sessionId,
           runId,

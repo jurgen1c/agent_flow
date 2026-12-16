@@ -2025,7 +2025,7 @@ test("operator-paused parent still bounds a direct child resume without a waitin
   expect(store.latestStepRecoveryState(childId, "save")).toBeNull();
 });
 
-for (const resolved of [true, false]) test("expired arbitration cannot publish or retry, resolved=" + resolved, async () => {
+for (const phase of ["resolved", "unresolved", "publishing", "finalizing"]) test("expired arbitration cannot publish or retry, " + phase, async () => {
   const workflow = reviewCycle("cancel");
   const body = [workflow.steps[0]!, { id: "route", type: "condition", if: 'artifacts.left.status == "changes_requested"', then: "reviews", else: "complete" }];
   workflow.steps = [{ id: "timer", type: "loop", max_duration_seconds: 0.2, max_iterations: 1, body }];
@@ -2036,11 +2036,27 @@ for (const resolved of [true, false]) test("expired arbitration cannot publish o
   createAgentFlowLifecycleRun(store, { id, workflow });
   store.writeArtifact({ id: "patch", runId: id, path: "patch.md", kind: "fixture", contentType: "text/plain", content: "diff" });
   const paths: string[] = [];
+  const transfer = { evidence: [{ path: "patch.md", checksum: store.getArtifact(id, "patch.md")!.checksum }] };
+  store.updateRun(id, { context: { ...store.getRun(id)!.context, handoffs: { arbiter: transfer } } });
+  if (phase === "publishing") {
+    const publish = store.writeArtifactsAtomically.bind(store);
+    store.writeArtifactsAtomically = inputs => {
+      const result = publish(inputs);
+      if (paths.length) Bun.sleepSync(260);
+      return result;
+    };
+  } else if (phase === "finalizing") {
+    const append = store.appendRunEvent.bind(store);
+    store.appendRunEvent = (runId, event) => {
+      append(runId, event);
+      if (event.type === "collaboration.disagreement.round_completed") Bun.sleepSync(260);
+    };
+  }
   const providers = createAgentFlowSessionProviderRegistry().register("fixture", async request => {
     if (request.kind === "disagreement") {
       paths.push(request.outputs[0]!);
-      await Bun.sleep(260);
-      return { outputs: { [request.outputs[0]!]: JSON.stringify(resolved
+      if (phase === "resolved" || phase === "unresolved") await Bun.sleep(260);
+      return { outputs: { [request.outputs[0]!]: JSON.stringify(phase !== "unresolved"
         ? { status: "resolved", decision: "approved", rationale: "OK" } : { status: "unresolved", rationale: "Tied" }) } };
     }
     return { outputs: { [request.outputs[0]!]: JSON.stringify({ status: "changes_requested", findings: [{ summary: "Revise" }] }) } };
@@ -2048,6 +2064,9 @@ for (const resolved of [true, false]) test("expired arbitration cannot publish o
   const result = await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers);
   expect(paths).toHaveLength(1);
   expect(store.getArtifact(id, paths[0]!)).toBeNull();
+  expect(store.listEvents(id).some(e => e.type === "collaboration.disagreement.round_completed")).toBe(false);
+  expect(store.getRun(id)?.context.handoffs).toEqual({ arbiter: transfer });
+  expect(store.getSession(id, "arbiter")?.status).toBe("cancelled");
   expect(result.status).toBe("failed");
   expect(store.listFailures(id).some(f => f.classification === "loop_limit")).toBe(true);
 });
@@ -3279,3 +3298,24 @@ test("unsafe loop classifications pause and recheck the same iteration on resume
   expect((await resume()).status).toBe("completed");
   expect(fs.readFileSync(file("trace"), "utf8")).toBe("once\n");
 });
+
+test.skipIf(process.platform !== "linux" || !fs.existsSync("/usr/bin/flock"))(
+  "queued command expires while the workspace lock is still held", async () => {
+    const { withAgentFlowWorkspaceWriteLock } = await import("../../src/runtime/workspace_lock");
+    const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+      { id: "timer", type: "loop", max_duration_seconds: 0.2, max_iterations: 1,
+        body: [{ id: "late", type: "command", command: "touch late" }] }, done
+    ])));
+    createAgentFlowLifecycleRun(store, { id, workflow });
+    const queued = await withAgentFlowWorkspaceWriteLock(cwd, new AbortController().signal, async () => {
+      const pending = executeAgentFlowCommandPipeline(store, id, workflow);
+      const settled = await Promise.race([pending.then(() => true), Bun.sleep(800).then(() => false)]);
+      return { pending, settled };
+    });
+    expect(await queued.pending).toMatchObject({ status: "failed", timedOut: true });
+    expect(fs.existsSync(file("late"))).toBe(false);
+    expect(queued.settled).toBe(true);
+    expect(store.latestStepRecoveryState(id, "late")?.status).toBe("failed");
+    expect(store.listFailures(id).some(f => f.classification === "loop_limit")).toBe(true);
+  }
+);

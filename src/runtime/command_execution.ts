@@ -2044,6 +2044,7 @@ async function runAgentFlowCommandPipeline(
         store.repoRoot,
         step.command as string,
         timeoutMilliseconds(step),
+        deadline,
         () => activeStopStatus(store, runId),
         () => store.runLockInterruption()
       );
@@ -2119,6 +2120,7 @@ async function runAgentFlowCommandPipeline(
         stepId,
         payload: indexedError
       });
+      if (Date.now() >= deadline) continue execution;
     }
 
     if (lastResult !== undefined) {
@@ -2396,6 +2398,9 @@ async function resolveReviewDisagreement(
   resumePersistedRound = false
 ): Promise<ReviewDisagreementControl> {
   const expired = () => Date.now() >= deadline;
+  const checkDeadline = () => {
+    if (expired()) throw new Error("Disagreement deadline expired.");
+  };
   if (expired()) return { expired: true };
   const reviewStep = disagreementReview(declaredStep);
   const stepId = requiredStepId(reviewStep);
@@ -2581,8 +2586,8 @@ async function resolveReviewDisagreement(
         {
           stopStatus: () => activeStopStatus(store, runId) ?? (expired() ? "cancelled" : undefined),
           interruptError: () => store.runLockInterruption(),
+          beforePublish: checkDeadline,
           finalize: (finalized) => {
-            if (expired()) throw new Error("Disagreement deadline expired.");
             const resolutionEvidence = finalized.outputArtifacts.map((artifact) => {
               if (artifact.checksum === null) {
                 throw new AgentFlowRunStateError(
@@ -2606,6 +2611,7 @@ async function resolveReviewDisagreement(
                 evidence: evidence as unknown as AgentFlowRunStateValue
               }
             });
+            checkDeadline();
           }
         }
       );
@@ -8724,22 +8730,33 @@ async function runWorkspaceLockedCommand(
   repoRoot: string,
   command: string,
   timeoutMs: number | undefined,
+  deadline: number,
   stopStatus: () => AgentFlowRunStopStatus | undefined,
   interruptError: () => Error | undefined
 ): Promise<CommandAttemptResult> {
   const controller = new AbortController();
-  const timer = setInterval(() => {
+  const expired = new Error("Loop deadline expired while waiting for the workspace write lock.");
+  const checkWait = () => {
     const interruption = interruptError();
     if (interruption !== undefined) controller.abort(interruption);
     else {
       const status = stopStatus();
       if (status !== undefined) controller.abort(new AgentFlowSessionRequestInterruptedError(status));
+      else if (Date.now() >= deadline) controller.abort(expired);
     }
-  }, 25);
+  };
+  const timer = setInterval(checkWait, 25);
   try {
-    return await withAgentFlowWorkspaceWriteLock(repoRoot, controller.signal, () =>
-      runCommand(repoRoot, command, timeoutMs, stopStatus, interruptError)
-    );
+    return await withAgentFlowWorkspaceWriteLock(repoRoot, controller.signal, () => {
+      clearInterval(timer);
+      checkWait();
+      controller.signal.throwIfAborted();
+      return runCommand(repoRoot, command, timeoutMs, stopStatus, interruptError);
+    });
+  } catch (error) {
+    if (!(error instanceof Error) || (error !== expired && !(error instanceof AgentFlowSessionRequestInterruptedError))) throw error;
+    return { exitCode: null, signal: null, timedOut: error === expired, message: error.message,
+      stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
   } finally {
     clearInterval(timer);
   }
