@@ -1285,7 +1285,8 @@ test("CLI fixture outcomes advance across plain resume", async () => {
   expect(store.readArtifact(id, "plan.md").content.toString()).toContain("ready");
 });
 
-test("unresolved recovery pauses retry the failed command after manual repair", async () => {
+for (const interrupted of [false, true])
+test("unresolved recovery pauses retry the failed command after manual repair, interrupted=" + interrupted, async () => {
   fs.writeFileSync(file("prompt.md"), "Try repair.");
   const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([{
     id: "check", type: "command", command: "test -f fixed", on_failure: {
@@ -1298,8 +1299,16 @@ test("unresolved recovery pauses retry the failed command after manual repair", 
   expect(result.status).toBe("paused");
   expect(snapshot().actions.find(item => item.action === "resume")?.enabled).toBe(true);
   fs.writeFileSync(file("fixed"), "yes");
-  const next = await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "resume" }, { sessionProviders: providers });
-  expect(next.status).toBe("completed");
+  if (interrupted) {
+    store.acquireRunLock(id, "run", { ttlMs: 60_000 });
+    store.transitionRunWithEvent(id, { status: "pending", allowedFrom: ["paused"], event: { type: "run.resume" } });
+    store.close();
+    store = await openAgentFlowRunState({ cwd });
+    expect((await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers)).status).toBe("completed");
+  } else {
+    const next = await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "resume" }, { sessionProviders: providers });
+    expect(next.status).toBe("completed");
+  }
   expect(store.latestStepRecoveryState(id, "check")).toMatchObject({ status: "completed", attempt: 2 });
 });
 
@@ -4580,4 +4589,71 @@ for (const cliResume of [true, false]) test("operator pause before the first ste
     expect((await executeAgentFlowRunAction(store, id, { action: "resume", guard: snapshot().guard })).status).toBe("completed");
   }
   expect(fs.readFileSync(file("trace"), "utf8")).toBe("ran\n");
+});
+
+for (const interrupted of [false, true]) test("routing pauses preserve completed remediation, interrupted=" + interrupted, async () => {
+  fs.writeFileSync(file("fix.md"), "Try repair.");
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "loop", type: "loop", max_iterations: 2, body: [
+      { id: "first", type: "command", command: "echo once >> trace; exit 1", on_failure: {
+        route_to: { session: "fixer", prompt: "fix.md" }, on_remediated: { then: "continue" }, on_unresolved: { then: "pause" }
+      } },
+      { id: "second", type: "command", command: "true" }
+    ] }, done
+  ], { style: "recovery_pipeline", limits: { max_step_attempts: { second: 1 } }, sessions: { fixer: { provider: "fixture" } } })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  let calls = 0;
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", () => {
+    calls++;
+    return { outputs: {}, metadata: { recovery_status: "remediated" } };
+  });
+  const run = () => executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers);
+  expect((await run()).status).toBe("paused");
+  expect(store.listFailures(id).at(-1)?.classification).toBe("routing_limit");
+  for (let n = 0; n < 2; n++) {
+    if (interrupted) {
+      store.acquireRunLock(id, "run", { ttlMs: 60_000 });
+      store.transitionRunWithEvent(id, { status: "pending", allowedFrom: ["paused"], event: { type: "run.resume" } });
+      store.close();
+      store = await openAgentFlowRunState({ cwd });
+      expect((await run()).status).toBe("paused");
+    } else {
+      expect((await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "resume" },
+        { sessionProviders: providers })).status).toBe("paused");
+    }
+    expect(fs.readFileSync(file("trace"), "utf8")).toBe("once\nonce\n");
+    expect(calls).toBe(2);
+    expect(store.listEvents(id).filter(event => event.type === "recovery.completed")).toHaveLength(2);
+  }
+});
+
+test("plain resume reclaims paused parallel reviewers after executor loss", async () => {
+  const workflow = reviewCycle("cancel");
+  workflow.steps = [workflow.steps[0]!, done];
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  store.writeArtifact({ id: "patch", runId: id, path: "patch.md", kind: "fixture", contentType: "text/plain", content: "diff" });
+  store.acquireRunLock(id, "run", { ttlMs: 60_000 });
+  store.transitionRunWithEvent(id, { status: "running", allowedFrom: ["pending"], event: { type: "run.started" } });
+  store.updateRun(id, { currentStepId: "reviews", context: { ...store.getRun(id)!.context,
+    executionCheckpoint: { stepId: "reviews", visit: 1, completedAttempts: 0 },
+    executionRouting: { stepAttemptLimits: {}, visits: { reviews: 1 }, recoveryCycles: {}, recoveryInvocations: {},
+      disagreementEpisodes: {}, disagreementRounds: {}, attempts: {} } } });
+  store.upsertStep({ runId: id, stepId: "reviews", attempt: 1, status: "running", input: { type: "parallel" } });
+  for (const stepId of ["left", "right"]) {
+    store.upsertStep({ runId: id, stepId, sessionId: stepId, attempt: 1, status: "running" });
+    store.claimSession({ runId: id, id: stepId, stepId, provider: "fixture", status: "running" });
+  }
+  await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "pause" });
+  store.close();
+  store = await openAgentFlowRunState({ cwd });
+  const sessionProviders = createAgentFlowSessionProviderRegistry().register("fixture", request => ({
+    outputs: { [request.outputs[0]!]: JSON.stringify({ status: "approved", findings: [] }) }
+  }));
+  const resumed = await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "resume" }, { sessionProviders });
+  expect(resumed.status).toBe("completed");
+  for (const stepId of ["reviews", "left", "right"]) {
+    expect(store.listSteps(id).filter(row => row.stepId === stepId).map(row => row.status)).toEqual(["cancelled", "completed"]);
+  }
+  expect(store.getRun(id)?.context.executionRouting).toMatchObject({ visits: { reviews: 1 } });
 });

@@ -650,6 +650,7 @@ function recoverInterruptedExecution(
       && Number.isSafeInteger(attempt) && attempt > checkpointCompletedAttempts);
   const cursorHasPersistedFailure = cursorStepId !== undefined
     && (latestCursorStep?.status === "failed" || latestCursorStep?.status === "running")
+    && !hasExplicitFailureRetry(run, cursorStepId, latestCursorStep.attempt)
     && belongsToVisit(latestCursorStep.attempt)
     && latestCursorFailure !== undefined
     && hasUnroutedFailureOrRecoveryDecision(store, lock.runId, cursorStepId, latestCursorFailure);
@@ -665,8 +666,7 @@ function recoverInterruptedExecution(
     && !pendingCursorCheckpoint
     && pendingRetryAttemptIndex === undefined;
   const pendingRecoveredCursor = cursorStepId !== undefined && (
-    (run.status === "running"
-      && latestCursorStep?.status === "running"
+    (latestCursorStep?.status === "running"
       && !cursorHasPersistedFailure
       && checkpointedVisit !== undefined
       && checkpointedVisit === routing?.visits[cursorStepId])
@@ -865,11 +865,14 @@ async function runAgentFlowCommandPipeline(
               const retryConsult = priorOutput?.resultStatus === "blocked" && normalizedTarget(step.type) === "consult"
                 && recoveredConsultWasBlocked(store, runId, mapping(latest.output));
               recoveredCompletedCursorPayload = retryConsult ? undefined : latest.output;
-            } else if (recoveredExecution === undefined && latest.status === "failed" && failureContinues(step)) {
-              // A later routing-limit pause does not undo the durable continuation
-              // decision on this attempt. Retry the transition, not the command.
-              resumeFailedRoute = store.listFailures(runId).some(failure =>
-                failure.stepId === cursorStepId && failure.attempt === latest.attempt && isExecutionFailure(failure) && failure.outcome === "continue");
+            } else if (recoveredExecution === undefined && latest.status === "failed" &&
+                !hasExplicitFailureRetry(existing, cursorStepId, latest.attempt)) {
+              // A blocked transition does not undo a completed recovery or
+              // an allowed failure. Only a deliberate retry repeats the work.
+              const failure = store.listFailures(runId).reverse().find(entry =>
+                entry.stepId === cursorStepId && entry.attempt === latest.attempt && isExecutionFailure(entry));
+              resumeFailedRoute = !!failure && ((failureContinues(step) && failure.outcome === "continue") ||
+                persistedRecoveryCompletion(store, runId, cursorStepId, failure.id) !== undefined);
             }
           }
         }
@@ -4033,6 +4036,12 @@ function readRecoveryWorkspaceSnapshot(
   return result;
 }
 
+function hasExplicitFailureRetry(run: AgentFlowRunRecord, stepId: string, attempt: number): boolean {
+  const continuation = mapping(mapping(run.output)?.continuation);
+  return continuation?.mode === "retry" && continuation.stepId === stepId &&
+    (continuation.attempt === undefined || continuation.attempt === attempt);
+}
+
 function hasUnroutedFailureOrRecoveryDecision(
   store: AgentFlowRunStateStore,
   runId: string,
@@ -5293,7 +5302,8 @@ function recoveryBudgetReference(
 
 // Match consumedAttempts(): guard ordinals can coincide with real attempts.
 function isExecutionFailure(failure: Pick<AgentFlowFailureRecord, "id" | "classification">): boolean {
-  return failure.classification !== "step_attempt_limit" && !/^recovery:.*:attempt-/.test(failure.id);
+  return failure.classification !== "step_attempt_limit" && !failure.id.startsWith("routing:")
+    && !/^recovery:.*:attempt-/.test(failure.id);
 }
 
 function recoveryFailureReference(
@@ -7649,13 +7659,15 @@ function finishSuccessfulTerminalRoute(
 ): AgentFlowCommandPipelineResult {
   const target = status === "failed" ? "fail" : status === "paused" ? "pause" : "cancel";
   const message = `Step ${stepId} routed the pipeline to ${target}.`;
-  const retry = status === "paused" && store.latestStepRecoveryState(runId, stepId)?.status === "failed";
+  const latest = status === "paused" ? store.latestStepRecoveryState(runId, stepId) : null;
+  const retry = latest?.status === "failed";
   const finalized = finalizePipelineRun(store, runId, terminalEffects, {
     intendedStatus: status,
     completedSteps,
     currentStepId: retry ? stepId : null,
     output: { completedSteps, terminalRoute: { status, stepId },
-      ...(status === "paused" ? { continuation: { status, stepId, mode: retry ? "retry" : "after" } } : {}) },
+      ...(status === "paused" ? { continuation: { status, stepId,
+        ...(retry ? { mode: "retry", attempt: latest.attempt } : { mode: "after" }) } } : {}) },
     message,
     eventPayload: { routedByStepId: stepId, completedSteps, message }
   });

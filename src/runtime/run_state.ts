@@ -818,7 +818,9 @@ export class AgentFlowRunStateStore {
       }
       const run = this.requireRun(lock.runId);
       const attempts = this.consumedAttempts(lock.runId);
-      if (run.status !== "running") {
+      // An operator may pause an active executor just before it disappears.
+      // Plain resume moves that run to pending before reclaiming the lease.
+      if (run.status !== "running" && !(run.status === "pending" && run.startedAt !== null)) {
         this.database.exec("COMMIT");
         return attempts;
       }
@@ -848,7 +850,7 @@ export class AgentFlowRunStateStore {
       this.appendNextEvent(lock.runId, {
         type: "run.execution_recovered",
         payload: {
-          priorStatus: "running",
+          priorStatus: run.status,
           ...(run.currentStepId === null ? {} : { interruptedStepId: run.currentStepId })
         }
       });
