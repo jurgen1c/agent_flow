@@ -633,7 +633,8 @@ test("a zero-delay synchronous loop yields to a pending pause", async () => {
 
 const gate = (id: string) => ({ id, type: "manual_gate", message: "Proceed?", options: ["approve", "cancel"] });
 
-test("a new loop visit rechecks the guard instead of replaying a previous completion", async () => {
+for (const interrupted of [undefined, "pending", "running"] as const)
+test("a new loop visit rechecks the guard instead of replaying a previous completion, interrupted=" + interrupted, async () => {
   const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
     { id: "repeat", type: "loop", max_iterations: 2, body: [
       gate("a"), { ...gate("b"), short_circuit_if: ["budget.model_calls_remaining == 0"] }, gate("c")
@@ -645,8 +646,19 @@ test("a new loop visit rechecks the guard instead of replaying a previous comple
   for (const next of ["b", "c", "a"]) expect((await act("approve")).snapshot.waiting?.stepId).toBe(next);
   store.upsertBudget({ runId: id, id: "model:model_calls", kind: "model_calls", unit: "calls", used: 1, scope: "run", limit: 1 });
   expect((await act("approve")).snapshot.waiting).toBeNull();
-  const retried = await act("resume");
-  expect(retried.snapshot.waiting).toBeNull();
+  if (interrupted) {
+    store.acquireRunLock(id, "run", { ttlMs: 60_000 });
+    store.transitionRunWithEvent(id, { status: "pending", allowedFrom: ["paused"], event: { type: "run.resume" } });
+    if (interrupted === "running") {
+      store.transitionRunWithEvent(id, { status: "running", allowedFrom: ["pending"], event: { type: "run.started" } });
+    }
+    store.close();
+    store = await openAgentFlowRunState({ cwd });
+    expect((await executeAgentFlowCommandPipeline(store, id, workflow)).status).toBe("paused");
+  } else {
+    await act("resume");
+  }
+  expect(snapshot().waiting).toBeNull();
   expect(store.getRun(id)?.currentStepId).toBe("b");
   expect(store.listFailures(id).filter(failure => failure.classification === "recovery_short_circuit")).toHaveLength(2);
 });
@@ -4541,4 +4553,31 @@ test("handoff and action missing artifact warnings identify the declared field",
   expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
   const warnings = lintAgentFlowWorkflow(workflow).warnings.filter(warning => warning.code === "workflow.lint.artifact.read_before_write");
   expect(warnings.map(warning => warning.path)).toEqual(["steps[0].artifacts", "steps[1].artifacts", "steps[2].artifacts"]);
+});
+
+for (const cliResume of [true, false]) test("operator pause before the first step allows resume, cli=" + cliResume, async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "start", type: "command", command: "echo ran >> trace" }, done
+  ])));
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  const transaction = store.withRunStateTransaction.bind(store);
+  store.withRunStateTransaction = (runId, operation) => {
+    const result = transaction(runId, operation);
+    if (store.getRun(id)?.status === "running") {
+      store.withRunStateTransaction = transaction;
+      store.transitionRunWithEvent(id, { status: "paused", allowedFrom: ["running"], event: { type: "run.paused" } });
+    }
+    return result;
+  };
+  expect((await executeAgentFlowCommandPipeline(store, id, workflow)).status).toBe("paused");
+  expect(store.listSteps(id)).toHaveLength(0);
+  expect(fs.existsSync(file("trace"))).toBe(false);
+  expect(snapshot().actions.find(item => item.action === "resume")?.enabled).toBe(true);
+  if (cliResume) {
+    const resumed = await cli("resume", id);
+    expect(resumed.code, resumed.output).toBe(0);
+  } else {
+    expect((await executeAgentFlowRunAction(store, id, { action: "resume", guard: snapshot().guard })).status).toBe("completed");
+  }
+  expect(fs.readFileSync(file("trace"), "utf8")).toBe("ran\n");
 });

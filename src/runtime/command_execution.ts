@@ -642,8 +642,15 @@ function recoverInterruptedExecution(
   const checkpointedVisit = cursorStepId === undefined
     ? undefined
     : executionCheckpointVisit(run.context.executionCheckpoint, cursorStepId);
+  // A guard can pause on a new cursor before its checkpoint is written.
+  // Older stores without checkpoints must still recover durable effects.
+  const belongsToVisit = (attempt: unknown) =>
+    run.context.executionCheckpoint === undefined ||
+    (checkpointCompletedAttempts !== undefined && typeof attempt === "number"
+      && Number.isSafeInteger(attempt) && attempt > checkpointCompletedAttempts);
   const cursorHasPersistedFailure = cursorStepId !== undefined
     && (latestCursorStep?.status === "failed" || latestCursorStep?.status === "running")
+    && belongsToVisit(latestCursorStep.attempt)
     && latestCursorFailure !== undefined
     && hasUnroutedFailureOrRecoveryDecision(store, lock.runId, cursorStepId, latestCursorFailure);
   const pendingRetryAttemptIndex = cursorHasPersistedFailure
@@ -670,15 +677,16 @@ function recoverInterruptedExecution(
           && mapping(event.payload)?.interruptedStepId === cursorStepId
       ))
   );
-  const completedCursorPayload = latestCursorStep === null
-    ? latestCursorEvent?.type === "step.completed" ? latestCursorEvent.payload : undefined
-    : latestCursorStep.status === "completed" && !pendingCursorCheckpoint ? latestCursorStep.output : undefined;
   const latestCompletionEventAttempt = latestCursorEvent?.type === "step.completed"
     ? mapping(latestCursorEvent.payload)?.attempt
     : undefined;
+  const completedRow = latestCursorStep?.status === "completed" && belongsToVisit(latestCursorStep.attempt);
+  const completedCursorPayload = latestCursorStep === null
+    ? latestCursorEvent?.type === "step.completed" && belongsToVisit(latestCompletionEventAttempt)
+      ? latestCursorEvent.payload : undefined
+    : completedRow ? latestCursorStep.output : undefined;
   if (cursorStepId !== undefined
-      && latestCursorStep?.status === "completed"
-      && !pendingCursorCheckpoint
+      && completedRow
       && latestCompletionEventAttempt !== latestCursorStep.attempt) {
     store.appendRunEvent(lock.runId, {
       type: "step.completed",
@@ -850,15 +858,14 @@ async function runAgentFlowCommandPipeline(
           pausedRouteStepId = cursorStepId;
         } else {
           recoveredCompletedCursorPayload = recoveredExecution?.completedCursorPayload;
-          // A guard can pause a new visit before its execution checkpoint is written.
           const priorAttempts = executionCheckpointCompletedAttempts(existing.context.executionCheckpoint, cursorStepId);
-          if (recoveredExecution === undefined && latest && priorAttempts !== undefined && latest.attempt > priorAttempts) {
+          if (latest && priorAttempts !== undefined && latest.attempt > priorAttempts) {
             const step = cursor.steps[cursor.index]!;
             if (latest.status === "completed") {
               const retryConsult = priorOutput?.resultStatus === "blocked" && normalizedTarget(step.type) === "consult"
                 && recoveredConsultWasBlocked(store, runId, mapping(latest.output));
-              if (!retryConsult) recoveredCompletedCursorPayload = latest.output;
-            } else if (latest.status === "failed" && failureContinues(step)) {
+              recoveredCompletedCursorPayload = retryConsult ? undefined : latest.output;
+            } else if (recoveredExecution === undefined && latest.status === "failed" && failureContinues(step)) {
               // A later routing-limit pause does not undo the durable continuation
               // decision on this attempt. Retry the transition, not the command.
               resumeFailedRoute = store.listFailures(runId).some(failure =>
@@ -3893,7 +3900,14 @@ function serializeRoutingBudget(budget: SuccessfulRoutingBudget): SerializedSucc
 
 export function hasPlainResumeCursor(run: AgentFlowRunRecord): boolean {
   if (run.startedAt === null) return true;
-  if (run.currentStepId !== null) return mapping(run.context.executionRouting) !== undefined;
+  const routing = mapping(run.context.executionRouting);
+  if (run.currentStepId !== null) return routing !== undefined;
+  // Startup persists empty routing before the first step can be claimed.
+  if (run.output === null && run.context.executionCheckpoint === undefined && routing) {
+    const visits = mapping(routing.visits);
+    const attempts = mapping(routing.attempts);
+    return !!visits && !!attempts && !Object.keys(visits).length && !Object.keys(attempts).length;
+  }
   const output = mapping(run.output);
   const route = mapping(output?.continuation) ?? mapping(output?.terminalRoute);
   return route?.status === "paused" && normalizedTarget(route.stepId) !== undefined
