@@ -3474,3 +3474,28 @@ test("simulated receipt evidence uses the live JSON size without a trailing newl
   expect(simulate(2_097_152).status).toBe("completed");
   expect(simulate(2_097_153).status).toBe("unresolved");
 });
+
+test("an isolated adapter cannot override an HTTP target in doctor or at run time", async () => {
+  const program = file("wrapper");
+  fs.writeFileSync(program, '#!/bin/sh\necho \'{"outputs":{"plan.md":"result"}}\'', { mode: 0o700 });
+  const configPath = file("installer.yml");
+  const select = (target: string) => write(".agent-flow.yml", { version: 1,
+    providers: { writer: { kind: "frontier", target } }, integrations: { writer: "wrapper" } });
+  write("installer.yml", { version: 1, targets: {
+    native: { driver: "codex-cli", kind: "frontier", model: "base", enabled: true },
+    remote: { driver: "openai-responses", kind: "frontier", model: "remote", api_key_env: "AF_EXAMPLE_MODEL", enabled: true }
+  }, integration_targets: { wrapper: { driver: "isolated", program } } });
+  select("remote");
+  const doctor = await cli("providers", "doctor", "--config", configPath);
+  expect(doctor.code, doctor.output).toBe(2);
+  expect(doctor.output).toMatch(/isolated.*native/i);
+  select("native");
+  fs.writeFileSync(file("prompt.md"), "Write a plan.");
+  write("flow.yml", definition([{ id: "draft", type: "session_request", session: "author",
+    prompt: "prompt.md", context: { task: "Draft" }, inputs: [], outputs: ["plan.md"] }], { limits: { max_frontier_calls: 2 },
+    sessions: { author: { provider: "writer" } } }));
+  const run = await cli("run", "flow.yml", "--id", id, "--config", configPath, "--provider", "writer=remote");
+  expect(run.code, run.output).toBe(1);
+  expect(run.output).toMatch(/isolated.*native/i);
+  expect(store.getRun(id)).toBeNull();
+});

@@ -5,7 +5,6 @@ import path from "node:path";
 import type { AgentFlowRunStateStore, AgentFlowRunStateValue, WriteAgentFlowArtifactInput } from "./run_state";
 import type { AgentFlowWorkflow, AgentFlowWorkflowStep } from "./workflow";
 import type { AgentFlowSessionProviderRegistry, AgentFlowSessionProviderAdapter } from "./session_request";
-import { redactAgentFlowSensitiveText } from "./failure_payload";
 import { checkExternalEvidence, isSafeIntegrationJson, MAX_EXTERNAL_EVIDENCE_BYTES } from "./execution_security";
 import { compareApprovalRecency, latestStaleApprovalStepIds } from "./approval_state";
 import type { AgentFlowConfiguredTarget } from "./provider_config";
@@ -121,7 +120,7 @@ export function integrationTargets(global: unknown = {}, repo: unknown = {}, ali
     )
       throw new Error("Integration settings must be non-secret single-line strings.");
     const target = { ...value, settings } as Target;
-    if (redactAgentFlowSensitiveText(JSON.stringify(settings)) !== JSON.stringify(settings))
+    if (!isSafeIntegrationJson(settings, JSON.stringify(settings)))
       throw new Error("Sensitive integration settings are not allowed.");
     if (target.endpoint !== undefined) {
       const url = new URL(target.endpoint);

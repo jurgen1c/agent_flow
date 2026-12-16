@@ -438,3 +438,22 @@ test("blank Slack messages are rejected without a delivery claim", async () => {
     expect(slack.requests).toHaveLength(0);
   }
 });
+
+test("program settings reject embedded credential objects before approval", () => {
+  const configure = (payload: string) => integrationTargets({ tool: { driver: "program", program: "/installer",
+    settings: { payload } } }, { post: "tool" });
+  expect(() => configure(JSON.stringify({ destination: "example" }))).not.toThrow();
+  expect(() => configure(JSON.stringify({ password: "sample" }))).toThrow(/sensitive integration settings/i);
+  expect(() => configure(JSON.stringify({ nested: JSON.stringify({ password: "sample" }) }))).toThrow(/sensitive/i);
+});
+
+test("blank Jira text never claims an action or requests metadata", async () => {
+  for (const driver of ["jira.create", "jira.update", "jira.comment"] as const) {
+    for (const text of ["", " \n\t"]) {
+      const jira = mock(driver, { project: "EX", type: "1", summary: "task", issue: "EX-1" }, [], text);
+      await expect(jira.send()).rejects.toThrow(/empty/i);
+      expect(jira.requests).toHaveLength(0);
+      expect(jira.count()).toBe(0);
+    }
+  }
+});

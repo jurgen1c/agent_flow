@@ -312,6 +312,7 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
     };
   }
   if (driver.startsWith("jira.")) {
+    if (!text.trim()) throw new Error("Jira text cannot be empty.");
     const jira = (suffix: string, body?: unknown, method?: string) =>
       request(required(endpoint), "/rest/api/3/issue" + suffix, body, method);
     const doc = { type: "doc", version: 1, content: [{ type: "paragraph", content: [{ type: "text", text }] }] };

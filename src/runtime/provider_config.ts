@@ -152,6 +152,10 @@ export function loadAgentFlowProviderCatalog(
         `Alias kind ${definition.kind} cannot resolve to ${config.kind} target ${JSON.stringify(targetName)}.`
       );
     }
+    if (integrations[alias]?.driver === "isolated" && config.driver !== "codex-cli" && config.driver !== "claude-code") {
+      throw configError(repoConfigPath, `integrations.${alias}`,
+        "An isolated adapter requires a native codex-cli or claude-code provider target.");
+    }
     bindings[alias] = Object.freeze({
       alias,
       target: targetName,
