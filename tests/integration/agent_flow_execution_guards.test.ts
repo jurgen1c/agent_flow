@@ -5409,3 +5409,63 @@ test("fixture adapters use the persisted run ID for padded CLI input", async () 
   expect(execution.code, execution.output).toBe(0);
   expect(store.readArtifact(id, "x.md").content.toString()).toBe("ok");
 });
+
+test("offline parallel isolation is checked before reserving a run ID", async () => {
+  const workflow = reviewCycle("cancel");
+  workflow.steps = [gate("begin"), workflow.steps[0]!];
+  workflow.limits = { max_frontier_calls: 4 };
+  workflow.sessions = { author, left: { ...reviewer, provider: "native" }, right: reviewer };
+  write("flow.yml", workflow);
+  write("fixture.json", { artifacts: { "patch.md": "patch" } });
+  const providers = { native: { target: "model", kind: "frontier" } };
+  write(".agent-flow.yml", { version: 1, providers });
+  const program = file("isolated");
+  fs.writeFileSync(program, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+  write("installer.yml", { version: 1, targets: { model: { driver: "codex-cli", kind: "frontier", model: "test", enabled: true } },
+    integration_targets: { wrap: { driver: "isolated", program } } });
+  const start = () => cli("run", "flow.yml", "--id", id, "--config", "installer.yml", "--fixture", "fixture.json");
+  const denied = await start();
+  expect(denied.output).toContain("isolation");
+  expect(store.getRun(id)).toBeNull();
+  write(".agent-flow.yml", { version: 1, providers, integrations: { native: "wrap" } });
+  const retry = await start();
+  expect(retry.code, retry.output).toBe(3);
+  expect(snapshot().waiting?.stepId).toBe("begin");
+});
+
+for (const stage of ["gate", "plain", "interrupted", "run"]) test("resume pins the replacement fixture before executing, stage=" + stage, async () => {
+  write("flow.yml", definition([
+    stage === "gate" ? gate("begin") : { id: "begin", type: "command", command: "true", then: "pause" },
+    { id: "hold", type: "command", command: "while [ ! -e ready ]; do sleep .02; done", timeout_seconds: 3 },
+    { id: "draft", type: "session_request", session: "writer", prompt: "prompt.md",
+      inputs: [], context: { task: "write" }, outputs: ["x.md"] }
+  ], { sessions: { writer: { provider: "fixture" } } }));
+  fs.writeFileSync(file("prompt.md"), "Write.");
+  for (const name of ["previous", "replacement"]) write(name + ".json", { steps: { draft: { outputs: { "x.md": name } } } });
+  const begin = await cli("run", "flow.yml", "--id", id, "--fixture", "previous.json");
+  expect(begin.code, begin.output).toBe(3);
+  const resume = (...args: string[]) => cli("resume", id, ...args, "--fixture", "replacement.json");
+  if (stage === "gate") {
+    expect((await resume("--outcome", "unknown")).code).not.toBe(0);
+    expect(store.getRun(id)?.context.cliFixturePath).toBe(file("previous.json"));
+  }
+  if (stage === "interrupted" || stage === "run") {
+    store.acquireRunLock(id, "run", { ttlMs: 60_000 });
+    store.transitionRunWithEvent(id, { status: "running", allowedFrom: ["paused"], event: { type: "run.resume" } });
+    store.updateRun(id, { currentStepId: "hold" });
+    store.close();
+    store = await openAgentFlowRunState({ cwd });
+  }
+  const execution = stage === "gate" ? resume("--outcome", "approve")
+    : stage === "run" ? cli("run", "flow.yml", "--id", id, "--fixture", "replacement.json") : resume();
+  try {
+    for (let n = 0; n < 150 && !store.latestStepRecoveryState(id, "hold"); n++) await Bun.sleep(10);
+    expect(store.getRun(id)?.currentStepId).toBe("hold");
+    expect(store.getRun(id)?.context.cliFixturePath).toBe(file("replacement.json"));
+  } finally {
+    fs.writeFileSync(file("ready"), "");
+    const result = await execution;
+    expect(result.code, result.output).toBe(0);
+  }
+  expect(store.readArtifact(id, "x.md").content.toString()).toBe("replacement");
+});

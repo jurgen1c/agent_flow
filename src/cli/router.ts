@@ -1,6 +1,6 @@
 import { integrationPin, ready, checkBoundaries } from "../runtime/integrations";
 import { hasInterruptedExecution, reachableProviderBindingWorkflows } from "../runtime/command_execution";
-import { executionBlockers } from "../runtime/validation";
+import { executionBlockers, executionPreflight } from "../runtime/validation";
 import {
   resolveResumeRuntime,
   missingDirectMcp,
@@ -609,7 +609,8 @@ async function runLifecycleCommand(
           stderr: `Agent Flow run failed: ${workflowPath} (${invalidConfiguredWorkflow.workflow.name})\n${formatAgentFlowWorkflowIssues(invalidConfiguredWorkflow.validation.errors)}`
         };
       }
-      const blockers = configuredValidations.flatMap(({ workflow }) => executionBlockers(workflow));
+      const preflights = registeredWorkflows.map(workflow => ({ workflow, ...executionPreflight(workflow) }));
+      const blockers = preflights.flatMap(result => result.blockers);
       if (blockers.length) return { exitCode: 2, stderr: blockers.join("\n") };
       if (usesFixtureProvider && fixture === null) {
         return {
@@ -650,8 +651,10 @@ async function runLifecycleCommand(
           ? existingRun.context.agentFlowInitialContext
           : {};
       const providers = createAgentFlowConfiguredProviderRegistry(catalog, { env: options.env });
-      if (livePin !== undefined || workflowResult!.workflow.steps.some(s => s.type === "external_action"))
-        checkBoundaries(workflowResult!.workflow,providers,livePin);
+      if (resolved.adapter) providers.register("fixture", resolved.adapter);
+      for (const { workflow, reachableGroups } of preflights) {
+        checkBoundaries(workflow, providers, livePin, reachableGroups);
+      }
       const result = createAgentFlowLifecycleRun(store, {
         id: runArgs.runId,
         workflow: workflowResult!.workflow,
@@ -659,13 +662,15 @@ async function runLifecycleCommand(
         context: initialContext,
         allowInterruptedRecovery: true
       });
-      if (resolved.adapter) providers.register("fixture", resolved.adapter);
       const terminalNotifications: string[] = [];
       const notifications = createAgentFlowNotificationRegistry({
         terminal: (notification) => {
           terminalNotifications.push(notification.message);
         }
       });
+      if (usesFixtureProvider && runArgs.fixturePath !== undefined && hasInterruptedExecution(result.run)) {
+        store.resumeFixtureOverride = { runId: result.run.id, path: path.resolve(options.cwd ?? process.cwd(), runArgs.fixturePath) };
+      }
       const execution = await executeAgentFlowCommandPipeline(
         store,
         result.run.id,
@@ -676,6 +681,7 @@ async function runLifecycleCommand(
         notifications,
         workflows,
         fixture === null ? undefined : () => {
+          if (result.run.status !== "pending" || hasInterruptedExecution(result.run)) return;
           if (usesFixtureProvider && runArgs.fixturePath !== undefined) {
             store!.updateRun(result.run.id, {
               context: {
@@ -684,7 +690,6 @@ async function runLifecycleCommand(
               }
             });
           }
-          if (result.run.status !== "pending" || hasInterruptedExecution(result.run)) return;
           for (const [index, [artifactPath, value]] of Object.entries(fixture.artifacts)
             .sort(([left], [right]) => left.localeCompare(right)).entries()) {
             store!.writeArtifact({
@@ -772,6 +777,9 @@ async function runLifecycleCommand(
           terminalNotifications.push(notification.message);
         }
       });
+      if (usesFixtureProvider && resumeArgs.fixturePath !== undefined) {
+        store.resumeFixtureOverride = { runId, path: path.resolve(options.cwd ?? process.cwd(), resumeArgs.fixturePath) };
+      }
       const execution = response === undefined && !hasInterruptedExecution(run)
         ? await executeAgentFlowRunAction(store, runId, {
             action: "resume", guard: buildAgentFlowRunActionSnapshot(store, runId).guard
@@ -779,15 +787,6 @@ async function runLifecycleCommand(
         : await resumeAgentFlowCommandPipeline(
             store, runId, persistedWorkflow, response, undefined, providers, undefined, notifications, workflows
           );
-      if (usesFixtureProvider && resumeArgs.fixturePath !== undefined && execution.status === "paused") {
-        const resumedRun = requireRun(store, runId);
-        store.updateRun(runId, {
-          context: {
-            ...resumedRun.context,
-            cliFixturePath: path.resolve(options.cwd ?? process.cwd(), resumeArgs.fixturePath)
-          }
-        });
-      }
       const lines = [
         `Resumed Agent Flow run ${runId}.`,
         `Status: ${execution.status}`,

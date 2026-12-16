@@ -860,6 +860,7 @@ export class AgentFlowRunStateStore {
          WHERE id = ? AND status = 'running'`,
         [timestamp, lock.runId]
       );
+      this.persistResumeFixture();
       this.appendNextEvent(lock.runId, {
         type: "run.execution_recovered",
         payload: {
@@ -1129,6 +1130,9 @@ export class AgentFlowRunStateStore {
       this.finalizationArtifactWrites = new Set();
       this.finalizationArtifactDeletions = new Set();
       const result = invoke();
+      // Decision handlers replace their waiting context after transitioning.
+      // Pin the fixture against that final context, in the same transaction.
+      if (this.resumeAccepted) this.persistResumeFixture();
       this.database.exec("COMMIT");
       databaseCommitted = true;
       this.finalizationCommitActions.forEach((action) => action());
@@ -1144,6 +1148,7 @@ export class AgentFlowRunStateStore {
       throw error;
     } finally {
       if (transactionStarted) {
+        this.resumeAccepted = false;
         this.finalizationTransactionActive = false;
         this.finalizationCommitActions = [];
         this.finalizationRollbackActions = [];
@@ -1212,7 +1217,24 @@ export class AgentFlowRunStateStore {
   // transaction as its first mutation, never by observing another executor.
   actionRequest?: { runId: string; id: string; action: string; acceptedRunId?: string; settledPause?: boolean };
 
+  // CLI stores are scoped to one invocation. A child may consume the first
+  // decision under the parent's lease, but the override belongs to the run
+  // explicitly resumed, leaving any child-specific binding intact.
+  resumeFixtureOverride?: { runId: string; path: string };
+  private resumeAccepted = false;
+
+  private persistResumeFixture() {
+    const binding = this.resumeFixtureOverride;
+    if (!binding) return;
+    const run = this.requireRun(binding.runId);
+    this.database.run("UPDATE runs SET context_json = ?, updated_at = ? WHERE id = ?", [
+      stableJson({ ...run.context, cliFixturePath: binding.path }), currentTimestamp(this.now), run.id
+    ]);
+    this.resumeFixtureOverride = undefined;
+  }
+
   recordActionTransition(runId: string, status: AgentFlowRunStatus) {
+    if (this.resumeFixtureOverride && this.finalizationTransactionActive) this.resumeAccepted = true;
     const request = this.actionRequest;
     if (!request) return;
     this.acceptActionRequest(runId);
