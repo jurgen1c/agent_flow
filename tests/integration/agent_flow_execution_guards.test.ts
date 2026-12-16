@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import { createHash } from "node:crypto";
 import os from "node:os";
@@ -2101,7 +2101,7 @@ test("interrupted parent bounds a direct child resume without a waiting record, 
 for (const phase of ["resolved", "unresolved", "publishing", "finalizing", "settling"]) test("expired arbitration cannot publish or retry, " + phase, async () => {
   const workflow = reviewCycle("cancel");
   const body = [workflow.steps[0]!, { id: "route", type: "condition", if: 'artifacts.left.status == "changes_requested"', then: "reviews", else: "complete" }];
-  workflow.steps = [{ id: "timer", type: "loop", max_duration_seconds: 0.2, max_iterations: 1, body }];
+  workflow.steps = [{ id: "timer", type: "loop", max_duration_seconds: 10, max_iterations: 1, body }];
   workflow.limits = { max_recovery_cycles: 1, max_model_calls: 6 };
   Object.assign(workflow.sessions!, { arbiter: { ...reviewer, role: "arbiter" } });
   Object.assign(workflow.collaboration!, { on_disagreement: { strategy: "arbiter", arbiter: "arbiter", max_rounds: 2 } });
@@ -2111,11 +2111,15 @@ for (const phase of ["resolved", "unresolved", "publishing", "finalizing", "sett
   const paths: string[] = [];
   const transfer = { evidence: [{ path: "patch.md", checksum: store.getArtifact(id, "patch.md")!.checksum }] };
   store.updateRun(id, { context: { ...store.getRun(id)!.context, handoffs: { arbiter: transfer } } });
+  // Advance the deadline clock at the exact boundary under test. Real
+  // filesystem latency must not consume the budget before arbitration.
+  const start = Date.now();
+  const expire = () => clock.mockReturnValue(start + 10_001);
   if (phase === "publishing") {
     const publish = store.writeArtifactsAtomically.bind(store);
     store.writeArtifactsAtomically = inputs => {
       const result = publish(inputs);
-      if (paths.length) Bun.sleepSync(260);
+      if (paths.length) expire();
       return result;
     };
   } else if (phase === "finalizing" || phase === "settling") {
@@ -2123,19 +2127,21 @@ for (const phase of ["resolved", "unresolved", "publishing", "finalizing", "sett
     store.appendRunEvent = (runId, event) => {
       append(runId, event);
       if (event.type === (phase === "settling" ? "collaboration.disagreement.resolved" : "collaboration.disagreement.round_completed"))
-        Bun.sleepSync(260);
+        expire();
     };
   }
   const providers = createAgentFlowSessionProviderRegistry().register("fixture", async request => {
     if (request.kind === "disagreement") {
       paths.push(request.outputs[0]!);
-      if (phase === "resolved" || phase === "unresolved") await Bun.sleep(260);
+      if (phase === "resolved" || phase === "unresolved") expire();
       return { outputs: { [request.outputs[0]!]: JSON.stringify(phase !== "unresolved"
         ? { status: "resolved", decision: "approved", rationale: "OK" } : { status: "unresolved", rationale: "Tied" }) } };
     }
     return { outputs: { [request.outputs[0]!]: JSON.stringify({ status: "changes_requested", findings: [{ summary: "Revise" }] }) } };
   });
-  const result = await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers);
+  const clock = spyOn(Date, "now").mockReturnValue(start);
+  const result = await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers)
+    .finally(() => clock.mockRestore());
   expect(paths).toHaveLength(1);
   if (phase === "settling") {
     expect(store.listEvents(id).some(e => e.type === "collaboration.disagreement.resolved")).toBe(false);
