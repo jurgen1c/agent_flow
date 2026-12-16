@@ -372,7 +372,7 @@ export function buildAgentFlowRunActionSnapshot(
   // and all completion, promotion and privileged operation checks in force.
   const renewing = interactionKind === "approval" && activeApproval?.status === "requested"
     && staleApprovals.length > 0 && staleApprovals.length === staleInWaitingRun.length
-    && renewingSharedEvidence(approvals, activeApproval, staleInWaitingRun);
+    && approvalEvidenceValid && renewingSharedEvidence(store, approvals, activeApproval, staleInWaitingRun);
   const actions = actionAvailability(
     run,
     waitingRun,
@@ -780,23 +780,26 @@ function validatedApprovalEvidence(
 }
 
 function renewingSharedEvidence(
+  store: AgentFlowRunStateStore,
   approvals: AgentFlowApprovalRecord[],
   current: AgentFlowApprovalRecord,
   stale: AgentFlowRunActionSnapshot["staleApprovals"]
 ): boolean {
-  const evidence = current.context.evidence;
-  if (!Array.isArray(evidence)) return false;
   const replacing = approvals.some(previous => previous.stepId === current.stepId && previous.status === "stale"
     && approvalAttempt(previous.id) < approvalAttempt(current.id));
   if (!replacing) return false;
-  const paths = new Set(evidence.flatMap(entry =>
-    entry && typeof entry === "object" && !Array.isArray(entry) && typeof entry.path === "string" ? [entry.path] : []));
+  const dependencies = (approval: AgentFlowApprovalRecord) => {
+    const evidence = approval.context.evidence;
+    const paths = Array.isArray(evidence) ? evidence.flatMap(entry =>
+      entry && typeof entry === "object" && !Array.isArray(entry) && typeof entry.path === "string" ? [entry.path] : []) : [];
+    if (approval.stepId) paths.push(...store.approvalInvalidationPaths(approval.runId, approval.stepId));
+    return paths;
+  };
+  const paths = new Set(dependencies(current));
   return stale.every(item => {
     const prior = approvals.find(candidate => candidate.id === item.id);
     if (prior?.status !== "stale" || !prior.stepId || prior.stepId === current.stepId) return false;
-    const shared = prior.context.evidence;
-    return Array.isArray(shared) && shared.some(entry =>
-      entry && typeof entry === "object" && !Array.isArray(entry) && typeof entry.path === "string" && paths.has(entry.path));
+    return dependencies(prior).some(path => paths.has(path));
   });
 }
 

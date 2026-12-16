@@ -1675,6 +1675,16 @@ function validateSessionReferences(
   }
 }
 
+export function invalidLoopBounds(step: AgentFlowWorkflowStep): string[] {
+  return ["max_iterations", "max_duration_seconds", "max_duration_minutes", "every_seconds"].filter(field => {
+    const value = step[field];
+    if (value === undefined) return false;
+    if (typeof value !== "number" || value < 0 || (value === 0 && field !== "every_seconds")) return true;
+    if (field === "max_iterations") return !Number.isSafeInteger(value);
+    return !Number.isFinite(value * (field === "max_duration_minutes" ? 60_000 : 1_000));
+  });
+}
+
 function validateLoopBounds(contexts: StepContext[], errors: AgentFlowWorkflowIssue[]): void {
   for (const context of contexts) {
     if (context.type !== "loop") {
@@ -1685,13 +1695,8 @@ function validateLoopBounds(contexts: StepContext[], errors: AgentFlowWorkflowIs
       addStepIssue(errors, context, "workflow.loop.on_failure.unsupported", "on_failure",
         "Loop limits are terminal and do not support on_failure. Configure failure handling on body steps.");
     }
-    for (const field of ["max_iterations", "max_duration_seconds", "max_duration_minutes", "every_seconds"]) {
-      const value = context.step[field];
-      if (value !== undefined && (typeof value !== "number" || !Number.isFinite(value)
-          || value < 0 || (value === 0 && field !== "every_seconds")
-          || (field === "max_iterations" && !Number.isSafeInteger(value)))) {
-        addStepIssue(errors, context, "workflow.loop.bound.invalid", field, `Invalid loop ${field}.`);
-      }
+    for (const field of invalidLoopBounds(context.step)) {
+      addStepIssue(errors, context, "workflow.loop.bound.invalid", field, `Invalid loop ${field}.`);
     }
     const bounded = ["max_iterations", "max_duration_seconds", "max_duration_minutes"]
       .some((field) => typeof context.step[field] === "number" && Number(context.step[field]) > 0);

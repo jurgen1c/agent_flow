@@ -1,5 +1,5 @@
 import { recoveryDuration } from "./recovery";
-import { executionBlockers, validHandoffSessions } from "./validation";
+import { executionBlockers, invalidLoopBounds, validHandoffSessions } from "./validation";
 import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
 import type {
@@ -1928,6 +1928,11 @@ function* loopControl(
   id: string,
   state: SimulationState
 ): SimulationWorker {
+  const [invalid] = invalidLoopBounds(step);
+  if (invalid) {
+    addUnresolved(state, id, `Invalid loop ${invalid}.`);
+    return { kind: "terminal", status: "unresolved" };
+  }
   // Only a condition or an earlier duration timeout can shorten a counted loop.
   const counted = step.until === undefined && typeof step.max_iterations === "number"
     && stepFixture.loop_termination !== "max_duration";

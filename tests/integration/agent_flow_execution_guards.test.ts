@@ -5194,18 +5194,24 @@ test("deployment proposals verify the actual staging receipt producer", () => {
   expect(() => describeAction(store, id, workflow, workflow.steps[4]!, providers)).toThrow(/verifier/);
 });
 
-for (const skip of [false, true]) test("inspector renews sequential approvals over shared loop evidence, skip=" + skip, async () => {
+for (const watched of ["neither", "first", "second", "both"]) for (const skip of [false, true])
+test("inspector renews sequential approvals over shared loop evidence, watched=" + watched + ", skip=" + skip, async () => {
+  const names = ["first", "second"];
+  const watches = (name: string) => watched === "both" || watched === name;
+  const approvals = Object.fromEntries(names.filter(watches).map(name => [name, { invalidated_by: ["draft.md"] }]));
   const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
     { id: "loop", type: "loop", max_iterations: 2, body: [
       { id: "write", type: "command", command: "echo draft >> draft.md", outputs: ["draft.md"], overwrite: true },
-      ...["first", "second"].map(name => ({ id: name, type: "approval", reviewer: "human", artifacts: ["draft.md"],
-        on_reject: "complete" }))
+      ...names.map(name => ({ id: name, type: "approval", reviewer: "human",
+        artifacts: [watches(name) ? name + ".md" : "draft.md"], on_reject: "complete" }))
     ] }, done
-  ])));
+  ], { approvals })));
   expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
   createAgentFlowLifecycleRun(store, { id, workflow });
+  for (const name of names.filter(watches)) store.writeArtifact({ runId: id, id: name, path: name + ".md",
+    content: "Summary", contentType: "text/plain", kind: "fixture" });
   await executeAgentFlowCommandPipeline(store, id, workflow);
-  for (const name of ["first", "second", "first", "second"]) {
+  for (const name of [...names, ...names]) {
     const current = snapshot();
     expect(current.waiting?.stepId).toBe(name);
     if (name === "first" && current.waiting?.approvalId?.endsWith("attempt-2")) {
@@ -5288,4 +5294,19 @@ for (const connected of [false, true]) test("workspace checks apply only to down
   const proposal = () => describeAction(store, id, workflow, workflow.steps[4]!, providers);
   if (connected) expect(proposal).toThrow(/original verification receipt/);
   else expect(proposal()).toContain("send");
+});
+
+for (const field of ["max_duration_minutes", "max_duration_seconds", "every_seconds"])
+test("loop bounds reject millisecond overflow in " + field, () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "loop", type: "loop", ...(field === "every_seconds" ? { max_iterations: 2 } : {}),
+      [field]: 0.025, body: [{ id: "work", type: "command", command: "true" }] }
+  ])));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  // Programmatic callers can supply numbers outside the YAML parser's range.
+  workflow.steps[0]![field] = 1e308;
+  expect(validateAgentFlowWorkflow(workflow).errors.map(issue => issue.code)).toContain("workflow.loop.bound.invalid");
+  const sim = simulateAgentFlowWorkflow(workflow, { steps: { loop: { iterations: 2 } } });
+  expect(sim.status).toBe("unresolved");
+  expect(sim.visitedSteps.map(step => step.id)).toEqual(["loop"]);
 });

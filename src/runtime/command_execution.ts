@@ -31,6 +31,7 @@ import {
 import {
   agentFlowCommandUnsafeReason,
   executionPreflight,
+  invalidLoopBounds,
   formatAgentFlowWorkflowIssues,
   MAX_AGENT_FLOW_COMMAND_RETRIES,
   MAX_AGENT_FLOW_COMMAND_TIMEOUT_SECONDS,
@@ -788,7 +789,7 @@ async function runAgentFlowCommandPipeline(
     }
     const first = Array.isArray(step.body) ? step.body[0] : undefined;
     const body = isWorkflowStep(first) ? stepLocations.get(requiredStepId(first))?.steps : undefined;
-    if (!body || ![step.max_iterations, step.max_duration_seconds, step.max_duration_minutes]
+    if (!body || invalidLoopBounds(step).length || ![step.max_iterations, step.max_duration_seconds, step.max_duration_minutes]
         .some((value) => typeof value === "number" && Number.isFinite(value) && value > 0)) {
       throw new AgentFlowRunStateError("Loop requires a body and a positive bound.", "AGENT_FLOW_WORKFLOW_INVALID");
     }
