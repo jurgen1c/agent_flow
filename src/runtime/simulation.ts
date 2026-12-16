@@ -496,11 +496,25 @@ function runSequence(
   return { kind: "done" };
 }
 
-function simulatedInputText(state: SimulationState, artifact: string, value: AgentFlowYamlValue): string {
-  if (typeof value === "string") return value;
+function simulatedProducerType(state: SimulationState, artifact: string) {
   const producer = state.artifactProducers.get(artifact);
   const location = producer === undefined ? undefined : state.stepLocations.get(producer);
-  const receipt = location && nonEmptyString(location.steps[location.index]?.type) === "external_action";
+  return location && nonEmptyString(location.steps[location.index]?.type);
+}
+
+function simulatedContentType(state: SimulationState, artifact: string, value: AgentFlowYamlValue | undefined) {
+  switch (simulatedProducerType(state, artifact)) {
+    case "input_request": return typeof value === "string" ? "text/plain" : "application/json";
+    case "approval":
+    case "decision_record":
+    case "external_action": return "application/json";
+    default: return undefined;
+  }
+}
+
+function simulatedInputText(state: SimulationState, artifact: string, value: AgentFlowYamlValue): string {
+  if (typeof value === "string") return value;
+  const receipt = simulatedProducerType(state, artifact) === "external_action";
   return JSON.stringify(value) + (receipt ? "" : "\n");
 }
 
@@ -590,8 +604,9 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
       for (const entry of external.artifacts) {
         const path = canonicalArtifactName(String(entry));
         const value = state.artifactValues.get(path);
-        if (value === undefined) preflightAgentFlowTextInputPath(state.workflow, "External action evidence", path);
-        else total = checkExternalEvidence(state.workflow, path, simulatedInputText(state, path, value), total);
+        const contentType = simulatedContentType(state, path, value);
+        if (value === undefined) preflightAgentFlowTextInputPath(state.workflow, "External action evidence", path, contentType);
+        else total = checkExternalEvidence(state.workflow, path, simulatedInputText(state, path, value), total, contentType);
       }
     } catch {
       state.visitedSteps.at(-1)!.outcome = "failed";
@@ -2040,6 +2055,7 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
   const startedAt = state.elapsedMs;
   const concurrency = Math.max(1, Number(step.max_concurrency ?? 2));
   const availableAt: number[] = [];
+  let failFastAt = Infinity;
 
   for (const entries of [step.branches, step.body, step.steps]) {
     if (!Array.isArray(entries)) continue;
@@ -2048,9 +2064,10 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
       const worker = availableAt.length < concurrency ? availableAt.length :
         availableAt.reduce((earliest, time, index) => time < availableAt[earliest]! ? index : earliest, 0);
       state.elapsedMs = availableAt[worker] ?? startedAt;
-      // Even the earliest available worker would start after the timeout.
-      // Keep results from branches that actually started before the deadline.
-      if (state.elapsedMs >= state.loopDeadlineMs) break;
+      // Keep work already running when a sibling failed, but do not
+      // dispatch queued work at or after the first failure.
+      if (state.elapsedMs >= state.loopDeadlineMs ||
+          (availableAt[worker] !== undefined && state.elapsedMs >= failFastAt)) break;
       state.handoffs = new Map(initialHandoffs);
       state.artifacts = new Set(initialArtifacts);
       state.artifactValues = new Map(initialArtifactValues);
@@ -2091,6 +2108,9 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
         if (control.kind !== "done") break;
       }
       availableAt[worker] = state.elapsedMs;
+      if (step.strategy === "fail_fast" && control.kind === "terminal" && control.status !== "completed") {
+        failFastAt = Math.min(failFastAt, state.elapsedMs);
+      }
       if (reviews && control.kind === "terminal" && control.status !== "completed") {
         // Review outputs and consumed transfers are committed as one unit.
         rollbackBranches();
@@ -2174,7 +2194,10 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
       }
       // A branch cannot route the group past a deadline reached by another
       // worker, regardless of which branch was declared first.
-      if (finalControl.kind === "done" || (control.kind === "terminal" && control.status === "timed_out")) {
+      if (finalControl.kind === "done" || (control.kind === "terminal" && (
+        control.status === "timed_out" || (step.strategy === "fail_fast" && control.status !== "completed" &&
+          (finalControl.kind !== "terminal" || finalControl.status === "completed"))
+      ))) {
         finalControl = control;
       }
     }

@@ -750,33 +750,45 @@ function previewText(store: AgentFlowRunStateStore, artifact: AgentFlowArtifactR
   return redactAgentFlowSensitiveText(sanitized.value);
 }
 
-// Copies have their own kind and may be renamed. Follow the recorded
-// source, including older copies, without changing inspection state.
-function previewAllowed(store: AgentFlowRunStateStore, artifact: AgentFlowArtifactRecord, raw: string, text: string): boolean {
+// Verify every source without changing inspection state. Copies can be
+// renamed and transforms can expose data in a different format.
+function verifiedPreview(store: AgentFlowRunStateStore, artifact: AgentFlowArtifactRecord) {
   const seen = new Set<string>();
+  let preview: { text: string; redacted: boolean } | undefined;
+  let transformed = false;
   for (;;) {
     const path = artifact.declaredPath;
     const key = JSON.stringify([artifact.runId, artifact.id]);
     if (seen.has(key) || artifact.kind === "input_request" || agentFlowPathLooksSensitive(path) ||
         path.split(/[/.]/).some(agentFlowInputKeyLooksSensitive) ||
-        /(?:^|\/)\.env(?:$|\.)|\.(?:pem|key|p12)$/i.test(path)) return false;
-    if (seen.size > 0) {
-      store.readArtifactRecordForInspection(artifact, { maxBytes: 128 * 1024 });
-      // Equal checksums bind the bytes. A rename or a different workflow
-      // may still change the required redaction or prohibit this format.
-      const sourceText = previewText(store, artifact, raw);
-      if (sourceText !== raw && sourceText !== text) return false;
-    }
+        /(?:^|\/)\.env(?:$|\.)|\.(?:pem|key|p12)$/i.test(path) ||
+        !["available", "overwritten"].includes(artifact.status)) return null;
     seen.add(key);
+    const snapshot = store.readArtifactRecordForInspection(artifact, { maxBytes: 128 * 1024 });
+    const raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(snapshot.content);
+    if (raw.includes("\0") || raw.includes("PRIVATE KEY-----")) return null;
+    const text = previewText(store, artifact, raw);
+    if (text === null) return null;
+    // Redaction can be compared across byte-identical copies only.
+    if (!preview) preview = { text, redacted: text !== raw };
+    else if (text !== raw && (transformed || text !== preview.text)) return null;
     const meta = artifact.metadata;
+    if (artifact.kind === "artifact_transform") {
+      if (typeof meta.input !== "string" || typeof meta.inputChecksum !== "string") return null;
+      const source = store.getArtifactMetadataForInspection(artifact.runId, meta.input);
+      if (!source || source.checksum !== meta.inputChecksum) return null;
+      transformed = true;
+      artifact = source;
+      continue;
+    }
     const attachment = artifact.kind === "failure_attachment" && typeof meta.sourcePath === "string";
     const run = attachment ? artifact.runId : meta.parentRunId ?? meta.childRunId ?? meta.recoveryRunId;
     const sourceId = meta.sourceArtifactId ?? meta.childArtifactId ?? meta.recoveryArtifactId;
-    if (run === undefined && sourceId === undefined) return true;
+    if (run === undefined && sourceId === undefined) return preview;
     const sourcePath = meta.sourcePath ?? path;
-    if (typeof run !== "string" || typeof sourcePath !== "string") return false;
+    if (typeof run !== "string" || typeof sourcePath !== "string") return null;
     const source = store.getArtifactMetadataForInspection(run, sourcePath);
-    if (!source || (!attachment && source.id !== sourceId) || source.checksum !== artifact.checksum) return false;
+    if (!source || (!attachment && source.id !== sourceId) || source.checksum !== artifact.checksum) return null;
     artifact = source;
   }
 }
@@ -784,14 +796,10 @@ function previewAllowed(store: AgentFlowRunStateStore, artifact: AgentFlowArtifa
 export function inspectionPreview(store: AgentFlowRunStateStore, runId: string, path: string, checksum: string) {
   if (!isNormalizedStaticAgentFlowArtifactPath(path) || !/^sha256:[0-9a-f]{64}$/.test(checksum)) return null;
   const artifact = store.getArtifactMetadataForInspection(runId, path);
-  if (!artifact || artifact.checksum !== checksum || !["available", "overwritten"].includes(artifact.status)) return null;
+  if (!artifact || artifact.checksum !== checksum) return null;
   try {
-    const snapshot = store.readArtifactRecordForInspection(artifact, { maxBytes: 128 * 1024 });
-    const raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(snapshot.content);
-    if (raw.includes("\0") || raw.includes("PRIVATE KEY-----")) return null;
-    const text = previewText(store, artifact, raw);
-    if (text === null || !previewAllowed(store, artifact, raw, text)) return null;
-    return { path, checksum, text, redacted: text !== raw };
+    const preview = verifiedPreview(store, artifact);
+    return preview && { path, checksum, ...preview };
   } catch {
     return null;
   }

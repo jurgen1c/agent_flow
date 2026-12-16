@@ -4321,13 +4321,15 @@ test("a recovery handler can still route to a step named fail", () => {
   });
 });
 
-for (const concurrency of [1, 2]) test("queued simulation workers respect the loop deadline, concurrency=" + concurrency, () => {
+for (const local of [true, false]) for (const concurrency of [1, 2])
+test("queued simulation workers respect the loop deadline, local=" + local + ", concurrency=" + concurrency, () => {
   const split = { id: "split", type: "parallel", strategy: "fail_fast", max_concurrency: concurrency, steps: [
-    { id: "wait", type: "loop", max_iterations: 2, every_seconds: 3, body: [{ id: "tick", type: "command", command: "true" }] },
+    { id: "wait", type: "loop", max_iterations: 2, every_seconds: 3, ...(local ? { max_duration_seconds: 2 } : {}),
+      body: [{ id: "tick", type: "command", command: "true" }] },
     { id: "publish", type: "command", command: "true", outputs: ["report.md"] }
   ] };
   const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
-    { id: "outer", type: "loop", max_iterations: 1, max_duration_seconds: 2, body: [split] }, done
+    { id: "outer", type: "loop", max_iterations: 1, max_duration_seconds: local ? 60 : 2, body: [split] }, done
   ])));
   expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
   const sim = simulateAgentFlowWorkflow(workflow, { steps: { publish: { outputs: { "report.md": "ok" } } } });
@@ -4434,4 +4436,49 @@ test("a failed peer cancels the attempt but leaves the in-flight reviewer retrya
   expect(calls.sort()).toEqual(["left", "left", "right", "right"]);
   expect(store.getArtifact(id, "left.json")).not.toBeNull();
   expect(store.getArtifact(id, "right.json")).not.toBeNull();
+});
+
+for (const human of [true, false]) test("preview follows transform provenance, human=" + human, async () => {
+  const { inspectionPreview } = await import("../../src/runtime/run_inspection");
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    ...(human ? [{ id: "ask", type: "input_request", question: "Ticket?", save_as: "ticket.json" }] : []),
+    { id: "render", type: "artifact_transform", input: "ticket.json", output: "ticket.md", transform: "jira_ticket_to_markdown" },
+    done
+  ])));
+  const answer = { fields: { summary: "Ticket contents" } };
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  if (!human) store.writeArtifact({ runId: id, id: "fixture", kind: "fixture", path: "ticket.json",
+    contentType: "application/json", content: JSON.stringify(answer) });
+  await executeAgentFlowCommandPipeline(store, id, workflow);
+  if (human) await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "provide_input", answer });
+  const output = store.readArtifact(id, "ticket.md");
+  expect(output.content.toString()).toContain("Ticket contents");
+  const preview = () => inspectionPreview(store, id, "ticket.md", output.artifact.checksum!);
+  if (!human) {
+    expect(preview()?.text).toContain("Ticket contents");
+    fs.writeFileSync(file(store.getArtifact(id, "ticket.json")!.storagePath), "{}");
+  }
+  expect(preview()).toBeNull();
+});
+
+test("simulation uses JSON content types for human delivery evidence and receipts", async () => {
+  const start = await delivery("message.csv", "deny", undefined, false, false, "sent.csv");
+  expect(start.code, start.output).toBe(3);
+  const runtime = { config: { configPath: file("installer.yml") } };
+  const answer = { message: "hello" };
+  await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "provide_input", answer }, runtime);
+  expect((await executeAgentFlowRunAction(store, id, { guard: snapshot().guard, action: "approve" }, runtime)).status).toBe("completed");
+  const receipt = store.readArtifact(id, "sent.csv").content.toString();
+  const workflow = parseAgentFlowWorkflowOrThrow(fs.readFileSync(file("flow.yml"), "utf8"));
+  workflow.steps.push(
+    { id: "confirm", type: "approval", reviewer: "human", artifacts: ["sent.csv"], on_approve: "forward" },
+    { id: "forward", type: "external_action", integration: "send", artifacts: ["sent.csv"], approval: "confirm", output: "final.json" }
+  );
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  const simulate = (input: string | typeof answer) => simulateAgentFlowWorkflow(workflow, { steps: {
+    ask: { input }, consent: { input: "approve" }, send: { outputs: { "sent.csv": receipt } },
+    confirm: { input: "approve" }, forward: { outputs: { "final.json": receipt } }
+  } });
+  expect(simulate(answer).status).toBe("completed");
+  expect(simulate(JSON.stringify(answer)).status).toBe("unresolved");
 });
