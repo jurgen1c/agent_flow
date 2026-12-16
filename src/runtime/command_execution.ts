@@ -1015,6 +1015,9 @@ async function runAgentFlowCommandPipeline(
     const stoppedBeforeStep = stoppedPipelineResult(store, runId, completedSteps);
     if (stoppedBeforeStep !== undefined) return stoppedBeforeStep;
     const stepId = requiredStepId(step);
+    // Expiry interrupts the current worker. The enclosing loop records the timeout.
+    const workerStopStatus = (): AgentFlowRunStopStatus | undefined =>
+      activeStopStatus(store, runId) ?? (Date.now() >= deadline ? "cancelled" : undefined);
     const recoveredRetryAttemptIndex = pendingRetryAttemptIndex;
     pendingRetryAttemptIndex = undefined;
     const stepType = normalizedTarget(step.type);
@@ -1245,7 +1248,7 @@ async function runAgentFlowCommandPipeline(
               const decision = evaluateRecoveryGuard(store, runId, workflow, member);
               if (decision) throw new ReviewerGuardError(id, decision);
               return allocateStepAttempt(routingBudget, id);
-            }, () => activeStopStatus(store, runId));
+            }, workerStopStatus);
         }
         store.withRunFinalizationTransaction(runId, () => {
           if (delivery && activeStopStatus(store, runId)) throw new Error("External action interrupted.");
@@ -1278,6 +1281,7 @@ async function runAgentFlowCommandPipeline(
             ? { ...output, service: serviceIdentifiers(result) } : output;
           store.upsertStep({ ...record, status: "completed", output: details });
           store.appendRunEvent(runId, { type: "step.completed", stepId, payload: output });
+          if (group && Date.now() >= deadline) throw new Error("Review group deadline expired.");
         });
       } catch (error) {
         group?.abort();
@@ -1681,12 +1685,12 @@ async function runAgentFlowCommandPipeline(
           const result = await execute(store, runId, workflow, step, sessionProviders, {
             attempt,
             ...(approvalId === undefined ? {} : { requiredApprovalId: approvalId }),
-            stopStatus: () => activeStopStatus(store, runId),
+            stopStatus: workerStopStatus,
             interruptError: () => store.runLockInterruption(),
             beforePublish: () => {
               const lockError = store.runLockInterruption();
               if (lockError !== undefined) throw lockError;
-              const status = activeStopStatus(store, runId);
+              const status = workerStopStatus();
               if (status !== undefined) throw new AgentFlowSessionRequestInterruptedError(status);
             },
             finalize: (result) => {
@@ -1717,6 +1721,7 @@ async function runAgentFlowCommandPipeline(
                   }
                 });
               }
+              if (Date.now() >= deadline) throw new AgentFlowSessionRequestInterruptedError("cancelled");
             }
           });
           completedSteps.push(stepId);
@@ -1742,12 +1747,15 @@ async function runAgentFlowCommandPipeline(
               decision: error instanceof Error ? error.message : String(error)
             });
           }
-          if (error instanceof AgentFlowSessionRequestInterruptedError) {
-            const output = { attempt, status: error.status };
-            persistSessionRequestInterruption(store, runId, workflow, stepId, sessionId, error.status);
-            store.upsertStep({ runId, stepId, attempt, sessionId, status: error.status, output });
+          const status = workerStopStatus();
+          if (status !== undefined) {
+            const output = { attempt, status };
+            persistSessionRequestInterruption(store, runId, workflow, stepId, sessionId, status);
+            store.upsertStep({ runId, stepId, attempt, sessionId, status, output });
             store.appendRunEvent(runId, { type: "step.interrupted", stepId, payload: output });
-            return stoppedPipelineResult(store, runId, completedSteps)!;
+            const interrupted = stoppedPipelineResult(store, runId, completedSteps);
+            if (interrupted) return interrupted;
+            continue execution;
           }
           if (error instanceof AgentFlowSessionRequestError
               && error.code === "AGENT_FLOW_PROVIDER_SESSION_UNAVAILABLE") {
@@ -1772,24 +1780,6 @@ async function runAgentFlowCommandPipeline(
               timedOut: false,
               message: failure
             }, error.status === "pause" ? "paused" : "failed", routingBudget.terminalEffects);
-          }
-          if (error instanceof AgentFlowRunStateError && error.code === "AGENT_FLOW_ARTIFACT_RUN_STATUS") {
-            const status = activeStopStatus(store, runId);
-            if (status !== undefined) {
-              const output = { attempt, status };
-              persistSessionRequestInterruption(store, runId, workflow, stepId, sessionId, status);
-              store.upsertStep({ runId, stepId, attempt, sessionId, status, output });
-              store.appendRunEvent(runId, { type: "step.interrupted", stepId, payload: output });
-              return stoppedPipelineResult(store, runId, completedSteps)!;
-            }
-          }
-          const stopped = activeStopStatus(store, runId);
-          if (stopped !== undefined) {
-            const output = { attempt, status: stopped };
-            persistSessionRequestInterruption(store, runId, workflow, stepId, sessionId, stopped);
-            store.upsertStep({ runId, stepId, attempt, sessionId, status: stopped, output });
-            store.appendRunEvent(runId, { type: "step.interrupted", stepId, payload: output });
-            return stoppedPipelineResult(store, runId, completedSteps)!;
           }
           if (error instanceof AgentFlowRunStateError && error.code === "AGENT_FLOW_SESSION_ACTIVE") {
             throw error;
@@ -6204,7 +6194,8 @@ async function executeRecoverySession(
               externalSessionId: reported
             });
           }
-        }, () => activeStopStatus(store, runId), () => store.runLockInterruption());
+        }, () => activeStopStatus(store, runId) ?? (Date.now() >= deadline ? "cancelled" : undefined),
+        () => store.runLockInterruption());
       } catch (error) {
         if (activeStopStatus(store, runId) === undefined
             && recoveryContextRevision(store.getSession(runId, sessionId)?.state ?? {}) !== appliedContextRevision) {

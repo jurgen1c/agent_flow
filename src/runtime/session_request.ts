@@ -108,6 +108,8 @@ export interface AgentFlowSessionProviderRequest {
     layers: Array<{ include: string[]; exclude: string[] }>;
   };
   signal: AbortSignal;
+  /** Recheck synchronous guards after a driver-managed wait, before starting work. */
+  assertActive?: () => void;
   reportExternalSessionId?: (externalSessionId: string) => void;
   captureMcpCallEvidence?: boolean;
 }
@@ -1550,15 +1552,23 @@ export async function invokeAgentFlowSessionProvider(
 ): Promise<AgentFlowSessionProviderResponse> {
   // Pipeline callers run adapter preflight before claiming a session or reserving budget.
   // Keep invocation side-effect free beyond the provider call so stateful preflights run once.
-  const initialStatus = stopStatus?.();
-  if (initialStatus !== undefined) throw new AgentFlowSessionRequestInterruptedError(initialStatus);
-  const initialError = interruptError?.();
-  if (initialError !== undefined) throw initialError;
-  const invokeAdapter = (): Promise<AgentFlowSessionProviderResponse> => Promise.resolve(
-    request.canModifyFiles === true && !isAgentFlowWorkspaceWriteLockManaged(adapter)
-      ? withAgentFlowWorkspaceWriteLock(request.repoRoot!, request.signal, () => Promise.resolve(adapter(request)))
-      : adapter(request)
-  );
+  const assertActive = () => {
+    request.signal.throwIfAborted();
+    const status = stopStatus?.();
+    if (status !== undefined) throw new AgentFlowSessionRequestInterruptedError(status);
+    const error = interruptError?.();
+    if (error !== undefined) throw error;
+  };
+  const start = () => {
+    assertActive();
+    return Promise.resolve(adapter(request));
+  };
+  const invokeAdapter = () => {
+    if (request.canModifyFiles !== true || isAgentFlowWorkspaceWriteLockManaged(adapter)) return start();
+    assertActive();
+    return withAgentFlowWorkspaceWriteLock(request.repoRoot!, request.signal, start);
+  };
+  request.assertActive = assertActive;
   if (stopStatus === undefined && interruptError === undefined) return invokeAdapter();
 
   const controller = new AbortController();

@@ -204,6 +204,7 @@ async function invokeCodexCli(
         request.repoRoot!,
         env,
         request.signal,
+        request.assertActive,
         undefined,
         (line) => {
           let event: unknown;
@@ -303,6 +304,7 @@ async function invokeClaudeCode(
         request.repoRoot!,
         env,
         request.signal,
+        request.assertActive,
         sandbox
       );
       assertNativeSuccess("Claude Code", result, request.externalSessionId !== undefined);
@@ -381,6 +383,7 @@ function runNativeProviderProcess(
   cwd: string,
   env: Readonly<Record<string, string | undefined>>,
   signal: AbortSignal,
+  assertActive?: () => void,
   sandbox?: NativeProcessSandbox,
   onStdoutLine?: (line: string) => void
 ): Promise<NativeProviderProcessResult> {
@@ -399,6 +402,7 @@ function runNativeProviderProcess(
       const invocation = sandbox === undefined
         ? { command: resolveNativeExecutable(command, env.PATH), arguments: arguments_ }
         : sandboxedNativeInvocation(command, arguments_, sandbox);
+      assertActive?.();
       child = spawn(invocation.command, invocation.arguments, {
         cwd,
         shell: false,
@@ -415,6 +419,7 @@ function runNativeProviderProcess(
         stdio: ["pipe", "pipe", "pipe"]
       });
     } catch (error) {
+      if (error instanceof AgentFlowSessionRequestError) return reject(error);
       reject(providerError(`Could not start ${command}: ${error instanceof Error ? error.message : String(error)}.`));
       return;
     }
@@ -895,6 +900,7 @@ async function auditNativeWorkspace(
 ): Promise<AgentFlowSessionProviderResponse> {
   try {
     return await withAgentFlowWorkspaceWriteLock(request.repoRoot!, request.signal, async () => {
+      request.assertActive?.();
       const before = captureAgentFlowWorkspaceSnapshot(request.repoRoot!);
       let response: AgentFlowSessionProviderResponse | undefined;
       let invocationError: unknown;

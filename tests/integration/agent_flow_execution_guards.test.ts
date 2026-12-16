@@ -3317,23 +3317,30 @@ for (const type of ["loop", "condition"]) test("unsafe classifications pause and
   if (type === "loop") expect(fs.readFileSync(file("trace"), "utf8")).toBe("once\n");
 });
 
-test.skipIf(process.platform !== "linux" || !fs.existsSync("/usr/bin/flock"))(
-  "queued command expires while the workspace lock is still held", async () => {
+for (const kind of ["command", "session"]) test.skipIf(process.platform !== "linux" || !fs.existsSync("/usr/bin/flock"))(
+  "queued " + kind + " expires while the workspace lock is still held", async () => {
     const { withAgentFlowWorkspaceWriteLock } = await import("../../src/runtime/workspace_lock");
     const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
       { id: "timer", type: "loop", max_duration_seconds: 0.2, max_iterations: 1,
-        body: [{ id: "late", type: "command", command: "touch late" }] }, done
-    ])));
+        body: [kind === "command" ? { id: "late", type: "command", command: "touch late" } :
+          { id: "late", type: "session_request", session: "writer", prompt: "draft.md", context: { task: "Draft" },
+            inputs: [], outputs: ["plan.md"] }] }, done
+    ], { sessions: { writer: { provider: "fixture", authority: { can_modify_files: true }, file_scope: { include: ["late"] } } } })));
+    fs.writeFileSync(file("draft.md"), "Draft a plan");
+    const providers = createAgentFlowSessionProviderRegistry().register("fixture", () => {
+      fs.writeFileSync(file("late"), "called");
+      return { outputs: { "plan.md": "Draft" } };
+    });
     createAgentFlowLifecycleRun(store, { id, workflow });
     const queued = await withAgentFlowWorkspaceWriteLock(cwd, new AbortController().signal, async () => {
-      const pending = executeAgentFlowCommandPipeline(store, id, workflow);
+      const pending = executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers);
       const settled = await Promise.race([pending.then(() => true), Bun.sleep(800).then(() => false)]);
       return { pending, settled };
     });
     expect(await queued.pending).toMatchObject({ status: "failed", timedOut: true });
     expect(fs.existsSync(file("late"))).toBe(false);
     expect(queued.settled).toBe(true);
-    expect(store.latestStepRecoveryState(id, "late")?.status).toBe("failed");
+    expect(store.latestStepRecoveryState(id, "late")?.status).toBe(kind === "command" ? "failed" : "cancelled");
     expect(store.listFailures(id).some(f => f.classification === "loop_limit")).toBe(true);
   }
 );
@@ -3355,4 +3362,57 @@ test("loop cannot succeed if its final evidence read exceeds the deadline", asyn
   expect(await executeAgentFlowCommandPipeline(store, id, workflow)).toMatchObject({ status: "failed", timedOut: true });
   expect(store.listFailures(id).some(f => f.classification === "loop_limit")).toBe(true);
   expect(fs.existsSync(file("late"))).toBe(false);
+});
+
+test("deadline during parallel settlement rolls back the whole review group", async () => {
+  const workflow = reviewCycle("cancel");
+  workflow.steps = [{ id: "timer", type: "loop", max_duration_seconds: 0.2, max_iterations: 1,
+    body: [workflow.steps[0]!] }, done];
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  const patch = store.writeArtifact({ id: "patch", runId: id, path: "patch.md", kind: "fixture", contentType: "text/plain", content: "diff" });
+  const handoffs = { left: { evidence: [{ path: "patch.md", checksum: patch.checksum }] } };
+  store.updateRun(id, { context: { ...store.getRun(id)!.context, handoffs } });
+  const append = store.appendRunEvent.bind(store);
+  let publishing = false;
+  store.appendRunEvent = (run, event) => {
+    append(run, event);
+    if (event.stepId === "reviews" && event.type === "step.completed") {
+      publishing = true;
+      Bun.sleepSync(250);
+    }
+  };
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", request => ({
+    outputs: { [request.outputs[0]!]: JSON.stringify({ status: "approved", findings: [] }) }
+  }));
+  const result = await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers);
+  expect(publishing).toBe(true);
+  expect(result).toMatchObject({ status: "failed", timedOut: true });
+  expect(store.getRun(id)?.context.handoffs).toEqual(handoffs);
+  expect(store.listEvents(id).filter(e => e.type === "step.completed")).toHaveLength(0);
+  for (const name of ["reviews", "left", "right"]) {
+    expect(store.latestStepRecoveryState(id, name)?.status).toBe("cancelled");
+    expect(store.getArtifact(id, name + ".json")).toBeNull();
+  }
+});
+
+test("expiry during session output publication rolls back the response", async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "timer", type: "loop", max_duration_seconds: 0.2, max_iterations: 1,
+      body: [{ id: "draft", type: "session_request", session: "writer", prompt: "draft.md",
+        context: { task: "Draft" }, inputs: [], outputs: ["plan.md"] }] }, done
+  ], { sessions: { writer: { provider: "fixture" } } })));
+  fs.writeFileSync(file("draft.md"), "Draft a plan");
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", () => ({ outputs: { "plan.md": "Draft" } }));
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  const publish = store.writeArtifactsAtomically.bind(store);
+  store.writeArtifactsAtomically = inputs => {
+    const result = publish(inputs);
+    Bun.sleepSync(250);
+    return result;
+  };
+  const result = await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers);
+  expect(result).toMatchObject({ status: "failed", timedOut: true });
+  expect(store.getArtifact(id, "plan.md")).toBeNull();
+  expect(store.latestStepRecoveryState(id, "draft")?.status).toBe("cancelled");
+  expect(store.getSession(id, "writer")?.status).toBe("cancelled");
 });
