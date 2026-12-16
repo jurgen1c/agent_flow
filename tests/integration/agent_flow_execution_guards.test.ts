@@ -4066,7 +4066,7 @@ for (const phase of ["receipt", "finalization"]) test("receipt recovery after a 
   expect(fs.readFileSync(file("trace"), "utf8")).toBe(phase === "receipt" ? "execute\nreconcile\n" : "execute\n");
 });
 
-for (const interrupted of [false, true]) test("parent restores the child fixture override, interrupted=" + interrupted, async () => {
+for (const interrupted of [false, true, "running"]) test("parent restores the child fixture override, interrupted=" + interrupted, async () => {
   const writeStep = (id: string, output: string) => ({ id, type: "session_request", session: "writer",
     prompt: "prompt.md", inputs: [], context: { task: "write" }, outputs: [output] });
   const sessions = { writer: { provider: "fixture" } };
@@ -4092,6 +4092,14 @@ for (const interrupted of [false, true]) test("parent restores the child fixture
     store.updateRun(id, { context, currentStepId: "call" });
     store.upsertStep({ runId: id, stepId: "call", attempt: 1, status: "paused", output: { childRunId: childId } });
     expect(store.getRun(childId)?.context.waiting).toBeUndefined();
+    if (interrupted === "running") {
+      store.acquireRunLock(childId, "run", { ttlMs: 60_000 });
+      store.transitionRunWithEvent(childId, { status: "running", allowedFrom: ["paused"], event: { type: "run.resume" } });
+      store.updateRun(childId, { currentStepId: "draft" });
+      store.upsertStep({ runId: childId, stepId: "draft", attempt: 1, status: "running" });
+      store.close();
+      store = await openAgentFlowRunState({ cwd });
+    }
   }
   const action = interrupted ? "resume" : "approve";
   expect((await executeAgentFlowRunAction(store, id, { action, guard: snapshot().guard })).status).toBe("completed");
@@ -4334,4 +4342,42 @@ test("graph limits duration-only exits to explicit body routes " + JSON.stringif
   workflow.steps[0]!.body = loop.body;
   workflow.steps[0]!.max_iterations = 2;
   expect(sources()).toEqual(["poll"]);
+});
+
+test("resume retries a blocked transition after a committed human disagreement", async () => {
+  const workflow = reviewCycle("revise");
+  workflow.limits = { max_step_attempts: { gate: 1 } };
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  store.writeArtifact({ id: "patch", runId: id, path: "patch.md", kind: "fixture", contentType: "text/plain", content: "diff" });
+  const sessionProviders = createAgentFlowSessionProviderRegistry().register("fixture", request => ({
+    outputs: { [request.outputs[0]!]: JSON.stringify({ status: "approved", findings: [] }) }
+  }));
+  const act = (action: "approve" | "reject" | "resume") =>
+    executeAgentFlowRunAction(store, id, { action, guard: snapshot().guard, ...(action === "reject" ? { reason: "Revise" } : {}) }, { sessionProviders });
+  expect((await executeAgentFlowCommandPipeline(store, id, workflow, undefined, sessionProviders)).status).toBe("paused");
+  expect((await act("reject")).snapshot.waiting?.kind).toBe("disagreement");
+  expect((await act("approve")).status).toBe("paused");
+  for (let index = 0; index < 2; index++) {
+    const retried = await act("resume");
+    expect(retried.status).toBe("paused");
+    expect(retried.snapshot.waiting?.kind).toBeUndefined();
+  }
+  expect(store.listEvents(id).filter(event => event.type === "collaboration.disagreement.resolved")).toHaveLength(1);
+  expect(store.listEvents(id).filter(event => event.type === "collaboration.disagreement.waiting")).toHaveLength(1);
+});
+
+test("a simulated repeated gate inside a loop requires a routing budget", async () => {
+  const choose = { ...gate("choose"), options: ["approve", "complete", "cancel"], on_approve: "choose" };
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "repeat", type: "loop", max_iterations: 1, body: [choose] }, done
+  ], { style: "recovery_pipeline" })));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  await executeAgentFlowCommandPipeline(store, id, workflow);
+  expect((await executeAgentFlowRunAction(store, id, { action: "approve", guard: snapshot().guard })).status).toBe("paused");
+  expect(snapshot().waiting?.kind).toBeUndefined();
+  const sim = simulateAgentFlowWorkflow(workflow, { steps: { choose: { choice: ["approve", "complete"] } } });
+  expect(sim.status).toBe("paused");
+  expect(sim.visitedSteps.map(step => step.id)).toEqual(["repeat", "choose"]);
 });

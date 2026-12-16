@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { interruptedWorkflowChild, reachableProviderBindingWorkflows } from "./command_execution";
+import { hasInterruptedExecution, interruptedWorkflowChild, reachableProviderBindingWorkflows } from "./command_execution";
 import type { AgentFlowMcpCallRegistry } from "./mcp_call";
 import path from "node:path";
 import { AgentFlowRunStateError, normalizeAgentFlowArtifactPath, type AgentFlowRunRecord, type AgentFlowRunStateStore, type AgentFlowRunStateValue } from "./run_state";
@@ -100,7 +100,8 @@ export function resolveResumeRuntime(
       }
       if (!childId) break;
       const child = store.getRun(childId);
-      if (!child || child.parentRunId !== current.id || child.status !== "paused") break;
+      if (!child || child.parentRunId !== current.id ||
+          (child.status !== "paused" && !hasInterruptedExecution(child))) break;
       current = child;
       if (typeof child.context.cliFixturePath !== "string") continue;
       const override = readRunFixture(child.context.cliFixturePath, options.cwd);

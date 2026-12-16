@@ -2892,12 +2892,9 @@ function checkTargetBudget(control: Extract<SequenceControl, { kind: "target" }>
   }
 
   if (state.maxRecoveryCycles === undefined) {
-    if (control.reviewCycleSource !== undefined) {
-      const status = simulationRecoveryLimitStatus(state);
-      state.terminalStates.push({ stepId: control.target, status });
-      return { kind: "terminal", status };
-    }
-    return { ...control, budgetChecked: true };
+    const status = simulationRecoveryLimitStatus(state);
+    state.terminalStates.push({ stepId: control.target, status });
+    return { kind: "terminal", status };
   }
 
   const cycles = (state.recoveryCycles.get(control.target) ?? 0) + 1;

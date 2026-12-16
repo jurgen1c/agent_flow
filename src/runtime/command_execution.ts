@@ -3636,6 +3636,9 @@ function persistWaitingStepResume(
       };
     }
     routingBudget.visits.set(waiting.stepId, (routingBudget.visits.get(waiting.stepId) ?? 0) + 1);
+    // A human resolution bypasses normal step entry. If its outgoing route
+    // pauses, resume from the committed choice instead of asking again.
+    checkpointExecutionRouting(store, runId, routingBudget, waiting.stepId, waiting.attempt - 1);
     output = { attempt: waiting.attempt, outcome, decidedBy: response.decidedBy?.trim() || "human" };
     selectedTarget = outcome === "fail" ? "fail" : outcome === "cancel" ? "cancel" : undefined;
   } else if (waiting.kind === "manual_gate" || waiting.kind === "approval") {
