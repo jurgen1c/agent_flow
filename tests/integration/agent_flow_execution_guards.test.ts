@@ -904,11 +904,14 @@ test("resuming a pause route checks repeated targets before another command", as
     { id: "entry", type: "command", command: "true", then: "after" },
     { id: "before", type: "command", command: "true", then: "pause" },
     { id: "after", type: "command", command: "echo ran >> trace", then: "before" }
-  ])));
+  ], { style: "recovery_pipeline", limits: { max_recovery_cycles: 1 } })));
   createAgentFlowLifecycleRun(store, { id, workflow });
   expect((await executeAgentFlowCommandPipeline(store, id, workflow)).status).toBe("paused");
   await executeAgentFlowRunAction(store, id, { action: "resume", guard: snapshot().guard });
-  expect(fs.readFileSync(file("trace"), "utf8")).toBe("ran\n");
+  expect(store.getRun(id)?.status).toBe("paused");
+  expect(store.listFailures(id)).toHaveLength(0);
+  await executeAgentFlowRunAction(store, id, { action: "resume", guard: snapshot().guard });
+  expect(fs.readFileSync(file("trace"), "utf8")).toBe("ran\nran\n");
   expect(store.listFailures(id)[0]?.message).toContain("max_recovery_cycles");
 });
 
