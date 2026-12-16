@@ -168,6 +168,7 @@ export function buildAgentFlowRunActionSnapshot(
   }];
   const warnings: AgentFlowRunActionWarning[] = [];
   let staleApprovals: AgentFlowRunActionSnapshot["staleApprovals"] = [];
+  let staleInWaitingRun: AgentFlowRunActionSnapshot["staleApprovals"] = [];
   let approvalEvidenceValid = true;
   try {
     const guardedRuns = nestedActionApprovalLineage(store, run, waitingRun);
@@ -186,14 +187,13 @@ export function buildAgentFlowRunActionSnapshot(
       run: lineageRun,
       approvals: lineageRun.id === waitingRun.id ? approvals : store.listApprovals(lineageRun.id)
     }));
-    staleApprovals = guardedLineage.flatMap(({ run: lineageRun, approvals: lineageApprovals }) =>
-      detectStaleApprovals(
-        store,
-        lineageRun.id,
-        lineageApprovals,
-        lineageRun.id === waitingRun.id ? waitingResult.waiting?.approvalId ?? undefined : undefined
-      )
-    );
+    staleApprovals = guardedLineage.flatMap(({ run: lineageRun, approvals: lineageApprovals }) => {
+      const local = lineageRun.id === waitingRun.id;
+      const stale = detectStaleApprovals(store, lineageRun.id, lineageApprovals,
+        local ? waitingResult.waiting?.approvalId ?? undefined : undefined);
+      if (local) staleInWaitingRun = stale;
+      return stale;
+    });
   } catch (error) {
     approvalEvidenceValid = false;
     warnings.push({
@@ -368,6 +368,11 @@ export function buildAgentFlowRunActionSnapshot(
     code: "action.approval.evidence_unavailable", severity: "danger",
     message: "Restore the registered evidence or provide a verified replacement before requesting fresh approval."
   });
+  // Renewing one decision does not retire the others. Keep their warnings
+  // and all completion, promotion and privileged operation checks in force.
+  const renewing = interactionKind === "approval" && activeApproval?.status === "requested"
+    && staleApprovals.length > 0 && staleApprovals.length === staleInWaitingRun.length
+    && renewingSharedEvidence(approvals, activeApproval, staleInWaitingRun);
   const actions = actionAvailability(
     run,
     waitingRun,
@@ -375,7 +380,8 @@ export function buildAgentFlowRunActionSnapshot(
     workflowValid && approvalEvidenceValid && disagreementEvidenceValid && waitingResult.error === null,
     staleApprovals.length > 0,
     activeApprovalBlockReason,
-    refreshable
+    refreshable,
+    renewing
   );
   if (run.parentRunId && run.status === "paused") {
     try {
@@ -773,6 +779,27 @@ function validatedApprovalEvidence(
   });
 }
 
+function renewingSharedEvidence(
+  approvals: AgentFlowApprovalRecord[],
+  current: AgentFlowApprovalRecord,
+  stale: AgentFlowRunActionSnapshot["staleApprovals"]
+): boolean {
+  const evidence = current.context.evidence;
+  if (!Array.isArray(evidence)) return false;
+  const replacing = approvals.some(previous => previous.stepId === current.stepId && previous.status === "stale"
+    && approvalAttempt(previous.id) < approvalAttempt(current.id));
+  if (!replacing) return false;
+  const paths = new Set(evidence.flatMap(entry =>
+    entry && typeof entry === "object" && !Array.isArray(entry) && typeof entry.path === "string" ? [entry.path] : []));
+  return stale.every(item => {
+    const prior = approvals.find(candidate => candidate.id === item.id);
+    if (prior?.status !== "stale" || !prior.stepId || prior.stepId === current.stepId) return false;
+    const shared = prior.context.evidence;
+    return Array.isArray(shared) && shared.some(entry =>
+      entry && typeof entry === "object" && !Array.isArray(entry) && typeof entry.path === "string" && paths.has(entry.path));
+  });
+}
+
 function actionAvailability(
   run: AgentFlowRunRecord,
   waitingRun: AgentFlowRunRecord,
@@ -780,7 +807,8 @@ function actionAvailability(
   actionStateValid: boolean,
   hasStaleApprovals: boolean,
   activeApprovalBlockReason: string | null,
-  refreshable: boolean
+  refreshable: boolean,
+  renewing: boolean
 ): AgentFlowRunActionAvailability[] {
   const unavailable = actionStateValid ? null : "The persisted workflow, waiting state, and approval evidence must be valid before actions can run.";
   const outcomeReason = hasStaleApprovals
@@ -789,11 +817,11 @@ function actionAvailability(
       ? "This run is not waiting for a gate decision."
       : null;
   const interactionKind = effectiveWaitingKind(waiting);
-  const canApprove = actionStateValid && !hasStaleApprovals && activeApprovalBlockReason === null
+  const canApprove = actionStateValid && (!hasStaleApprovals || renewing) && activeApprovalBlockReason === null
     && waiting !== null
     && (interactionKind === "approval" || interactionKind === "manual_gate" || interactionKind === "disagreement")
     && waiting.validOutcomes.includes("approve");
-  const canReject = actionStateValid && !hasStaleApprovals && activeApprovalBlockReason === null
+  const canReject = actionStateValid && (!hasStaleApprovals || renewing) && activeApprovalBlockReason === null
     && waiting !== null
     && (interactionKind === "approval" || interactionKind === "manual_gate" || interactionKind === "disagreement")
     && waiting.validOutcomes.includes(interactionKind === "disagreement" ? "request_changes" : "reject");

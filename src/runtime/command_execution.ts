@@ -698,7 +698,10 @@ function recoverInterruptedExecution(
   const completedSteps = completedStepsFromExecutionEvents(store, lock.runId);
   // Finishing a step makes it immutable. Keep the specific workflow attempt
   // open when its child is already durable and will be reattached.
-  const reattaching = cursorStepId && latestCursorStep?.status === "running" && !cursorHasPersistedFailure
+  const pausedChild = latestCursorStep?.status === "paused" && run.context.waiting === undefined
+    && typeof mapping(latestCursorStep.output)?.childRunId === "string";
+  const reattaching = cursorStepId && latestCursorStep && (latestCursorStep.status === "running" || pausedChild)
+      && !cursorHasPersistedFailure
       && interruptedWorkflowChild(store, lock.runId, cursorStepId)
     ? { stepId: cursorStepId, attempt: latestCursorStep.attempt } : undefined;
   // The open child is the current attempt. Only earlier attempts in this

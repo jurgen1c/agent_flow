@@ -2360,12 +2360,13 @@ test("paused recovery child cannot outlive the loop that dispatched it", async (
   expect(store.getRun(child.id)?.status).toBe("paused");
 });
 
-test("resume reattaches a child paused before the parent wrote its interruption", async () => {
+for (const status of ["running", "paused"] as const)
+test("resume reattaches a child with an abandoned parent attempt, status=" + status, async () => {
   const { childId, workflows } = await interruptParent();
   const { waiting: _waiting, ...context } = store.getRun(id)!.context;
   store.updateRun(id, { context });
-  store.upsertStep({ runId: id, stepId: "call", attempt: 1, status: "running",
-    input: { attempt: 1, workflow: "child", inputs: {} }, output: null });
+  store.upsertStep({ runId: id, stepId: "call", attempt: 1, status,
+    input: { attempt: 1, workflow: "child", inputs: {} }, output: status === "paused" ? { childRunId: childId } : null });
   store.acquireRunLock(id, "run", { ttlMs: 60_000 });
   store.close();
   store = await openAgentFlowRunState({ cwd });
@@ -5191,4 +5192,47 @@ test("deployment proposals verify the actual staging receipt producer", () => {
   expect(() => describeAction(store, id, workflow, workflow.steps[8]!, providers)).toThrow(/verifier/);
   targets.check_b!.settings = targets.check_a!.settings;
   expect(() => describeAction(store, id, workflow, workflow.steps[4]!, providers)).toThrow(/verifier/);
+});
+
+for (const skip of [false, true]) test("inspector renews sequential approvals over shared loop evidence, skip=" + skip, async () => {
+  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    { id: "loop", type: "loop", max_iterations: 2, body: [
+      { id: "write", type: "command", command: "echo draft >> draft.md", outputs: ["draft.md"], overwrite: true },
+      ...["first", "second"].map(name => ({ id: name, type: "approval", reviewer: "human", artifacts: ["draft.md"],
+        on_reject: "complete" }))
+    ] }, done
+  ])));
+  expect(validateAgentFlowWorkflow(workflow)).toEqual({ valid: true, errors: [] });
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  await executeAgentFlowCommandPipeline(store, id, workflow);
+  for (const name of ["first", "second", "first", "second"]) {
+    const current = snapshot();
+    expect(current.waiting?.stepId).toBe(name);
+    if (name === "first" && current.waiting?.approvalId?.endsWith("attempt-2")) {
+      expect(current.staleApprovals.map(row => row.stepId)).toEqual(["second"]);
+      if (skip) {
+        const result = await executeAgentFlowRunAction(store, id, { action: "reject", guard: current.guard });
+        expect(result.status).toBe("failed");
+        expect(store.getRun(id)?.error).toMatchObject({ code: "approval.stale", approvalStepIds: ["second"] });
+        return;
+      }
+    }
+    expect(current.actions.find(item => item.action === "approve")?.enabled).toBe(true);
+    await executeAgentFlowRunAction(store, id, { action: "approve", guard: current.guard });
+  }
+  expect(store.getRun(id)?.status).toBe("completed");
+  expect(store.listApprovals(id).filter(entry => entry.status === "approved")).toHaveLength(2);
+  expect(snapshot().staleApprovals).toEqual([]);
+});
+
+test("missing shared review evidence fails before allocating reviewer attempts", async () => {
+  const workflow = reviewCycle("cancel");
+  createAgentFlowLifecycleRun(store, { id, workflow });
+  const providers = createAgentFlowSessionProviderRegistry().register("fixture", () => ({ outputs: {} }));
+  expect((await executeAgentFlowCommandPipeline(store, id, workflow, undefined, providers)).status).toBe("failed");
+  expect(store.consumedAttempts(id)).toEqual({ reviews: 1 });
+  const sim = simulateAgentFlowWorkflow(workflow, {});
+  expect(sim.status).toBe("failed");
+  expect(sim.visitedSteps.map(step => step.id)).toEqual(["reviews"]);
+  expect(sim.missingArtifacts).toEqual([{ stepId: "reviews", artifact: "patch.md", kind: "input" }]);
 });

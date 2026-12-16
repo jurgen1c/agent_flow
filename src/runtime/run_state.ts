@@ -3138,7 +3138,11 @@ export class AgentFlowRunStateStore {
           const outputAttempt = typeof metadata?.attempt === "number" && Number.isSafeInteger(metadata.attempt)
             ? String(metadata.attempt)
             : undefined;
-          if (approvalAttempt !== undefined && outputAttempt === approvalAttempt) outcomeChanged = false;
+          // Reading the retired decision must not invalidate a newer
+          // request that is about to replace it with fresh evidence.
+          const retiredOutput = metadata?.approvalInvalidated === true && output?.step_id === approval.step_id
+            && Number(outputAttempt) < Number(approvalAttempt);
+          if (approvalAttempt !== undefined && (outputAttempt === approvalAttempt || retiredOutput)) outcomeChanged = false;
         }
         if (
           invalidatedEvidence === undefined

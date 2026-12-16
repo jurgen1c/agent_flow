@@ -2033,7 +2033,26 @@ function reviewGroupFailure(step: AgentFlowWorkflowStep, stepId: string, state: 
 function* parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop: boolean): SimulationWorker {
   const reviews = isReviewBoundary(step);
   if (reviews) {
-    for (const member of reviewMembers(step)) {
+    // The executor reads a bounded, shared snapshot before starting any
+    // reviewer. Per-session policy checks still happen inside each worker.
+    const groupId = nonEmptyString(step.id)!;
+    const members = reviewMembers(step);
+    const paths = members[0]!.artifacts;
+    for (const entry of Array.isArray(paths) ? paths : []) {
+      if (typeof entry !== "string") continue;
+      const path = canonicalArtifactName(entry);
+      const value = state.artifactValues.get(path);
+      if (!state.artifacts.has(path)) {
+        const missing = { stepId: groupId, kind: "input" as const, artifact: path };
+        addMissingArtifact(state, missing);
+        state.handledMissingArtifacts.add(missingArtifactKey(missing));
+      } else if (value === undefined || Buffer.byteLength(simulatedInputText(state, path, value)) <= MAX_AGENT_FLOW_SESSION_INPUT_BYTES) {
+        continue;
+      }
+      state.visitedSteps.at(-1)!.outcome = "failed";
+      return reviewGroupFailure(step, groupId, state);
+    }
+    for (const member of members) {
       const pending = state.handoffs.get(nonEmptyString(member.reviewer) ?? "");
       const evidence = Array.isArray(member.artifacts) ? member.artifacts : [];
       if (pending && [...pending].some(([path, identity]) => !evidence.includes(path) || !state.artifacts.has(path)
