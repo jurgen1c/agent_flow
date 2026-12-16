@@ -7701,7 +7701,7 @@ function serviceIdentifiers(result: AgentFlowRunStateValue): Record<string, stri
   return service;
 }
 
-function interruptedWorkflowChild(store: AgentFlowRunStateStore, runId: string, stepId: string) {
+export function interruptedWorkflowChild(store: AgentFlowRunStateStore, runId: string, stepId: string) {
   const latest = store.latestStepRecoveryState(runId, stepId);
   if (!latest) return;
   const incomplete = latest.status === "running";

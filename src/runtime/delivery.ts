@@ -169,6 +169,9 @@ export async function deliver(d: Delivery): Promise<AgentFlowRunStateValue> {
   const data = () => parseIntegrationJson(text.startsWith("\uFEFF") ? text.slice(1) : text);
   const request = async (base: string, suffix: string, body?: unknown, method = body ? "POST" : "GET") => {
     const url = new URL((endpoint ?? base).replace(/\/$/, "") + suffix);
+    // GitHub Enterprise Server versions the REST base only.
+    if (driver === "github.merge" && suffix === "/graphql")
+      url.pathname = url.pathname.replace(/\/api\/v3\/graphql$/, "/api/graphql");
     const options: RequestInit = {
       redirect: "error",
       signal: d.signal,

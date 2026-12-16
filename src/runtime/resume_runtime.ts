@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { reachableProviderBindingWorkflows } from "./command_execution";
+import { interruptedWorkflowChild, reachableProviderBindingWorkflows } from "./command_execution";
 import type { AgentFlowMcpCallRegistry } from "./mcp_call";
 import path from "node:path";
 import { AgentFlowRunStateError, normalizeAgentFlowArtifactPath, type AgentFlowRunRecord, type AgentFlowRunStateStore, type AgentFlowRunStateValue } from "./run_state";
@@ -87,9 +87,19 @@ export function resolveResumeRuntime(
     while (!visited.has(current.id)) {
       visited.add(current.id);
       const waiting = current.context.waiting;
-      if (!waiting || typeof waiting !== "object" || Array.isArray(waiting) ||
-        waiting.kind !== "workflow" || typeof waiting.childRunId !== "string") break;
-      const child = store.getRun(waiting.childRunId);
+      let childId: string | undefined;
+      if (waiting && typeof waiting === "object" && !Array.isArray(waiting) &&
+          waiting.kind === "workflow" && typeof waiting.childRunId === "string") {
+        childId = waiting.childRunId;
+      } else if (waiting === undefined && current.currentStepId) {
+        // A pause during a child call can precede creation of the parent wait.
+        const definition = current.context.workflow as unknown as AgentFlowWorkflow;
+        const cursor = collectWorkflowSteps(definition.steps).find(step =>
+          String(step.id).trim() === current.currentStepId && String(step.type).trim() === "workflow");
+        if (cursor) childId = interruptedWorkflowChild(store, current.id, current.currentStepId)?.childRunId;
+      }
+      if (!childId) break;
+      const child = store.getRun(childId);
       if (!child || child.parentRunId !== current.id || child.status !== "paused") break;
       current = child;
       if (typeof child.context.cliFixturePath !== "string") continue;
@@ -97,7 +107,8 @@ export function resolveResumeRuntime(
       if ("exitCode" in override) return override;
       fixtures.set(child.id, override);
       if (override.arrayOutputSteps.size) {
-        for (const name of reachableWorkflowRegistry(workflows, String(waiting.workflowName)).names()) {
+        const entry = String(child.context.workflowRegistryName ?? child.workflowName);
+        for (const name of reachableWorkflowRegistry(workflows, entry).names()) {
           const steps = childArrays.get(name) ?? new Set<string>();
           for (const stepId of override.arrayOutputSteps) steps.add(stepId);
           childArrays.set(name, steps);

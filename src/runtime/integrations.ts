@@ -125,6 +125,8 @@ export function validateDeliverySettings(target: Target): void {
   }
   const { driver, settings } = target;
   if (driver === "calendar") {
+    if (typeof settings.to !== "string" || settings.to.split(",").some(email => !email.trim()))
+      throw new Error("Calendar requires a non-empty email for every attendee.");
     if (compareCalendarInstants(settings.end, settings.start) <= 0)
       throw new Error("Calendar end must be later than start.");
     if (settings.meet !== undefined && settings.meet !== "true" && settings.meet !== "false")

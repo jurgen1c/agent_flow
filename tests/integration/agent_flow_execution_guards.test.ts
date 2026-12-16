@@ -4066,11 +4066,12 @@ for (const phase of ["receipt", "finalization"]) test("receipt recovery after a 
   expect(fs.readFileSync(file("trace"), "utf8")).toBe(phase === "receipt" ? "execute\nreconcile\n" : "execute\n");
 });
 
-test("parent inspector uses the child's fixture override only for the child", async () => {
+for (const interrupted of [false, true]) test("parent restores the child fixture override, interrupted=" + interrupted, async () => {
   const writeStep = (id: string, output: string) => ({ id, type: "session_request", session: "writer",
     prompt: "prompt.md", inputs: [], context: { task: "write" }, outputs: [output] });
   const sessions = { writer: { provider: "fixture" } };
-  const child = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([gate("a"), gate("b"), writeStep("draft", "x.md")],
+  const child = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
+    gate("a"), interrupted ? { id: "delay", type: "command", command: "true", then: "pause" } : gate("b"), writeStep("draft", "x.md")],
     { name: "child", sessions })));
   const parent = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
     { id: "call", type: "workflow", workflow: "child", inputs: {}, outputs: ["x.md"] }, writeStep("finish", "y.md")
@@ -4086,7 +4087,14 @@ test("parent inspector uses the child's fixture override only for the child", as
   const direct = await cli("resume", childId, "--outcome", "approve", "--fixture", file("child.json"));
   expect(direct.code, direct.output).toBe(3);
   expect(store.getRun(childId)?.context.cliFixturePath).toBe(file("child.json"));
-  expect((await executeAgentFlowRunAction(store, id, { action: "approve", guard: snapshot().guard })).status).toBe("completed");
+  if (interrupted) {
+    const { waiting: _waiting, ...context } = store.getRun(id)!.context;
+    store.updateRun(id, { context, currentStepId: "call" });
+    store.upsertStep({ runId: id, stepId: "call", attempt: 1, status: "paused", output: { childRunId: childId } });
+    expect(store.getRun(childId)?.context.waiting).toBeUndefined();
+  }
+  const action = interrupted ? "resume" : "approve";
+  expect((await executeAgentFlowRunAction(store, id, { action, guard: snapshot().guard })).status).toBe("completed");
   expect(store.readArtifact(id, "x.md").content.toString().trim()).toBe("child");
   expect(store.readArtifact(id, "y.md").content.toString().trim()).toBe("parent");
 });

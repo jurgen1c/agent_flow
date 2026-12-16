@@ -9,7 +9,7 @@ const sha = "f".repeat(40);
 const base = "a".repeat(40);
 const repository = "example/project";
 
-function mock(driver: Target["driver"], settings: Record<string, string>, replies: unknown[], text = "message", token = "mock") {
+function mock(driver: Target["driver"], settings: Record<string, string>, replies: unknown[], text = "message", token = "mock", endpoint = "https://example.invalid") {
   const requests: Array<{ url: string; method: string; body: unknown; version: string | null }> = [];
   const transport = async (url: string, options: RequestInit) => {
     requests.push({ url, version: new Headers(options.headers).get("X-GitHub-Api-Version"), method: options.method!, body: options.body ? JSON.parse(String(options.body)) : null });
@@ -19,7 +19,7 @@ function mock(driver: Target["driver"], settings: Record<string, string>, replie
   let writes = 0;
   const send = (reconcile = false) =>
     deliver({
-      target: { driver, settings, endpoint: "https://example.invalid" },
+      target: { driver, settings, endpoint },
       inputs: [{ path: "request", text, checksum: "test" }],
       root: ".",
       signal: new AbortController().signal,
@@ -54,6 +54,14 @@ test("merge requires current head, base, review, resolved conversations and succ
     reviewThreads: { nodes: [], pageInfo: { hasNextPage: false } },
     commits: { nodes: [{ commit: { oid: sha, statusCheckRollup: { state: "SUCCESS" } } }] }
   };
+  const enterprise = mock("github.merge", { repository, base: "release", method: "squash" },
+    [{ data: { repository: { pullRequest: pr } } }, { merged: true, sha: base }],
+    JSON.stringify({ repository, id: "1", sha, base }), "mock", "https://example.invalid/api/v3/");
+  expect(await enterprise.send()).toMatchObject({ sha: base });
+  expect(enterprise.requests.map(request => request.url)).toEqual([
+    "https://example.invalid/api/graphql", "https://example.invalid/api/v3/repos/example/project/pulls/1/merge"
+  ]);
+  expect(enterprise.count()).toBe(1);
   for (const id of [true, [1], "1e0", "01", 0, -1, " 1 ", "2147483648", "9007199254740993"]) {
     const api = mock("github.merge", { repository, base: "release", method: "squash" },
       [{ data: { repository: { pullRequest: pr } } }, { merged: true, sha: base }],
@@ -346,6 +354,17 @@ test("Gmail folds long MIME bodies and UTF-8 subjects without losing characters"
     return Buffer.from(match[1]!, "base64").toString();
   }).join("");
   expect(decoded).toBe(subject);
+});
+
+test("empty Calendar attendees cannot claim delivery", async () => {
+  for (const to of [",a@example.org", "a@example.org, ", "a@example.org, ,b@example.org"]) {
+    const settings = { calendar: "team", subject: "Hello", to, start: "2028-02-29T12:00:00Z", end: "2028-02-29T13:00:00Z" };
+    const event = mock("calendar", settings, []);
+    await expect(event.send()).rejects.toThrow();
+    expect(event.count()).toBe(0);
+    expect(event.requests).toHaveLength(0);
+    expect(() => integrationTargets({ event: { driver: "calendar", token_env: "TOKEN", settings } })).toThrow(/attendee/);
+  }
 });
 
 test("Calendar validates offset-aware start and end before pinning or dispatch", async () => {
