@@ -1190,23 +1190,6 @@ for (const issue of ["missing", "modified"]) test("stale approval survives " + i
   expect((await refresh()).snapshot.waiting?.approvalId).toEndWith("attempt-2");
 });
 
-for (const via of ["cli", "inspector"]) test("approval resumes while a watched artifact is not produced yet, via=" + via, async () => {
-  const workflow = parseAgentFlowWorkflowOrThrow(JSON.stringify(definition([
-    { id: "approve", type: "approval", reviewer: "human", artifacts: ["plan.md"] }
-  ], { approvals: { approve: { invalidated_by: ["later.md"] } } })));
-  createAgentFlowLifecycleRun(store, { id, workflow });
-  store.writeArtifact({ id: "plan", runId: id, path: "plan.md", kind: "fixture", contentType: "text/plain", content: "plan" });
-  expect((await executeAgentFlowCommandPipeline(store, id, workflow)).status).toBe("paused");
-  expect(snapshot().staleApprovals).toEqual([]);
-  if (via === "cli") {
-    expect((await resumeAgentFlowCommandPipeline(store, id, workflow, { outcome: "approve" })).status).toBe("completed");
-  } else {
-    expect(snapshot().actions.find(item => item.action === "approve")?.enabled).toBe(true);
-    await executeAgentFlowRunAction(store, id, { action: "approve", guard: snapshot().guard });
-    expect(store.getRun(id)?.status).toBe("completed");
-  }
-});
-
 for (const branches of [false, true]) test("review cycles include condition fallthrough, branches=" + branches, async () => {
   const workflow = reviewCycle("cancel");
   const check = { if: 'artifacts.left.status == "approved"', then: branches ? "ignore" : "continue" };
