@@ -136,8 +136,9 @@ async function inspectRuns(args: string[], streams: AgentFlowCliStreams, options
     });
     let closing = false;
     const stopped = Promise.withResolvers<void>();
-    const shutdown = () => {
-      if (closing) return;
+    const shutdown = (signal: NodeJS.Signals) => {
+      // A second signal force-quits instead of waiting for in-flight actions to drain.
+      if (closing) process.exit(signal === "SIGINT" ? 130 : 143);
       closing = true;
       server.close().then(stopped.resolve, stopped.reject);
     };

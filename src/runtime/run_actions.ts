@@ -359,7 +359,8 @@ export function buildAgentFlowRunActionSnapshot(
     && staleApprovals.some((item) => item.id === activeApproval.id)
     && detectStaleApprovals(store, activeApproval.runId, [activeApproval], activeApproval.id).length > 0;
   const refreshPaths = staleRequest && approvalEvidenceValid && waiting?.evidence
-    ? new Set([...waiting.evidence.map(entry => entry.path), ...store.approvalInvalidationPaths(waitingRun.id, waiting.stepId)])
+    ? new Set([...waiting.evidence.map(entry => entry.path), ...store.approvalInvalidationPaths(waitingRun.id, waiting.stepId)
+      .filter(path => store.getArtifactMetadataForInspection(waitingRun.id, path) !== null)])
     : undefined;
   const refreshable = refreshPaths !== undefined && [...refreshPaths].every(path => {
     const metadata = store.getArtifactMetadataForInspection(waitingRun.id, path);
@@ -693,8 +694,9 @@ function detectStaleApprovals(
       paths.set(entry.path, entry.checksum);
     }
     if (approval.stepId !== null) {
+      // A watched artifact may be produced after the gate; only registered ones can go stale.
       for (const path of store.approvalInvalidationPaths(runId, approval.stepId)) {
-        if (!paths.has(path)) paths.set(path, null);
+        if (!paths.has(path) && store.getArtifactMetadataForInspection(runId, path) !== null) paths.set(path, null);
       }
     }
     if (approval.status === "approved" && typeof approval.context.output === "string") {

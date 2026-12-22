@@ -3741,7 +3741,9 @@ function persistWaitingStepResume(
       };
       const currentEvidence = waiting.evidence!.map(({ path }) => verifyDependency(path));
       for (const path of store.approvalInvalidationPaths(runId, waiting.stepId)) {
-        if (!currentEvidence.some(entry => entry.path === path)) verifyDependency(path);
+        // A watched artifact may be produced after this gate; only verify registered ones.
+        if (!currentEvidence.some(entry => entry.path === path)
+          && store.getArtifactMetadataForInspection(runId, path) !== null) verifyDependency(path);
       }
       if (evidenceChange !== undefined || !isDeepStrictEqual(currentEvidence, waiting.evidence)) {
         const message = evidenceChange ?? "evidence changed while the run was paused";
