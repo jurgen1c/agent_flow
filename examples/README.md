@@ -1,44 +1,53 @@
 # Agent Flow Example Workflows
 
-These examples show how Agent Flow workflows can start simple and grow into recovery or collaborative automation.
+## Try an example
 
-## Examples
+- **Start without credentials.** [Write and approve a release note](../README.md#run-your-first-workflow) with the npm CLI.
+- **Review a diff in your browser.** [Rehearse Dev Flow](../docs/inspector.md) from a checkout with the inspector.
+- **Explore a failure.** From the Agent Flow repository root, simulate a pull request whose checks never pass.
+
+```sh
+bun install --frozen-lockfile
+bun run build
+node dist/agent-flow.js simulate examples/workflows/pr-feedback-loop.yml \
+  --fixture examples/fixtures/pr-feedback-loop/timeout.json
+```
+
+Expect `Status: timed_out`. Replace `timeout.json` with `remediated.json` to see a recovery.
+Use `simulate` to follow a fixture without executing workflow commands. A real
+`run` can execute commands even with `--fixture`. Review the YAML, prompts and
+[provider permissions](../docs/session-providers.md) first.
+
+## Workflow catalog
 
 | File | Style | Shows |
 |---|---|---|
-| `workflows/simple-ci.yml` | Pipeline | Run deterministic local checks |
-| `workflows/jira-ticket-spec.yml` | Pipeline | Use Codex MCP to fetch Jira ticket JSON, transform it to Markdown, and create a concise spec |
-| `workflows/jira-ticket-session.yml` | Pipeline | Pass a scalar ticket key to Codex and let its configured Atlassian MCP server produce ticket artifacts |
-| `workflows/ticket-lifecycle.yml` | Recovery pipeline | LM/FM ticket implementation lifecycle with CI and PR feedback |
-| `workflows/ci-triage.yml` | Recovery pipeline | Reusable nested workflow for failed CI |
-| `workflows/pr-feedback-loop.yml` | Recovery pipeline | Poll PR comments and route actionable feedback to FM |
-| `workflows/implement-review-collab.yml` | Collaborative | Implementer/reviewer loop with decision records |
-| `workflows/content-review-collab.yml` | Collaborative | Marketing copy with product approval |
-| `workflows/multi-provider.yml` | Pipeline | Claude/Codex planning and implementation plus swappable Qwen/Gemma local steps |
-| `workflows/native-cli-session.yml` | Pipeline | One durable Codex CLI or Claude Code session implementing, reviewing, and fixing a task |
-
-## Suggested Demo Order
-
-1. Run `simple-ci.yml` to show Agent Flow can run normal commands.
-2. Run `jira-ticket-spec.yml` to show Codex-mediated MCP and summarization.
-3. Run `ticket-lifecycle.yml` to show LM/FM orchestration.
-4. Trigger a fake CI failure and show `ci-triage.yml`.
-5. Run `pr-feedback-loop.yml` to show bounded PR comment and CI recovery.
-6. Show `implement-review-collab.yml` to demonstrate code collaboration.
-7. Show `content-review-collab.yml` to demonstrate content collaboration and product approval.
+| [Release note](first-run/release-note.yml) | Pipeline | Save input and record a human decision |
+| [Dev Flow rehearsal](workflows/dev-flow.yml) | Collaborative | Review a diff, request changes and compare attempts offline |
+| [Live Dev Flow](dev-flow/live.yml) | Collaborative | Execute approved actions with [installer configuration](../docs/dev-flow.md) |
+| [simple-ci](workflows/simple-ci.yml) | Pipeline | Run deterministic local checks |
+| [jira-ticket-spec](workflows/jira-ticket-spec.yml) | Pipeline | Use Codex MCP to fetch Jira ticket JSON, transform it to Markdown, and create a concise spec |
+| [jira-ticket-session](workflows/jira-ticket-session.yml) | Pipeline | Pass a scalar ticket key to Codex and let its configured Atlassian MCP server produce ticket artifacts |
+| [ticket-lifecycle](workflows/ticket-lifecycle.yml) | Recovery pipeline | LM/FM ticket implementation lifecycle with CI and PR feedback |
+| [ci-triage](workflows/ci-triage.yml) | Recovery pipeline | Reusable nested workflow for failed CI |
+| [pr-feedback-loop](workflows/pr-feedback-loop.yml) | Recovery pipeline | Poll PR comments and route actionable feedback to FM |
+| [implement-review-collab](workflows/implement-review-collab.yml) | Collaborative | Implementer/reviewer loop with decision records |
+| [content-review-collab](workflows/content-review-collab.yml) | Collaborative | Marketing copy with product approval |
+| [multi-provider](workflows/multi-provider.yml) | Pipeline | Claude/Codex planning and implementation plus swappable Qwen/Gemma local steps |
+| [native-cli-session](workflows/native-cli-session.yml) | Pipeline | One durable Codex CLI or Claude Code session implementing, reviewing, and fixing a task |
 
 ## Collaborative Examples
 
-The collaborative workflows use `provider: fixture` so every documented path can be demonstrated offline. Treat them as templates: replace fixture providers, repository-specific artifact inputs, file scopes, notification channels, and limits before using them in a live repository.
+`implement-review-collab.yml` and `content-review-collab.yml` use `provider: fixture` so every documented path can be demonstrated offline. Treat them as templates: replace fixture providers, repository-specific artifact inputs, file scopes, notification channels, and limits before using them in a live repository.
 
 Both examples include approved, changes-requested, and unresolved fixtures. The changes-requested path exhausts the bounded review loop and pauses for human disagreement resolution; the unresolved path routes directly to an explicit user question.
 
 ```sh
 bun run build
-bun run dist/agent-flow.js validate examples/workflows/implement-review-collab.yml
-bun run dist/agent-flow.js simulate examples/workflows/implement-review-collab.yml \
+node dist/agent-flow.js validate examples/workflows/implement-review-collab.yml
+node dist/agent-flow.js simulate examples/workflows/implement-review-collab.yml \
   --fixture examples/fixtures/implement-review-collab/approved.json
-bun run dist/agent-flow.js run examples/workflows/implement-review-collab.yml \
+node dist/agent-flow.js run examples/workflows/implement-review-collab.yml \
   --id implement-review-demo \
   --fixture examples/fixtures/implement-review-collab/approved.json
 ```
@@ -118,15 +127,15 @@ root, validate and simulate one with:
 
 ```sh
 bun run build
-bun run dist/agent-flow.js validate examples/workflows/ci-triage.yml
-bun run dist/agent-flow.js simulate examples/workflows/ci-triage.yml \
+node dist/agent-flow.js validate examples/workflows/ci-triage.yml
+node dist/agent-flow.js simulate examples/workflows/ci-triage.yml \
   --fixture examples/fixtures/ci-triage/flake.json
 ```
 
 The example's `fixture` session providers also support controlled execution:
 
 ```sh
-bun run dist/agent-flow.js run examples/workflows/ci-triage.yml \
+node dist/agent-flow.js run examples/workflows/ci-triage.yml \
   --id ci-triage-demo \
   --fixture examples/fixtures/ci-triage/implementation.json
 ```
@@ -144,10 +153,10 @@ high-risk and frontier-budget short circuits, and bounded-loop timeout. For
 example:
 
 ```sh
-bun run dist/agent-flow.js validate examples/workflows/pr-feedback-loop.yml
-bun run dist/agent-flow.js simulate examples/workflows/pr-feedback-loop.yml \
+node dist/agent-flow.js validate examples/workflows/pr-feedback-loop.yml
+node dist/agent-flow.js simulate examples/workflows/pr-feedback-loop.yml \
   --fixture examples/fixtures/pr-feedback-loop/remediated.json
-bun run dist/agent-flow.js simulate examples/workflows/pr-feedback-loop.yml \
+node dist/agent-flow.js simulate examples/workflows/pr-feedback-loop.yml \
   --fixture examples/fixtures/pr-feedback-loop/timeout.json
 ```
 

@@ -1,3 +1,4 @@
+import { findWorkflowStep } from "./step_traversal";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -59,6 +60,7 @@ export interface AgentFlowMcpCallExecutionResult {
 export interface ExecuteAgentFlowMcpCallOptions {
   attempt?: number;
   beforePublish?: () => void;
+  requiredArtifacts?: Array<{ path: string; checksum: string }>;
   finalize?: (result: AgentFlowMcpCallExecutionResult) => void;
   stopStatus?: () => AgentFlowRunStopStatus | undefined;
   interruptError?: () => Error | undefined;
@@ -278,6 +280,7 @@ export async function executeAgentFlowMcpCall(
       overwrite: existingRequestArtifact !== null,
       requiredRunStatus: "running" as const,
       requiredCurrentArtifact: artifactSnapshots.request.required,
+      requiredArtifacts: options.requiredArtifacts,
       metadata: {
         server,
         tool,
@@ -826,19 +829,6 @@ function resolveValue(
     }
     return String(resolved);
   });
-}
-
-function findWorkflowStep(steps: AgentFlowWorkflowStep[], stepId: string): AgentFlowWorkflowStep | undefined {
-  for (const step of steps) {
-    if (typeof step.id === "string" && step.id.trim() === stepId) return step;
-    for (const field of ["branches", "body", "steps"] as const) {
-      const nested = step[field];
-      if (!Array.isArray(nested)) continue;
-      const found = findWorkflowStep(nested.filter(mapping) as AgentFlowWorkflowStep[], stepId);
-      if (found !== undefined) return found;
-    }
-  }
-  return undefined;
 }
 
 function serializeContent(value: AgentFlowRunStateValue | Uint8Array): Buffer {

@@ -1,0 +1,15 @@
+version: 1
+providers:
+  planner: { kind: frontier, target: model }
+  engineer: { kind: frontier, target: model }
+  reviewer: { kind: frontier, target: model }
+integrations:
+  ticket: issue
+  checks: verify
+  publish: push
+  pull_request: open
+  merge: land
+  staging_checks: stage
+  production: release
+  production_checks: production_health
+  completion: notify

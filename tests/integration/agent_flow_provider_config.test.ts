@@ -1155,6 +1155,7 @@ limits: { max_model_calls: 3, max_frontier_calls: 3 }
       enabled: false,
       reason: expect.stringContaining("--reset-session writer")
     });
+    expect(snapshot.warnings.some(w => w.message.includes("--reset-session writer"))).toBe(true);
     pausedStore.close();
 
     const reset = await captureCli([

@@ -57,6 +57,12 @@ export function agentFlowAmbiguousSuccessTargetMessage(stepId?: string): string 
   return `${subject} cannot declare both then and goto success targets.`;
 }
 
+export function normalizedTarget(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.trim().length === 0) return undefined;
+  const target = value.trim();
+  return target.includes("{{") || target.includes("}}") ? undefined : target;
+}
+
 function nonEmptyString(value: AgentFlowYamlValue | undefined): string | undefined {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
 }

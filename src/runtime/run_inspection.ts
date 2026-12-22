@@ -1,6 +1,9 @@
+import { agentFlowPathLooksSensitive, secureAgentFlowTextInput } from "./execution_security";
+import { collectWorkflowSteps } from "./resume_runtime";
 import type { AgentFlowWorkflow } from "./workflow";
 import { lintAgentFlowWorkflow, validateAgentFlowWorkflow } from "./validation";
-import { AGENT_FLOW_FAILURE_REDACTION_MARKER } from "./failure_payload";
+import { buildAgentFlowWorkflowGraph } from "./inspection";
+import { agentFlowInputKeyLooksSensitive, redactAgentFlowSensitiveText, AGENT_FLOW_FAILURE_REDACTION_MARKER } from "./failure_payload";
 import { AgentFlowRunStateError, isNormalizedStaticAgentFlowArtifactPath } from "./run_state";
 import type {
   AgentFlowApprovalRecord,
@@ -75,6 +78,13 @@ export type AgentFlowRunInspectionSection =
   | "warnings";
 
 export interface AgentFlowRunInspectionOverview {
+  version: 1;
+  lastSequence: number;
+  attempt: number | null;
+  waitingKind: string | null;
+  provider: string | null;
+  budgets: { kind: string; used: number; limit: number }[];
+  children: string[];
   run: AgentFlowRunInspectionSummary;
 }
 
@@ -96,7 +106,7 @@ export interface AgentFlowRunInspectionPage {
 export function listAgentFlowRunInspectionSummaries(
   store: AgentFlowRunStateStore
 ): AgentFlowRunInspectionSummary[] {
-  return store.listRuns().map(agentFlowRunInspectionSummary);
+  return store.runSummaries();
 }
 
 export function buildAgentFlowRunInspectionOverview(
@@ -104,8 +114,39 @@ export function buildAgentFlowRunInspectionOverview(
   runId: string
 ): AgentFlowRunInspectionOverview {
   const run = requireInspectionRun(store, runId);
+  const waiting = run.context.waiting;
+  const step = run.currentStepId ? store.latestStepRecoveryState(run.id, run.currentStepId) : null;
+  const workflow = run.context.workflow;
+  const steps = isMapping(workflow) && Array.isArray(workflow.steps) ? workflow.steps : [];
+  const active = collectWorkflowSteps(steps.filter(isMapping) as AgentFlowWorkflow["steps"])
+    .find(item => typeof item.id === "string" && item.id.trim() === run.currentStepId);
+  let executing: string | undefined;
+  if (run.currentStepId && run.status === "running") {
+    const providers = store.runningStepProviders(runId);
+    executing = providers.get(run.currentStepId);
+    const members = active?.steps ?? active?.branches;
+    if (!executing && Array.isArray(members)) {
+      const names = members.flatMap(member => {
+        const provider = isMapping(member) && typeof member.id === "string" ? providers.get(member.id.trim()) : undefined;
+        return provider ? [provider] : [];
+      });
+      if (names.length) executing = [...new Set(names)].join(", ");
+    }
+  }
+  const sessionId = isMapping(active) ? active.session ?? active.reviewer ?? active.to : null;
+  const session = typeof sessionId === "string" && isMapping(workflow) && isMapping(workflow.sessions)
+    ? workflow.sessions[sessionId.trim()] : null;
   return {
-    run: agentFlowRunInspectionSummary(run)
+    run: agentFlowRunInspectionSummary(run), version: 1,
+    lastSequence: store.lastEventSequence(runId),
+    attempt: step?.attempt ?? null,
+    waitingKind: isMapping(waiting) && typeof waiting.kind === "string" ? waiting.kind : null,
+    provider: executing ?? (isMapping(session) && typeof session.provider === "string" ? session.provider.trim() : null),
+    budgets: ["model_calls", "frontier_calls"].flatMap((kind) => {
+      const row = store.getBudget(runId, "model:" + kind);
+      return row ? [{ kind, used: row.used, limit: row.limit }] : [];
+    }),
+    children: store.childRunIds(runId)
   };
 }
 
@@ -690,4 +731,88 @@ function validDateTime(value: AgentFlowRunStateValue | undefined): boolean {
   return typeof value === "string"
     && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value)
     && Number.isFinite(Date.parse(value));
+}
+
+export function inspectionGraph(store: AgentFlowRunStateStore, runId: string) {
+  const run = requireInspectionRun(store, runId);
+  const graph = buildAgentFlowWorkflowGraph(run.context.workflow as unknown as AgentFlowWorkflow);
+  return { ...graph, attempts: store.latestStepStatuses(runId) };
+}
+
+function previewText(store: AgentFlowRunStateStore, artifact: AgentFlowArtifactRecord, raw: string): string | null {
+  const workflow = requireInspectionRun(store, artifact.runId).context.workflow;
+  if (!isMapping(workflow)) return null;
+  const policies = isMapping(workflow.policies) ? workflow.policies : {};
+  // Model input permissions never relax inspector redaction.
+  const sanitized = secureAgentFlowTextInput({
+    ...workflow, policies: { sensitive_inputs: policies.sensitive_inputs === "deny" ? "deny" : "redact" }
+  } as unknown as AgentFlowWorkflow, "Evidence", raw, artifact.declaredPath, artifact.contentType ?? undefined);
+  return redactAgentFlowSensitiveText(sanitized.value);
+}
+
+// Verify every source without changing inspection state. Copies can be
+// renamed and transforms can expose data in a different format.
+function verifiedPreview(store: AgentFlowRunStateStore, artifact: AgentFlowArtifactRecord) {
+  const seen = new Set<string>();
+  let preview: { text: string; redacted: boolean } | undefined;
+  let transformed = false;
+  for (;;) {
+    const path = artifact.declaredPath;
+    const key = JSON.stringify([artifact.runId, artifact.id]);
+    if (seen.has(key) || artifact.kind === "input_request" || agentFlowPathLooksSensitive(path) ||
+        path.split(/[/.]/).some(agentFlowInputKeyLooksSensitive) ||
+        /(?:^|\/)\.env(?:$|\.)|\.(?:pem|key|p12)$/i.test(path) ||
+        !["available", "overwritten"].includes(artifact.status)) return null;
+    seen.add(key);
+    const snapshot = store.readArtifactRecordForInspection(artifact, { maxBytes: 128 * 1024 });
+    const raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(snapshot.content);
+    if (raw.includes("\0") || raw.includes("PRIVATE KEY-----")) return null;
+    const text = previewText(store, artifact, raw);
+    if (text === null) return null;
+    // Redaction can be compared across byte-identical copies only.
+    if (!preview) preview = { text, redacted: text !== raw };
+    else if (text !== raw && (transformed || text !== preview.text)) return null;
+    const meta = artifact.metadata;
+    // Promotion can preserve a replaced artifact's kind and metadata.
+    // Follow the current copy before considering any transform. Multiple
+    // retained copy sources cannot safely identify the current producer.
+    const copies = [
+      { run: meta.parentRunId, id: meta.sourceArtifactId, path: meta.sourcePath ?? path },
+      { run: meta.childRunId, id: meta.childArtifactId, path },
+      { run: meta.recoveryRunId, id: meta.recoveryArtifactId, path }
+    ].filter(copy => copy.run !== undefined || copy.id !== undefined);
+    if (copies.length > 1) return null;
+    const copy = copies[0];
+    if (copy) {
+      if (typeof copy.run !== "string" || typeof copy.id !== "string" || typeof copy.path !== "string") return null;
+      const source = store.getArtifactMetadataForInspection(copy.run, copy.path);
+      if (!source || source.id !== copy.id || source.checksum !== artifact.checksum) return null;
+      artifact = source;
+      continue;
+    }
+    if (artifact.kind === "artifact_transform") {
+      if (typeof meta.input !== "string" || typeof meta.inputChecksum !== "string") return null;
+      const source = store.getArtifactMetadataForInspection(artifact.runId, meta.input);
+      if (!source || source.checksum !== meta.inputChecksum) return null;
+      transformed = true;
+      artifact = source;
+      continue;
+    }
+    if (artifact.kind !== "failure_attachment" || typeof meta.sourcePath !== "string") return preview;
+    const source = store.getArtifactMetadataForInspection(artifact.runId, meta.sourcePath);
+    if (!source || source.checksum !== artifact.checksum) return null;
+    artifact = source;
+  }
+}
+
+export function inspectionPreview(store: AgentFlowRunStateStore, runId: string, path: string, checksum: string) {
+  if (!isNormalizedStaticAgentFlowArtifactPath(path) || !/^sha256:[0-9a-f]{64}$/.test(checksum)) return null;
+  const artifact = store.getArtifactMetadataForInspection(runId, path);
+  if (!artifact || artifact.checksum !== checksum) return null;
+  try {
+    const preview = verifiedPreview(store, artifact);
+    return preview && { path, checksum, ...preview };
+  } catch {
+    return null;
+  }
 }

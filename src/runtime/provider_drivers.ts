@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { bindIntegrations, isolatedAdapter } from "./integrations";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
@@ -44,7 +45,13 @@ export function createAgentFlowConfiguredProviderRegistry(
   options: CreateAgentFlowConfiguredProviderRegistryOptions = {}
 ): AgentFlowSessionProviderRegistry {
   const registry = createAgentFlowSessionProviderRegistry();
+  const apiKeys = new Map<string, string>();
   for (const binding of Object.values(catalog.bindings)) {
+    const target = binding.isolation ?? catalog.integrations?.[binding.alias];
+    const adapter = createAgentFlowConfiguredProviderAdapter(
+      target?.driver === "isolated" ? { ...binding, isolation: target } : binding, options
+    );
+    if (target?.driver !== "isolated" && binding.config.api_key_env) apiKeys.set(binding.alias, binding.config.api_key_env);
     registry.registerConfigured({
       name: binding.alias,
       kind: binding.kind,
@@ -56,11 +63,12 @@ export function createAgentFlowConfiguredProviderRegistry(
         ? {}
         : { reasoningEffort: binding.config.reasoning_effort }),
       fingerprint: binding.fingerprint
-    }, createAgentFlowConfiguredProviderAdapter(binding, options));
+    }, adapter);
   }
   if (!registry.names().includes("codex")) {
     registry.register("codex", createAgentFlowCodexCliProvider(options));
   }
+  bindIntegrations(registry, catalog.integrations ?? {}, options.env ?? process.env, apiKeys);
   return registry;
 }
 
@@ -91,6 +99,11 @@ export function createAgentFlowConfiguredProviderAdapter(
   binding: AgentFlowResolvedProviderBinding,
   options: CreateAgentFlowConfiguredProviderRegistryOptions = {}
 ): AgentFlowSessionProviderAdapter {
+  if (binding.isolation) {
+    const adapter = isolatedAdapter(binding.isolation, binding.config);
+    adapter.preflight = assertUtf8Inputs;
+    return adapter;
+  }
   const env = options.env ?? process.env;
   let adapter: AgentFlowSessionProviderAdapter;
   if (binding.config.driver === "openai-responses") {
@@ -195,6 +208,7 @@ async function invokeCodexCli(
         request.repoRoot!,
         env,
         request.signal,
+        request.assertActive,
         undefined,
         (line) => {
           let event: unknown;
@@ -294,6 +308,7 @@ async function invokeClaudeCode(
         request.repoRoot!,
         env,
         request.signal,
+        request.assertActive,
         sandbox
       );
       assertNativeSuccess("Claude Code", result, request.externalSessionId !== undefined);
@@ -372,6 +387,7 @@ function runNativeProviderProcess(
   cwd: string,
   env: Readonly<Record<string, string | undefined>>,
   signal: AbortSignal,
+  assertActive?: () => void,
   sandbox?: NativeProcessSandbox,
   onStdoutLine?: (line: string) => void
 ): Promise<NativeProviderProcessResult> {
@@ -390,6 +406,7 @@ function runNativeProviderProcess(
       const invocation = sandbox === undefined
         ? { command: resolveNativeExecutable(command, env.PATH), arguments: arguments_ }
         : sandboxedNativeInvocation(command, arguments_, sandbox);
+      assertActive?.();
       child = spawn(invocation.command, invocation.arguments, {
         cwd,
         shell: false,
@@ -406,6 +423,7 @@ function runNativeProviderProcess(
         stdio: ["pipe", "pipe", "pipe"]
       });
     } catch (error) {
+      if (error instanceof AgentFlowSessionRequestError) return reject(error);
       reject(providerError(`Could not start ${command}: ${error instanceof Error ? error.message : String(error)}.`));
       return;
     }
@@ -886,6 +904,7 @@ async function auditNativeWorkspace(
 ): Promise<AgentFlowSessionProviderResponse> {
   try {
     return await withAgentFlowWorkspaceWriteLock(request.repoRoot!, request.signal, async () => {
+      request.assertActive?.();
       const before = captureAgentFlowWorkspaceSnapshot(request.repoRoot!);
       let response: AgentFlowSessionProviderResponse | undefined;
       let invocationError: unknown;

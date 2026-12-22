@@ -1,5 +1,9 @@
 # Agent Flow Quickstart
 
+This guide walks through a repository check. For a first run without shell
+commands in the workflow, try the [release note](../README.md#run-your-first-workflow).
+To see a review and revision in the browser, follow the [inspector walkthrough](inspector.md).
+
 ## Requirements
 
 - Node.js 25.9.0 or newer.
@@ -79,10 +83,11 @@ agent-flow artifacts quickstart-001
 
 The run persists even after the command exits. `status` reports the durable
 lifecycle state, `logs` prints ordered events, and `artifacts` lists registered
-artifact metadata. `resume` continues pauses backed by a persisted approval,
-manual gate, input request, or disagreement; operator-requested pauses and
-failure routes ending in `pause` do not create a resumable CLI interaction. An
-active recovery session can receive new context with `inject`.
+artifact metadata. If the workflow pauses, check the waiting reason before
+using `resume`. Input requests need an answer and approvals need an outcome.
+In this checkout, a successful step with `then: pause` continues at the next
+step with `agent-flow resume <run-id>`. See [paused runs](troubleshooting.md#why-did-my-run-pause)
+for other cases. An active recovery session can receive new context with `inject`.
 
 Generated state is written below `.agent-flow/` and must not be committed. The
 workflow YAML and other intentional project inputs remain committed.

@@ -140,8 +140,11 @@ agent-flow run workflow.yml --id alternate \
 
 An override must preserve the alias kind. Resumes do not accept overrides.
 Each configured alias persists a fingerprint of its target, driver, model,
-endpoint identity, profile name, and reasoning effort. Resume fails closed if
-those configured fields drift; credential rotation is intentionally excluded.
+endpoint identity, profile name, and reasoning effort. For an isolated adapter,
+the fingerprint also covers the isolation program path and settings, even
+outside live workflows. Restore the original adapter before resuming. Changing
+these fields or removing isolation blocks the decision. Credential rotation
+does not change the fingerprint.
 The reserved `codex` provider persists explicit run overrides but intentionally
 does not fingerprint ambient Codex config, authentication, permissions, rules,
 skills, plugins, or MCP servers. Codex owns drift and trust decisions for those

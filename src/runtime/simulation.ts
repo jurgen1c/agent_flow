@@ -1,4 +1,7 @@
+import { recoveryDuration } from "./recovery";
+import { executionBlockers, invalidLoopBounds, validHandoffSessions } from "./validation";
 import { isDeepStrictEqual } from "node:util";
+import { createHash } from "node:crypto";
 import type {
   AgentFlowWorkflow,
   AgentFlowWorkflowStep,
@@ -19,13 +22,15 @@ import {
 import { prepareAgentFlowMcpArguments } from "./mcp_call";
 import {
   assertAgentFlowAdapterStringSafe,
+  checkExternalEvidence,
+  isSafeIntegrationJson,
   preflightAgentFlowTextInputPath,
   secureAgentFlowReferencedByteInput,
   secureAgentFlowJsonInput,
   secureAgentFlowSensitiveJsonInputValue,
   secureAgentFlowTextInput
 } from "./execution_security";
-import { agentFlowInputKeyLooksSensitive } from "./failure_payload";
+import { agentFlowInputKeyLooksSensitive, redactAgentFlowSensitiveText } from "./failure_payload";
 import {
   isAgentFlowFrontierProvider,
   type AgentFlowProviderKindResolver
@@ -49,7 +54,7 @@ import {
   type AgentFlowConditionReferenceResolver
 } from "./condition";
 import { AgentFlowFailureClassificationError } from "./failure_classification";
-import { createAgentFlowReviewPrompt, parseAgentFlowReviewResult } from "./review";
+import { createAgentFlowReviewPrompt, reviewFocus, parseAgentFlowReviewResult } from "./review";
 import {
   createAgentFlowApprovalPrompt,
   defaultAgentFlowApprovalOutputPath,
@@ -63,13 +68,23 @@ import {
   parseAgentFlowConsultResult
 } from "./collaboration";
 import {
+  canReplaceReviewOutput,
+  disagreementReview,
+  isReviewBoundary,
+  reviewMembers,
+  manualGateOutcomeTarget,
   collectAgentFlowReviewCyclePathReviewIds,
-  collectAgentFlowReviewCycleStepIds,
+  advancesBoundedReviewCycle,
+  recordReviewPathVisit,
+  workflowReviewCycleStepIds,
+  disagreementEpisodeLimit,
   defaultAgentFlowDisagreementOutputPath,
   parseAgentFlowDisagreementPolicy,
+  userDisagreementSummary,
   type AgentFlowDisagreementDecision
 } from "./disagreement";
 import {
+  normalizedTarget as staticTarget,
   agentFlowAmbiguousSuccessTargetMessage,
   collectAgentFlowAmbiguousSuccessTargets
 } from "./success_routing";
@@ -85,6 +100,7 @@ export interface AgentFlowSimulationStepFixture {
   iterations?: number;
   loop_termination?: "condition_met" | "max_iterations" | "max_duration";
   input?: AgentFlowYamlValue;
+  reason?: string;
   recovery?: "remediated" | "unresolved";
   disagreement?: AgentFlowDisagreementDecision | "unresolved" | "failed"
     | Array<AgentFlowDisagreementDecision | "unresolved" | "failed">;
@@ -125,6 +141,7 @@ export interface AgentFlowSimulationResult {
     style: AgentFlowWorkflow["style"];
   };
   status: AgentFlowSimulationStatus;
+  executionBlockers?: string[];
   visitedSteps: AgentFlowSimulationVisitedStep[];
   missingInputs: string[];
   availableArtifacts: string[];
@@ -139,6 +156,9 @@ export type AgentFlowSimulationFixtureParseResult =
   | { ok: false; error: string };
 
 interface SimulationState {
+  elapsedMs: number;
+  loopDeadlineMs: number;
+  loopDeadlineOwner?: string;
   workflow: AgentFlowWorkflow;
   workflowStyle: AgentFlowWorkflow["style"];
   fixture: AgentFlowSimulationFixture;
@@ -147,8 +167,11 @@ interface SimulationState {
   artifactValues: Map<string, AgentFlowYamlValue>;
   producedArtifacts: Map<string, number>;
   artifactProducers: Map<string, string>;
+  handoffs: Map<string, Map<string, string>>;
+  deliveries: Map<string, { approvalVisit: number; dispatches: number }>;
   approvalStatuses: Map<string, "approved" | "stale">;
   approvalInvalidations: Map<string, number>;
+  approvalEvidence: Map<string, readonly string[]>;
   transforms: AgentFlowArtifactTransformRegistry;
   providerKind: AgentFlowProviderKindResolver | undefined;
   visitedSteps: AgentFlowSimulationVisitedStep[];
@@ -158,31 +181,46 @@ interface SimulationState {
   terminalStates: AgentFlowSimulationTerminalState[];
   missingInputs: string[];
   visits: Map<string, number>;
+  providerInvocations: Map<string, number>;
+  routingVisits: Map<string, number>;
   retryAttempts: Map<string, number>;
   immediateRetries: Set<string>;
   failureAttempts: Map<string, number>;
   modelBudgetUsage: Map<string, number>;
   recoveryCycles: Map<string, number>;
+  recoveryInvocations: Map<string, number>;
   maxRecoveryCycles?: number;
   maxReviewCycles?: number;
   reviewCyclePathReviewIds: Map<string, Set<string>>;
+  reviewVisitOrder: Set<string>;
   reviewCycleStepIds: Set<string>;
   disagreementEpisodes: Map<string, number>;
   disagreementFixturePositions: Map<string, number>;
   disagreementRounds: Map<string, number>;
   stepAttemptLimits: Map<string, number>;
   stepLocations: Map<string, SimulationStepLocation>;
-  transitionCount: number;
+  transitions: { count: number };
   status?: AgentFlowSimulationStatus;
 }
 
 interface SimulationStepLocation {
   steps: AgentFlowWorkflowStep[];
   index: number;
-  insideLoop: boolean;
+}
+
+// A worker yields only when simulated time must advance. A parent can
+// interrupt that wait before another iteration spends shared budgets.
+type SimulationWake = { at: number; deadline: boolean };
+type SimulationWorker = Generator<SimulationWake, SequenceControl, boolean>;
+
+function finishSimulation(worker: SimulationWorker): SequenceControl {
+  let result = worker.next();
+  while (!result.done) result = worker.next(false);
+  return result.value;
 }
 
 type SequenceControl =
+  | { kind: "interrupted" }
   | { kind: "done" }
   | { kind: "target"; target: string; budgetChecked?: boolean; reviewCycleSource?: string }
   | { kind: "break_loop" }
@@ -226,7 +264,7 @@ export function parseAgentFlowSimulationFixture(source: string): AgentFlowSimula
       if (!isRecord(stepFixture)) {
         return { ok: false, error: `Simulation fixture step ${stepId} must be an object.` };
       }
-      const stepFields = new Set(["outcome", "outputs", "choice", "iterations", "loop_termination", "input", "recovery", "disagreement"]);
+      const stepFields = new Set(["outcome", "outputs", "choice", "iterations", "loop_termination", "input", "reason", "recovery", "disagreement"]);
       const unknownStepField = Object.keys(stepFixture).find((field) => !stepFields.has(field));
       if (unknownStepField !== undefined) {
         return { ok: false, error: `Unknown simulation fixture field steps.${stepId}.${unknownStepField}.` };
@@ -236,6 +274,9 @@ export function parseAgentFlowSimulationFixture(source: string): AgentFlowSimula
       }
       if (!validOutputs(stepFixture.outputs)) {
         return { ok: false, error: `Simulation fixture step ${stepId}.outputs must be a list of non-empty artifact names or an object.` };
+      }
+      if (stepFixture.reason !== undefined && (typeof stepFixture.reason !== "string" || stepFixture.reason.length > 4096)) {
+        return { ok: false, error: `Simulation fixture step ${stepId} reason must be a string of at most 4096 characters.` };
       }
       if (!validChoice(stepFixture.choice)) {
         return { ok: false, error: `Simulation fixture step ${stepId}.choice must be a non-empty string or list of non-empty strings.` };
@@ -267,6 +308,8 @@ export function simulateAgentFlowWorkflow(
 ): AgentFlowSimulationResult {
   const fixtureArtifacts = canonicalFixtureArtifacts(fixture.artifacts ?? {});
   const state: SimulationState = {
+    elapsedMs: 0,
+    loopDeadlineMs: Infinity,
     workflow,
     workflowStyle: workflow.style,
     fixture,
@@ -275,8 +318,11 @@ export function simulateAgentFlowWorkflow(
     artifactValues: fixtureArtifacts.values,
     producedArtifacts: new Map(),
     artifactProducers: new Map(),
+    handoffs: new Map(),
+    deliveries: new Map(),
     approvalStatuses: new Map(),
     approvalInvalidations: new Map(),
+    approvalEvidence: new Map(),
     transforms,
     providerKind,
     visitedSteps: [],
@@ -285,22 +331,26 @@ export function simulateAgentFlowWorkflow(
     unresolvedBranches: [],
     terminalStates: [],
     missingInputs: requiredWorkflowInputs(workflow).filter((name) => !Object.hasOwn(fixture.inputs ?? {}, name)),
+    reviewVisitOrder: new Set(),
     visits: new Map(),
+    providerInvocations: new Map(),
+    routingVisits: new Map(),
     retryAttempts: new Map(),
     immediateRetries: new Set(),
     failureAttempts: new Map(),
     modelBudgetUsage: new Map(),
     recoveryCycles: new Map(),
+    recoveryInvocations: new Map(),
     maxRecoveryCycles: workflowRecoveryLimit(workflow),
     maxReviewCycles: workflowReviewLimit(workflow),
     reviewCyclePathReviewIds: collectAgentFlowReviewCyclePathReviewIds(workflow.steps),
-    reviewCycleStepIds: collectAgentFlowReviewCycleStepIds(workflow.steps),
+    reviewCycleStepIds: workflowReviewCycleStepIds(workflow),
     disagreementEpisodes: new Map(),
     disagreementFixturePositions: new Map(),
     disagreementRounds: new Map(),
     stepAttemptLimits: workflowStepAttemptLimits(workflow),
     stepLocations: collectSimulationStepLocations(workflow.steps),
-    transitionCount: 0
+    transitions: { count: 0 }
   };
   for (const artifact of fixtureArtifacts.collisions) {
     addUnresolved(state, "(fixture)", `Fixture artifact keys collide at canonical path ${artifact}.`);
@@ -331,7 +381,7 @@ export function simulateAgentFlowWorkflow(
 
   let control: SequenceControl = ambiguousStepIds.length > 0 || ambiguousSuccessTargets.length > 0
     ? { kind: "terminal", status: "unresolved" }
-    : runSequence(workflow.steps, state, false);
+    : finishSimulation(runSequence(workflow.steps, state, false));
   while (control.kind === "target") {
     const location = state.stepLocations.get(control.target);
     if (location === undefined) {
@@ -339,7 +389,7 @@ export function simulateAgentFlowWorkflow(
       control = { kind: "terminal", status: "unresolved" };
       break;
     }
-    control = runSequence(location.steps, state, location.insideLoop, location.index);
+    control = finishSimulation(runSequence(location.steps, state, false, location.index));
   }
   if (control.kind === "terminal") {
     state.status = control.status;
@@ -358,7 +408,9 @@ export function simulateAgentFlowWorkflow(
     ? "unresolved"
     : state.status ?? "completed";
 
+  const blockers = executionBlockers(workflow);
   return {
+    ...(blockers.length ? { executionBlockers: blockers } : {}),
     workflow: { name: workflow.name, version: workflow.version, style: workflow.style },
     status,
     visitedSteps: state.visitedSteps,
@@ -376,6 +428,7 @@ export function renderAgentFlowSimulationSummary(result: AgentFlowSimulationResu
     `Agent Flow simulation: ${result.workflow.name} (version ${result.workflow.version})`,
     `Style: ${result.workflow.style}`,
     `Status: ${result.status}`,
+    ...(result.executionBlockers ?? []).map((message) => `Execution blocked: ${message}`),
     "",
     "Visited steps:"
   ];
@@ -416,12 +469,12 @@ export function renderAgentFlowSimulationSummary(result: AgentFlowSimulationResu
   return lines.join("\n");
 }
 
-function runSequence(
+function* runSequence(
   steps: AgentFlowWorkflowStep[],
   state: SimulationState,
   insideLoop: boolean,
   startIndex = 0
-): SequenceControl {
+): SimulationWorker {
   const ids = new Map<string, number>();
   steps.forEach((step, index) => {
     const id = nonEmptyString(step.id);
@@ -434,7 +487,7 @@ function runSequence(
       return { kind: "terminal", status: "unresolved" };
     }
 
-    let control = runStep(steps[index], state, insideLoop);
+    let control = yield* runStep(steps[index], state, insideLoop);
     if (control.kind === "done") {
       const fallthroughTarget = nonEmptyString(steps[index + 1]?.id);
       if (fallthroughTarget !== undefined) {
@@ -464,14 +517,45 @@ function runSequence(
   return { kind: "done" };
 }
 
-function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop: boolean): SequenceControl {
+function simulatedProducerType(state: SimulationState, artifact: string) {
+  const producer = state.artifactProducers.get(artifact);
+  const location = producer === undefined ? undefined : state.stepLocations.get(producer);
+  return location && nonEmptyString(location.steps[location.index]?.type);
+}
+
+function simulatedContentType(state: SimulationState, artifact: string, value: AgentFlowYamlValue | undefined) {
+  switch (simulatedProducerType(state, artifact)) {
+    case "input_request": return typeof value === "string" ? "text/plain" : "application/json";
+    case "approval":
+    case "decision_record":
+    case "external_action": return "application/json";
+    default: return undefined;
+  }
+}
+
+function simulatedInputText(state: SimulationState, artifact: string, value: AgentFlowYamlValue): string {
+  if (typeof value === "string") return value;
+  const receipt = simulatedProducerType(state, artifact) === "external_action";
+  return JSON.stringify(value) + (receipt ? "" : "\n");
+}
+
+function simulatedArtifactIdentity(state: SimulationState, artifact: string): string {
+  const value = state.artifactValues.get(artifact);
+  // A filename-only fixture cannot prove that a replacement has identical bytes.
+  if (value === undefined) return "generation:" + (state.producedArtifacts.get(artifact) ?? 0);
+  return createHash("sha256").update(simulatedInputText(state, artifact, value)).digest("hex");
+}
+
+function* runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop: boolean): SimulationWorker {
   const id = nonEmptyString(step.id) ?? "(unnamed)";
   const type = nonEmptyString(step.type) ?? "unknown";
+  // All simulation helpers must see the same step kind as the executor.
+  if (step.type !== type) step = { ...step, type };
   const priorVisits = state.visits.get(id) ?? 0;
   const stepFixture = state.fixture.steps?.[id] ?? {};
-  if (type === "review" && state.reviewCycleStepIds.has(id)
+  if (state.reviewCycleStepIds.has(id) && isReviewBoundary(step)
       && state.maxReviewCycles !== undefined && priorVisits >= state.maxReviewCycles) {
-    return simulateReviewDisagreement(step, stepFixture, id, state);
+    return simulateReviewDisagreement(disagreementReview(step), stepFixture, id, state);
   }
   if (type !== "approval" && type !== "review" && simulationStepCanMerge(step, state)) {
     const staleApprovalIds = staleSimulationApprovalIds(state);
@@ -485,15 +569,32 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
     const guardControl = simulationRecoveryGuard(step, id, state);
     if (guardControl !== undefined) return guardControl;
   }
-  const visit = priorVisits;
-  const attemptLimit = state.stepAttemptLimits.get(id);
-  if (attemptLimit !== undefined && visit + 1 > attemptLimit) {
-    const status = simulationRecoveryLimitStatus(state);
-    state.terminalStates.push({ stepId: id, status });
-    return { kind: "terminal", status };
+  // The executor checks every reviewer before allocating the group attempt.
+  // Each queued reviewer also rechecks when it actually starts.
+  if (type === "parallel" && isReviewBoundary(step)) {
+    for (const member of reviewMembers(step)) {
+      const memberId = nonEmptyString(member.id)!;
+      if (member.short_circuit_if !== undefined) {
+        const guard = simulationRecoveryGuard(member, memberId, state);
+        if (guard) return guard;
+      }
+      const blocked = simulationAttemptLimit(memberId, state);
+      if (blocked) return blocked;
+    }
   }
+  const priorDelivery = type === "external_action" ? state.deliveries.get(id) : undefined;
+  const approvalVisit = state.visits.get(nonEmptyString(step.approval) ?? "") ?? 0;
+  const replay = priorDelivery?.approvalVisit === approvalVisit;
+  const blocked = replay ? undefined : simulationAttemptLimit(id, state);
+  if (blocked) return blocked;
+  const visit = priorVisits;
   state.visits.set(id, visit + 1);
-  const outcome = pickAt(stepFixture.outcome, visit) ?? "succeeded";
+  state.routingVisits.set(id, (state.routingVisits.get(id) ?? 0) + 1);
+  recordReviewPathVisit(state, id);
+  const sessionStep = ["challenge", "consult", "review", "session_request"].includes(type)
+    || (type === "approval" && nonEmptyString(step.reviewer) !== "human");
+  // Session fixtures are consumed only when preflight permits a provider call.
+  const outcome = replay || sessionStep ? "succeeded" : pickAt(stepFixture.outcome, priorDelivery?.dispatches ?? visit) ?? "succeeded";
 
   state.visitedSteps.push({ id, type, outcome: type === "condition" && outcome === "succeeded" ? "selected" : outcome });
   if (type === "approval") {
@@ -518,6 +619,54 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
       );
     }
   }
+  const external = type === "approval" && step.reviewer === "human"
+    ? state.workflow.steps.find(candidate => nonEmptyString(candidate.type) === "external_action" &&
+        (nonEmptyString(candidate.approval) === id || nonEmptyString(candidate.staging_consent) === id))
+    : type === "external_action" ? step : undefined;
+  if (external && Array.isArray(external.artifacts)) {
+    let total = 0;
+    try {
+      for (const entry of external.artifacts) {
+        const path = canonicalArtifactName(String(entry));
+        const value = state.artifactValues.get(path);
+        const contentType = simulatedContentType(state, path, value);
+        if (value === undefined) preflightAgentFlowTextInputPath(state.workflow, "External action evidence", path, contentType);
+        else total = checkExternalEvidence(state.workflow, path, simulatedInputText(state, path, value), total, contentType);
+      }
+    } catch {
+      state.visitedSteps.at(-1)!.outcome = "failed";
+      addUnresolved(state, id, "External action evidence does not meet input safety or size requirements.");
+      return { kind: "terminal", status: "unresolved" };
+    }
+  }
+  if (type === "external_action" && step.staging_consent !== undefined &&
+      (nonEmptyString(step.staging_consent) === nonEmptyString(step.approval) ||
+       state.approvalStatuses.get(String(step.staging_consent).trim()) !== "approved")) {
+    addUnresolved(state, id, "External action requires current, separate staging consent.");
+    return { kind: "terminal", status: "unresolved" };
+  }
+  if (type === "external_action" && state.approvalStatuses.get(String(step.approval).trim()) !== "approved") {
+    addUnresolved(state, id, "External action requires a successful human decision in this fixture.");
+    return { kind: "terminal", status: "unresolved" };
+  }
+  if (type === "external_action" && staleSimulationApprovalIds(state).length > 0) {
+    state.visitedSteps.at(-1)!.outcome = "failed";
+    state.terminalStates.push({ stepId: id, status: "failed" });
+    return { kind: "terminal", status: "failed" };
+  }
+  if ((type === "loop" || (type === "parallel" && isReviewBoundary(step))) &&
+      (step.output !== undefined || step.outputs !== undefined)) {
+    addUnresolved(state, id, "Declare outputs on the steps inside this container.");
+    return { kind: "terminal", status: "unresolved" };
+  }
+  if (type === "external_action" && typeof step.output === "string") {
+    const receipt = canonicalArtifactName(step.output);
+    if (state.artifacts.has(receipt) && (state.artifactProducers.get(receipt) !== id || (!replay && step.overwrite !== true))) {
+      state.visitedSteps.at(-1)!.outcome = "failed";
+      addUnresolved(state, id, `Receipt ${receipt} already exists. Only its producer can replace it with overwrite: true.`);
+      return { kind: "terminal", status: "unresolved" };
+    }
+  }
   const unresolvedBeforeInputs = state.unresolvedBranches.length;
   const missingStepInputs = checkInputs(step, id, state);
   if (type === "workflow"
@@ -535,6 +684,13 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
     return { kind: "terminal", status: "unresolved" };
   }
 
+  if (replay) {
+    // A completed operation only follows its success route. The original
+    // receipt and dispatch budget belong to the approving gate visit.
+    const target = staticTarget(step.then) ?? staticTarget(step.goto);
+    return target === undefined ? { kind: "done" } : controlForTarget(target, id, state);
+  }
+
   if (type === "parallel_branch" && nonEmptyString(step.session) !== undefined) {
     const budgetControl = simulationModelBudgetControl(step, id, state);
     if (budgetControl !== undefined) {
@@ -543,45 +699,49 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
     }
   }
 
-  if (outcome === "failed") {
-    state.failureAttempts.set(id, Math.max(state.failureAttempts.get(id) ?? 0, visit + 1));
-    if (type === "artifact_transform") {
-      return failureControl(step, stepFixture, id, state);
+  if (type === "handoff") {
+    if (step.output !== undefined || step.outputs !== undefined) {
+      addUnresolved(state, id, "Handoffs cannot declare outputs.");
+      return { kind: "terminal", status: "unresolved" };
     }
-    if (["challenge", "consult", "review", "session_request"].includes(type)
-        || (type === "approval" && nonEmptyString(step.reviewer) !== "human")) {
-      return simulateSessionRequestStep(step, stepFixture, id, state, true);
+    const recipient = nonEmptyString(step.to);
+    if (!recipient || !validHandoffSessions(state.workflow, step) || !Array.isArray(step.artifacts) || !step.artifacts.length) {
+      addUnresolved(state, id, "Handoff requires two declared static sessions and evidence.");
+      return { kind: "terminal", status: "unresolved" };
     }
-    if (type === "mcp_call") {
-      const contractError = simulationMcpContractError(step, id, state);
-      if (contractError !== undefined) {
-        return simulatedMcpContractFailure(step, stepFixture, id, state, contractError);
-      }
-      const collisionError = simulationMcpOutputCollisionError(step, id, state);
-      if (collisionError !== undefined) {
-        return simulatedMcpContractFailure(step, stepFixture, id, state, collisionError);
-      }
-      if (nonEmptyString(step.via) === "codex") {
-        const budgetControl = simulationModelBudgetControl(step, id, state);
-        if (budgetControl !== undefined) return budgetControl;
-      }
-      return simulatedSessionFailure(step, stepFixture, id, state, "Fixture marks the MCP call as failed.");
+    const paths = [...new Set(step.artifacts.flatMap(item => artifactName(item, state)))];
+    let failed = outcome === "failed" || missingStepInputs.length > 0 || state.handoffs.has(recipient);
+    if (!failed) {
+      try { preflightSessionEvidence(state, id, recipient, paths); }
+      catch { failed = true; }
+    }
+    if (failed) {
+      missingStepInputs.forEach(entry => state.handledMissingArtifacts.add(missingArtifactKey(entry)));
+      state.visitedSteps.at(-1)!.outcome = "failed";
+      const status = isRecord(step.on_failure) && nonEmptyString(step.on_failure.then) === "pause" ? "paused" : "failed";
+      state.terminalStates.push({ stepId: id, status });
+      return { kind: "terminal", status };
+    }
+    state.handoffs.set(recipient, new Map(paths.map(path => [path, simulatedArtifactIdentity(state, path)])));
+  }
+
+  if (outcome === "failed" && type !== "mcp_call") {
+    recordSimulationFailure(state, id);
+    if (type === "parallel" && isReviewBoundary(step)) return reviewGroupFailure(step, id, state);
+    if (type === "external_action") {
+      state.terminalStates.push({ stepId: id, status: "paused" });
+      return { kind: "terminal", status: "paused" };
     }
     return failureControl(step, stepFixture, id, state);
   }
 
-  if (type === "artifact_transform") {
-    const transformControl = simulateTransformStep(step, stepFixture, id, state);
-    if (transformControl.kind !== "done") return transformControl;
-    state.retryAttempts.delete(id);
-  } else if (["challenge", "consult", "review", "session_request"].includes(type)
-      || (type === "approval" && nonEmptyString(step.reviewer) !== "human")) {
-    const sessionControl = simulateSessionRequestStep(step, stepFixture, id, state, false);
-    if (sessionControl.kind !== "done") return sessionControl;
-    state.retryAttempts.delete(id);
-  } else if (type === "mcp_call") {
-    const mcpControl = simulateMcpCallStep(step, stepFixture, id, state);
-    if (mcpControl.kind !== "done") return mcpControl;
+  if (type === "artifact_transform" || sessionStep || type === "mcp_call") {
+    // Only success returns no control. A handled failure may explicitly
+    // fall through ("done") and must bypass the step's success target.
+    const control = sessionStep ? simulateSessionRequestStep(step, stepFixture, id, state)
+      : type === "mcp_call" ? simulateMcpCallStep(step, stepFixture, id, state, outcome === "failed")
+      : simulateTransformStep(step, stepFixture, id, state);
+    if (control !== undefined) return control;
     state.retryAttempts.delete(id);
   } else if (type === "workflow") {
     const collision = declaredOutputArtifacts(step).find((artifact) =>
@@ -612,12 +772,21 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
     }
     state.retryAttempts.delete(id);
     recordOutputs(step, stepFixture, id, state);
-  } else if (type !== "condition" && type !== "decision_record"
+  } else if (type !== "condition" && type !== "decision_record" && type !== "handoff"
       && !(type === "approval" && nonEmptyString(step.reviewer) === "human")) {
+    if (type === "external_action" && isRecord(stepFixture.outputs) &&
+        Object.values(stepFixture.outputs).some(value => !isSafeIntegrationJson(value, JSON.stringify(value)))) {
+      state.visitedSteps.at(-1)!.outcome = "failed";
+      addUnresolved(state, id, "External receipt does not meet delivery safety requirements.");
+      return { kind: "terminal", status: "unresolved" };
+    }
     state.retryAttempts.delete(id);
     recordOutputs(step, stepFixture, id, state);
   }
 
+  if (type === "external_action") {
+    state.deliveries.set(id, { approvalVisit, dispatches: (priorDelivery?.dispatches ?? 0) + 1 });
+  }
   if (type === "condition") return conditionControl(step, id, state);
   if (type === "approval") {
     if (nonEmptyString(step.reviewer) === "human") {
@@ -634,10 +803,21 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
         addUnresolved(state, id, "Approval fixture input must be one of: approve, reject, cancel.");
         return { kind: "terminal", status: "unresolved" };
       }
-      const target = outcome === "approve" ? staticTarget(step.on_approve)
+      const reason = stepFixture.reason?.trim();
+      if (outcome === "reject" && step.require_change_reason === true && !reason) {
+        addUnresolved(state, id, "Approval fixture requires a reason when requesting changes.");
+        return { kind: "terminal", status: "unresolved" };
+      }
+      const target = outcome === "approve" ? staticTarget(step.on_approve) ?? staticTarget(step.then) ?? staticTarget(step.goto)
         : outcome === "reject" ? staticTarget(step.on_reject) ?? "cancel"
           : staticTarget(step.on_cancel) ?? "cancel";
       if (outcome === "approve" || outcome === "reject") {
+        const missing = simulationApprovalDependencies(state, id).filter(path => !state.artifacts.has(path));
+        if (missing.length) {
+          for (const artifact of missing) addMissingArtifact(state, { stepId: id, artifact, kind: "input" });
+          state.visitedSteps.at(-1)!.outcome = "failed";
+          return { kind: "terminal", status: "unresolved" };
+        }
         const output = canonicalArtifactName(nonEmptyString(step.output) ?? defaultAgentFlowApprovalOutputPath(id));
         if (state.artifacts.has(output) && state.artifactProducers.get(output) !== id && step.overwrite !== true) {
           const visitRecord = state.visitedSteps.at(-1);
@@ -648,7 +828,7 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
         state.approvalStatuses.delete(id);
         markArtifactProduced(state, output, id, {
           status: outcome === "approve" ? "approved" : "rejected",
-          decision: outcome
+          decision: reason ? redactAgentFlowSensitiveText(reason) : outcome
         }, true);
         if (outcome === "approve") state.approvalStatuses.set(id, "approved");
         else state.approvalStatuses.delete(id);
@@ -705,8 +885,10 @@ function runStep(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop
       created_at: "1970-01-01T00:00:00.000Z"
     }, true);
   }
-  if (type === "loop") return loopControl(step, stepFixture, id, state);
-  if (type === "parallel") return parallelControl(step, state, insideLoop);
+  if (type === "loop" || type === "parallel") {
+    const control = yield* (type === "loop" ? loopControl(step, stepFixture, id, state) : parallelControl(step, state, insideLoop));
+    if (control.kind !== "done") return control;
+  }
   if (type === "result") {
     const resultStatus = nonEmptyString(step.status) ?? "completed";
     state.terminalStates.push({ stepId: id, status: resultStatus });
@@ -743,6 +925,11 @@ function simulateReviewDisagreement(
     : policy.arbiter!;
   const maxRounds = policy.strategy === "owner_decides" ? 1 : policy.maxRounds!;
   const episode = (state.disagreementEpisodes.get(stepId) ?? 0) + 1;
+  if (episode > disagreementEpisodeLimit(state.maxRecoveryCycles)) {
+    const status = simulationRecoveryLimitStatus(state);
+    state.terminalStates.push({ stepId, status });
+    return { kind: "terminal", status };
+  }
   state.disagreementEpisodes.set(stepId, episode);
   let round = state.disagreementRounds.get(stepId) ?? 0;
   while (round < maxRounds) {
@@ -756,7 +943,7 @@ function simulateReviewDisagreement(
     });
     try {
       preflightSimulationSessionAdapterIdentity(state, disagreementStepId, resolver);
-      preflightSimulationDisagreementInputs(step, disagreementStepId, state);
+      preflightSimulationDisagreementInputs(step, disagreementStepId, state, resolver);
     } catch {
       state.visitedSteps.at(-1)!.outcome = "failed";
       continue;
@@ -773,6 +960,7 @@ function simulateReviewDisagreement(
       state.visitedSteps.at(-1)!.outcome = "failed";
       continue;
     }
+    state.handoffs.delete(resolver);
     const rationale = decision === "unresolved"
       ? `${resolver} left round ${round} unresolved.`
       : `${resolver} resolved round ${round}.`;
@@ -814,7 +1002,8 @@ function simulateReviewDisagreement(
 function preflightSimulationDisagreementInputs(
   step: AgentFlowWorkflowStep,
   disagreementStepId: string,
-  state: SimulationState
+  state: SimulationState,
+  resolver: string
 ): void {
   const inputs = new Set<string>();
   const artifacts = Array.isArray(step.artifacts) ? step.artifacts : [];
@@ -823,20 +1012,26 @@ function preflightSimulationDisagreementInputs(
     const name = nonEmptyString(value);
     if (name !== undefined) inputs.add(canonicalArtifactName(name));
   }
+  preflightSessionEvidence(state, disagreementStepId, resolver, [...inputs]);
+}
+
+function preflightSessionEvidence(state: SimulationState, stepId: string, session: string, evidence: string[]) {
   let totalSourceInputBytes = 0;
   let totalProviderInputBytes = 0;
-  for (const artifact of inputs) {
-    const sizes = preflightSimulationSessionInput(state, disagreementStepId, artifact);
+  addHandoffInputs(state, session, evidence);
+  if (evidence.length > MAX_AGENT_FLOW_SESSION_INPUTS) throw new Error("Too many session inputs.");
+  for (const artifact of evidence) {
+    const sizes = preflightSimulationSessionInput(state, stepId, artifact);
     totalSourceInputBytes += sizes.sourceBytes;
     if (totalSourceInputBytes > MAX_AGENT_FLOW_SESSION_TOTAL_INPUT_BYTES) {
       throw new Error(
-        `Session request ${disagreementStepId} inputs exceed the ${MAX_AGENT_FLOW_SESSION_TOTAL_INPUT_BYTES}-byte aggregate limit.`
+        `Session request ${stepId} inputs exceed the ${MAX_AGENT_FLOW_SESSION_TOTAL_INPUT_BYTES}-byte aggregate limit.`
       );
     }
     totalProviderInputBytes += sizes.securedBytes;
     if (totalProviderInputBytes > MAX_AGENT_FLOW_SESSION_TOTAL_INPUT_BYTES) {
       throw new Error(
-        `Session request ${disagreementStepId} provider inputs exceed the ${MAX_AGENT_FLOW_SESSION_TOTAL_INPUT_BYTES}-byte aggregate limit after sensitive-data handling.`
+        `Session request ${stepId} provider inputs exceed the ${MAX_AGENT_FLOW_SESSION_TOTAL_INPUT_BYTES}-byte aggregate limit after sensitive-data handling.`
       );
     }
   }
@@ -860,7 +1055,7 @@ function simulateUserDisagreement(
       stepId,
       outcome === "approve" ? "approved" : "changes_requested",
       state,
-      `User selected ${outcome}.`
+      userDisagreementSummary(stepId, outcome, fixture.reason)
     )) return { kind: "terminal", status: "unresolved" };
     state.disagreementRounds.set(stepId, 0);
     return controlAfterResolvedDisagreement(step, stepId, state);
@@ -892,8 +1087,7 @@ function publishSimulationReviewDecision(
 ): boolean {
   const collision = declaredOutputArtifacts(step).find((output) =>
     state.artifacts.has(output)
-    && state.artifactProducers.get(output) !== stepId
-    && step.overwrite !== true
+    && !canReplaceReviewOutput(step, output, state.artifactProducers.get(output))
   );
   if (collision !== undefined) {
     const visit = state.visitedSteps.at(-1);
@@ -906,6 +1100,8 @@ function publishSimulationReviewDecision(
     return false;
   }
   state.visits.set(stepId, (state.visits.get(stepId) ?? 0) + 1);
+  state.routingVisits.set(stepId, (state.routingVisits.get(stepId) ?? 0) + 1);
+  recordReviewPathVisit(state, stepId);
   for (const output of declaredOutputArtifacts(step)) {
     markArtifactProduced(state, output, stepId, {
       status: decision,
@@ -916,12 +1112,26 @@ function publishSimulationReviewDecision(
   return true;
 }
 
+function simulationAttemptLimit(id: string, state: SimulationState): SequenceControl | undefined {
+  const limit = state.stepAttemptLimits.get(id);
+  const attempts = state.deliveries.get(id)?.dispatches ?? state.visits.get(id) ?? 0;
+  if (limit === undefined || attempts + 1 <= limit) return undefined;
+  const status = simulationRecoveryLimitStatus(state);
+  state.terminalStates.push({ stepId: id, status });
+  return { kind: "terminal", status };
+}
+
 function simulationRecoveryGuard(
   step: AgentFlowWorkflowStep,
   stepId: string,
   state: SimulationState
 ): SequenceControl | undefined {
   if (state.workflowStyle !== "recovery_pipeline") return undefined;
+  if (state.elapsedMs >= (recoveryDuration(state.workflow)?.milliseconds ?? Infinity)) {
+    const status = simulationRecoveryLimitStatus(state);
+    state.terminalStates.push({ stepId, status });
+    return { kind: "terminal", status };
+  }
   const expressions = [state.workflow.short_circuit_if, step.short_circuit_if]
     .flatMap((value) => Array.isArray(value) ? value : [])
     .filter((value): value is string => typeof value === "string");
@@ -1065,17 +1275,13 @@ function declaredOutputArtifacts(step: AgentFlowWorkflowStep): string[] {
   return declared;
 }
 
-function staticTarget(value: AgentFlowYamlValue | undefined): string | undefined {
-  const target = nonEmptyString(value);
-  return target === undefined || target.includes("{{") || target.includes("}}") ? undefined : target;
-}
-
 function simulateMcpCallStep(
   step: AgentFlowWorkflowStep,
   fixture: AgentFlowSimulationStepFixture,
   stepId: string,
-  state: SimulationState
-): SequenceControl {
+  state: SimulationState,
+  failed: boolean
+): SequenceControl | undefined {
   const contractError = simulationMcpContractError(step, stepId, state);
   if (contractError !== undefined) {
     return simulatedMcpContractFailure(
@@ -1090,7 +1296,13 @@ function simulateMcpCallStep(
   if (collisionError !== undefined) {
     return simulatedMcpContractFailure(step, fixture, stepId, state, collisionError);
   }
-  if (nonEmptyString(step.via) === "codex") {
+  const session = nonEmptyString(step.via) === "codex" ? nonEmptyString(step.session) : undefined;
+  if (session !== undefined) {
+    try {
+      preflightSessionEvidence(state, stepId, session, []);
+    } catch (error) {
+      return simulatedMcpContractFailure(step, fixture, stepId, state, error instanceof Error ? error.message : String(error));
+    }
     const budgetControl = simulationModelBudgetControl(step, stepId, state);
     if (budgetControl !== undefined) {
       const visit = state.visitedSteps.at(-1);
@@ -1098,6 +1310,7 @@ function simulateMcpCallStep(
       return budgetControl;
     }
   }
+  if (failed) return simulatedSessionFailure(step, fixture, stepId, state, "Fixture marks the MCP call as failed.");
   const declaredOutputs = new Set(
     (Array.isArray(step.outputs) ? step.outputs : [])
       .flatMap((output) => nonEmptyString(output) ?? [])
@@ -1119,7 +1332,8 @@ function simulateMcpCallStep(
     );
   }
   recordOutputs(step, fixture, stepId, state);
-  return { kind: "done" };
+  if (session) state.handoffs.delete(session);
+  return undefined;
 }
 
 function simulationMcpOutputCollisionError(
@@ -1194,13 +1408,23 @@ function simulatedMcpContractFailure(
   return control;
 }
 
+function addHandoffInputs(state: SimulationState, sessionId: string, inputs: string[]): void {
+  const handoff = state.handoffs.get(sessionId);
+  if (!handoff) return;
+  for (const [path, identity] of handoff) {
+    if (!state.artifacts.has(path) || simulatedArtifactIdentity(state, path) !== identity)
+      throw new Error(`Handoff evidence changed: ${path}.`);
+    if (!inputs.includes(path)) inputs.push(path);
+  }
+  if (inputs.length > MAX_AGENT_FLOW_SESSION_INPUTS) throw new Error("Too many handoff inputs.");
+}
+
 function simulateSessionRequestStep(
   step: AgentFlowWorkflowStep,
   fixture: AgentFlowSimulationStepFixture,
   stepId: string,
-  state: SimulationState,
-  providerOutcomeFailed: boolean
-): SequenceControl {
+  state: SimulationState
+): SequenceControl | undefined {
   const isReview = step.type === "review";
   const isApproval = step.type === "approval";
   const isExchange = step.type === "consult" || step.type === "challenge";
@@ -1285,6 +1509,11 @@ function simulateSessionRequestStep(
     resolvedInputs.push(normalized);
     if (agentFlowInputKeyLooksSensitive(reference[1]!)) sensitiveInputPaths.add(normalized);
   }
+  try {
+    if (sessionId) addHandoffInputs(state, sessionId, resolvedInputs);
+  } catch (error) {
+    return simulatedSessionFailure(step, fixture, stepId, state, error instanceof Error ? error.message : String(error));
+  }
   const missingInputs = resolvedInputs.filter((artifact) => !state.artifacts.has(artifact));
   if (missingInputs.length > 0) {
     for (const artifact of missingInputs) {
@@ -1353,6 +1582,9 @@ function simulateSessionRequestStep(
     const name = nonEmptyString(output);
     if (name === undefined) continue;
     const artifact = canonicalArtifactName(name);
+    if (isApproval && resolvedInputs.includes(artifact)) {
+      return simulatedSessionFailure(step, fixture, stepId, state, `Approval must not overwrite evidence artifact ${artifact}.`);
+    }
     if (state.artifacts.has(artifact) && state.artifactProducers.get(artifact) !== stepId && step.overwrite !== true) {
       return simulatedSessionFailure(
         step,
@@ -1373,7 +1605,9 @@ function simulateSessionRequestStep(
     state.visitedSteps.at(-1)!.outcome = "failed";
     return budgetControl;
   }
-  if (providerOutcomeFailed) {
+  const invocation = state.providerInvocations.get(stepId) ?? 0;
+  state.providerInvocations.set(stepId, invocation + 1);
+  if (pickAt(fixture.outcome, invocation) === "failed") {
     return simulatedSessionFailure(
       step,
       fixture,
@@ -1449,13 +1683,18 @@ function simulateSessionRequestStep(
       return simulatedSessionFailure(step, fixture, stepId, state, error instanceof Error ? error.message : String(error));
     }
   }
+  if (sessionId) state.handoffs.delete(sessionId);
   if (isApproval) state.approvalStatuses.delete(stepId);
   recordOutputs(step, fixture, stepId, state);
   if (isApproval) {
-    if (approvalApproved) state.approvalStatuses.set(stepId, "approved");
-    else state.approvalStatuses.delete(stepId);
+    if (approvalApproved) {
+      state.approvalStatuses.set(stepId, "approved");
+      state.approvalEvidence.set(stepId, resolvedInputs);
+    } else {
+      state.approvalEvidence.delete(stepId);
+    }
   }
-  return { kind: "done" };
+  return undefined;
 }
 
 function preflightSimulationGeneratedSessionPrompt(
@@ -1493,6 +1732,7 @@ function preflightSimulationGeneratedSessionPrompt(
   if (!["approval", "review", "consult", "challenge"].includes(type ?? "")) return;
   const secureGeneratedField = (value: string, field: string): string =>
     secureAgentFlowTextInput(state.workflow, `${type} ${stepId} ${field}`, value).value;
+  const reviewer = state.workflow.sessions?.[nonEmptyString(step.reviewer) ?? ""];
   const createGeneratedPrompt = (transformField: (value: string, field: string) => string) => type === "approval"
     ? createAgentFlowApprovalPrompt(
       stepId,
@@ -1507,7 +1747,8 @@ function preflightSimulationGeneratedSessionPrompt(
         requiredSimulationPromptField(step.reviewer, `Review ${stepId} reviewer`),
         transformField(requiredSimulationPromptField(step.subject, `Review ${stepId} subject`), "subject"),
         inputs,
-        outputs
+        outputs,
+        reviewFocus(isRecord(reviewer) ? reviewer.role : undefined, step.focus, transformField)
       )
       : type === "consult"
         ? createAgentFlowConsultPrompt(
@@ -1572,9 +1813,7 @@ function preflightSimulationSessionInput(
     );
     return { sourceBytes: 0, securedBytes: secured.value.byteLength };
   }
-  const source = typeof value === "string"
-    ? Buffer.from(value, "utf8")
-    : Buffer.from(`${JSON.stringify(value)}\n`, "utf8");
+  const source = Buffer.from(simulatedInputText(state, artifact, value), "utf8");
   if (enforceSizeLimits && source.byteLength > MAX_AGENT_FLOW_SESSION_INPUT_BYTES) {
     throw new Error(
       `Session request ${stepId} input ${artifact} exceeds the ${MAX_AGENT_FLOW_SESSION_INPUT_BYTES}-byte input limit.`
@@ -1675,29 +1914,29 @@ function gateControl(
     return { kind: "terminal", status: "unresolved" };
   }
 
-  const field = choice === "approve"
-    ? "on_approve"
-    : choice === "cancel" || choice === "cancelled"
-      ? "on_cancel"
-      : choice === "reject"
-        ? "on_reject"
-        : undefined;
-  const target = field === undefined ? undefined : nonEmptyString(step[field]);
-  if (target !== undefined) return controlForTarget(target, id, state);
-  if (choice === "reject") return controlForTarget("cancel", id, state);
-  if (["pause", "cancel", "cancelled", "fail", "failed", "complete", "completed"].includes(choice)) {
-    return controlForTarget(choice, id, state);
+  if (choice === "pause" || choice === "paused") {
+    state.terminalStates.push({ stepId: id, status: "paused" });
+    return { kind: "terminal", status: "paused" };
   }
-  return { kind: "done" };
+  const target = manualGateOutcomeTarget(step, choice) ?? staticTarget(step.then) ?? staticTarget(step.goto);
+  return target === undefined ? { kind: "done" } : controlForTarget(target, id, state);
 }
 
-function loopControl(
+function* loopControl(
   step: AgentFlowWorkflowStep,
   stepFixture: AgentFlowSimulationStepFixture,
   id: string,
   state: SimulationState
-): SequenceControl {
-  const iterations = stepFixture.iterations;
+): SimulationWorker {
+  const [invalid] = invalidLoopBounds(step);
+  if (invalid) {
+    addUnresolved(state, id, `Invalid loop ${invalid}.`);
+    return { kind: "terminal", status: "unresolved" };
+  }
+  // Only a condition or an earlier duration timeout can shorten a counted loop.
+  const counted = step.until === undefined && typeof step.max_iterations === "number"
+    && stepFixture.loop_termination !== "max_duration";
+  const iterations = counted ? Math.max(Number(step.max_iterations), stepFixture.iterations ?? 0) : stepFixture.iterations;
   if (iterations === undefined) {
     addUnresolved(state, id, "Fixture does not declare a loop iteration count.");
     return { kind: "terminal", status: "unresolved" };
@@ -1709,7 +1948,11 @@ function loopControl(
     return { kind: "terminal", status: "unresolved" };
   }
 
-  const termination = stepFixture.loop_termination ?? "condition_met";
+  const termination = counted ? "condition_met" : stepFixture.loop_termination ?? "condition_met";
+  if (termination === "condition_met" && iterations < 1) {
+    addUnresolved(state, id, "Loop conditions are evaluated after the first iteration.");
+    return { kind: "terminal", status: "unresolved" };
+  }
   if (termination === "max_iterations" && typeof step.max_iterations !== "number") {
     addUnresolved(state, id, "Fixture selects max_iterations termination for a loop without max_iterations.");
     return { kind: "terminal", status: "unresolved" };
@@ -1725,23 +1968,114 @@ function loopControl(
   }
 
   const body = Array.isArray(step.body) ? step.body.filter(isRecord) as AgentFlowWorkflowStep[] : [];
+  if (body.length === 0) {
+    addUnresolved(state, id, "Loop simulation requires a non-empty body.");
+    return { kind: "terminal", status: "unresolved" };
+  }
+  const bodyLocations = collectSimulationStepLocations(body);
+  const interval = Number(step.every_seconds ?? 0) * 1000;
+  const duration = Math.min(Number(step.max_duration_seconds ?? Infinity) * 1000,
+    Number(step.max_duration_minutes ?? Infinity) * 60_000);
+  const enclosingDeadline = state.loopDeadlineMs;
+  const enclosingOwner = state.loopDeadlineOwner;
+  const localDeadline = state.elapsedMs + duration;
+  const deadline = Math.min(enclosingDeadline, localDeadline);
+  const owner = enclosingDeadline < localDeadline ? enclosingOwner ?? id : id;
+  const recoveryDeadline = state.workflowStyle === "recovery_pipeline"
+    ? recoveryDuration(state.workflow)?.milliseconds ?? Infinity : Infinity;
   for (let iteration = 0; iteration < iterations; iteration += 1) {
+    // Every enclosing loop shares the same minimum elapsed time. Only
+    // mandatory waits advance this clock, never guessed execution times.
+    if (iteration > 0 && interval > 0) {
+      const at = Math.min(state.elapsedMs + interval, deadline, recoveryDeadline);
+      if (yield { at, deadline: at === deadline || at === recoveryDeadline }) return { kind: "interrupted" };
+      state.elapsedMs = at;
+    }
+    if (state.elapsedMs >= deadline) {
+      state.terminalStates.push({ stepId: owner, status: "max_duration" });
+      return { kind: "terminal", status: "timed_out" };
+    }
+    // Iterations start fresh routing paths, but still consume attempts and fixtures.
+    for (const bodyId of bodyLocations.keys()) state.routingVisits.delete(bodyId);
     if (iteration > 0) {
       const guardControl = simulationRecoveryGuard(step, id, state);
       if (guardControl !== undefined) return guardControl;
     }
-    const control = runSequence(body, state, true);
+    state.loopDeadlineMs = deadline;
+    state.loopDeadlineOwner = owner;
+    let control = yield* runSequence(body, state, true);
+    // Resolve jumps inside this active frame before returning to an outer
+    // sequence. A skipped nested header never starts its own timer or loop.
+    while (control.kind === "target") {
+      const target = bodyLocations.get(control.target);
+      if (!target) break;
+      control = yield* runSequence(target.steps, state, true, target.index);
+    }
+    state.loopDeadlineMs = enclosingDeadline;
+    state.loopDeadlineOwner = enclosingOwner;
     if (control.kind === "break_loop") continue;
     if (control.kind !== "done") return control;
   }
+  if (termination === "condition_met" && step.until === undefined && step.max_iterations === undefined) {
+    addUnresolved(state, id, "A duration-only loop needs a body exit or max_duration termination.");
+    return { kind: "terminal", status: "unresolved" };
+  }
+  if (termination === "max_duration") {
+    // An explicit timeout accounts for elapsed work not represented by
+    // mandatory waits. The first applicable deadline stops this worker.
+    const at = Math.min(deadline, recoveryDeadline);
+    if (yield { at, deadline: true }) return { kind: "interrupted" };
+    state.elapsedMs = at;
+    if (recoveryDeadline < deadline) return simulationRecoveryGuard(step, id, state)!;
+  }
   if (termination !== "condition_met") {
-    state.terminalStates.push({ stepId: id, status: termination });
+    state.terminalStates.push({ stepId: termination === "max_duration" ? owner : id, status: termination });
     return { kind: "terminal", status: "timed_out" };
   }
   return { kind: "done" };
 }
 
-function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop: boolean): SequenceControl {
+function reviewGroupFailure(step: AgentFlowWorkflowStep, stepId: string, state: SimulationState): SequenceControl {
+  const status = isRecord(step.on_failure) && nonEmptyString(step.on_failure.then) === "pause" ? "paused" : "failed";
+  state.terminalStates.push({ stepId, status });
+  return { kind: "terminal", status };
+}
+
+function* parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, insideLoop: boolean): SimulationWorker {
+  const reviews = isReviewBoundary(step);
+  if (reviews) {
+    // The executor reads a bounded, shared snapshot before starting any
+    // reviewer. Per-session policy checks still happen inside each worker.
+    const groupId = nonEmptyString(step.id)!;
+    const members = reviewMembers(step);
+    const paths = members[0]!.artifacts;
+    for (const entry of Array.isArray(paths) ? paths : []) {
+      if (typeof entry !== "string") continue;
+      const path = canonicalArtifactName(entry);
+      const value = state.artifactValues.get(path);
+      if (!state.artifacts.has(path)) {
+        const missing = { stepId: groupId, kind: "input" as const, artifact: path };
+        addMissingArtifact(state, missing);
+        state.handledMissingArtifacts.add(missingArtifactKey(missing));
+      } else if (value === undefined || Buffer.byteLength(simulatedInputText(state, path, value)) <= MAX_AGENT_FLOW_SESSION_INPUT_BYTES) {
+        continue;
+      }
+      state.visitedSteps.at(-1)!.outcome = "failed";
+      return reviewGroupFailure(step, groupId, state);
+    }
+    for (const member of members) {
+      const pending = state.handoffs.get(nonEmptyString(member.reviewer) ?? "");
+      const evidence = Array.isArray(member.artifacts) ? member.artifacts : [];
+      if (pending && [...pending].some(([path, identity]) => !evidence.includes(path) || !state.artifacts.has(path)
+          || simulatedArtifactIdentity(state, path) !== identity)) {
+        state.visitedSteps.at(-1)!.outcome = "failed";
+        return reviewGroupFailure(step, nonEmptyString(step.id)!, state);
+      }
+    }
+  }
+  const initialHandoffs = new Map(state.handoffs);
+  const mergedHandoffs = new Map(initialHandoffs);
+  const changedHandoffs = new Set<string>();
   const initialArtifacts = new Set(state.artifacts);
   const mergedArtifacts = new Set(initialArtifacts);
   const initialArtifactValues = new Map(state.artifactValues);
@@ -1750,6 +2084,9 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
   const mergedProducedArtifacts = new Map(initialProducedArtifacts);
   const initialArtifactProducers = new Map(state.artifactProducers);
   const mergedArtifactProducers = new Map(initialArtifactProducers);
+  const groupVisit = state.visitedSteps.at(-1)!;
+  const initialApprovalEvidence = new Map(state.approvalEvidence);
+  const mergedApprovalEvidence = new Map(initialApprovalEvidence);
   const initialApprovalStatuses = new Map(state.approvalStatuses);
   const initialApprovalInvalidations = new Map(state.approvalInvalidations);
   const mergedApprovalInvalidations = new Map(initialApprovalInvalidations);
@@ -1757,112 +2094,218 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
   const parallelArtifactValues = new Map<string, AgentFlowYamlValue | undefined>();
   const conflictedArtifacts = new Set<string>();
   const parallelId = nonEmptyString(step.id) ?? "(unnamed)";
+  function rollbackBranches() {
+    state.artifacts = initialArtifacts;
+    state.artifactValues = initialArtifactValues;
+    state.producedArtifacts = initialProducedArtifacts;
+    state.artifactProducers = initialArtifactProducers;
+    state.approvalEvidence = initialApprovalEvidence;
+    state.approvalStatuses = initialApprovalStatuses;
+    state.approvalInvalidations = initialApprovalInvalidations;
+    state.handoffs = initialHandoffs;
+    groupVisit.outcome = "failed";
+  }
   let finalControl: SequenceControl = { kind: "done" };
-
-  for (const entries of [step.branches, step.body, step.steps]) {
-    if (!Array.isArray(entries)) continue;
-    for (const entry of entries) {
-      if (!isRecord(entry)) continue;
-      state.artifacts = new Set(initialArtifacts);
-      state.artifactValues = new Map(initialArtifactValues);
-      state.producedArtifacts = new Map(initialProducedArtifacts);
-      state.artifactProducers = new Map(initialArtifactProducers);
-      state.approvalStatuses = new Map(initialApprovalStatuses);
-      state.approvalInvalidations = new Map(initialApprovalInvalidations);
-      const branchId = nonEmptyString(entry.id) ?? "(unnamed)";
+  function* runBranch(entry: AgentFlowWorkflowStep, branchId: string, state: SimulationState): SimulationWorker {
+    const type = nonEmptyString(entry.type) ?? "parallel_branch";
+    // Typed containers execute their own children, including their budgets.
+    const container = type === "loop" || type === "parallel";
+    const nestedLists = container ? [] : [entry.body, entry.steps].filter(Array.isArray) as AgentFlowYamlValue[][];
+    const branch = container ? entry : { ...entry, body: undefined, steps: undefined, type };
+    const branchControl = yield* runStep(branch, state, insideLoop);
+    let resolvedBranchControl = branchControl;
+    while (resolvedBranchControl.kind === "target" && resolvedBranchControl.target === branchId) {
+      resolvedBranchControl = checkTargetBudget(resolvedBranchControl, state);
+      if (resolvedBranchControl.kind !== "target") break;
       if (!takeTransition(state, branchId)) {
-        finalControl = { kind: "terminal", status: "unresolved" };
+        resolvedBranchControl = { kind: "terminal", status: "unresolved" };
         break;
       }
-      const nestedLists = [entry.body, entry.steps].filter(Array.isArray) as AgentFlowYamlValue[][];
-      const branchControl = runStep(
-        { ...entry, body: undefined, steps: undefined, type: nonEmptyString(entry.type) ?? "parallel_branch" },
-        state,
-        insideLoop
-      );
-      let resolvedBranchControl = branchControl;
-      while (resolvedBranchControl.kind === "target" && resolvedBranchControl.target === branchId) {
-        resolvedBranchControl = checkTargetBudget(resolvedBranchControl, state);
-        if (resolvedBranchControl.kind !== "target") break;
-        if (!takeTransition(state, branchId)) {
-          resolvedBranchControl = { kind: "terminal", status: "unresolved" };
-          break;
-        }
-        resolvedBranchControl = runStep(
-          { ...entry, body: undefined, steps: undefined, type: nonEmptyString(entry.type) ?? "parallel_branch" },
-          state,
-          insideLoop
+      resolvedBranchControl = yield* runStep(branch, state, insideLoop);
+    }
+    let control = resolvedBranchControl;
+    for (const nested of control.kind === "done" ? nestedLists : []) {
+      control = yield* runSequence(nested.filter(isRecord) as AgentFlowWorkflowStep[], state, insideLoop);
+      if (control.kind !== "done") break;
+    }
+    return control;
+  }
+
+  // Workers share budgets and trace records. Each sees its own copy of
+  // the evidence at entry until the group joins.
+  const entries = [step.branches, step.body, step.steps].flatMap(list =>
+    Array.isArray(list) ? list.filter(isRecord) as AgentFlowWorkflowStep[] : []);
+  const concurrency = Math.max(1, Number(step.max_concurrency ?? 2));
+  const waiting: Array<{ id: string; state: SimulationState; worker: SimulationWorker; wake: SimulationWake }> = [];
+  const group = state;
+  let next = 0;
+  let stopped = false;
+  let interrupted = false;
+  let reviewerFailed = false;
+  let reviewBlocker: SequenceControl | undefined;
+  while (waiting.length || next < entries.length) {
+    // Process deadline expirations before ordinary wakes at the same time.
+    const earliest = waiting.reduce((best, item, index) => {
+      const previous = waiting[best]?.wake;
+      return !previous || item.wake.at < previous.at ||
+        (item.wake.at === previous.at && item.wake.deadline && !previous.deadline) ? index : best;
+    }, -1);
+    const wake = waiting[earliest]?.wake;
+    const canStart = !interrupted && (!stopped || next < concurrency) &&
+      next < entries.length && waiting.length < concurrency && group.elapsedMs < group.loopDeadlineMs;
+    let state: SimulationState;
+    let branchId: string;
+    let worker: SimulationWorker;
+    let abort = false;
+    if (canStart && (!wake || wake.at > group.elapsedMs)) {
+      const entry = entries[next++]!;
+      branchId = nonEmptyString(entry.id) ?? "(unnamed)";
+      if (!takeTransition(group, branchId)) {
+        rollbackBranches();
+        return { kind: "terminal", status: "unresolved" };
+      }
+      state = {
+        ...group,
+        handoffs: new Map(initialHandoffs),
+        artifacts: new Set(initialArtifacts),
+        artifactValues: new Map(initialArtifactValues),
+        producedArtifacts: new Map(initialProducedArtifacts),
+        artifactProducers: new Map(initialArtifactProducers),
+        approvalEvidence: new Map(initialApprovalEvidence),
+        approvalStatuses: new Map(initialApprovalStatuses),
+        approvalInvalidations: new Map(initialApprovalInvalidations)
+      };
+      worker = runBranch(entry, branchId, state);
+    } else {
+      if (!wake) break;
+      if (!stopped && !interrupted && wake.at > group.elapsedMs) {
+        interrupted = yield wake;
+        if (!interrupted) group.elapsedMs = wake.at;
+      }
+      abort = stopped || interrupted;
+      ({ id: branchId, state, worker } = waiting.splice(earliest, 1)[0]!);
+    }
+
+    const priorTerminals = state.terminalStates.length;
+    const priorFailure = state.failureAttempts.get(branchId);
+    const progress = worker.next(abort);
+    if (!progress.done) {
+      waiting.push({ id: branchId, state, worker, wake: progress.value });
+      continue;
+    }
+    const control = progress.value;
+    if ((reviews || step.strategy === "fail_fast") && control.kind === "terminal" && control.status !== "completed") {
+      stopped = true;
+    }
+    if (reviews && control.kind === "terminal" && control.status !== "completed") {
+      // All active workers start before any provider result settles.
+      // A start-time limit takes precedence over a failed response.
+      if (control.status === "paused" && state.failureAttempts.get(branchId) !== priorFailure) {
+        reviewerFailed = true;
+        // Concurrent guards cannot see this provider failure yet.
+        if (priorFailure === undefined) state.failureAttempts.delete(branchId);
+        else state.failureAttempts.set(branchId, priorFailure);
+        state.terminalStates.length = priorTerminals;
+      } else if (reviewBlocker) {
+        state.terminalStates.length = priorTerminals;
+      } else {
+        reviewBlocker = control;
+      }
+      continue;
+    }
+    if (reviewerFailed || reviewBlocker) continue;
+    // Branches see only transfers pending at entry. Merge their changes
+    // at the join so a sibling cannot consume a newly produced handoff.
+    for (const recipient of new Set([...initialHandoffs.keys(), ...state.handoffs.keys()])) {
+      const pending = state.handoffs.get(recipient);
+      if (pending === initialHandoffs.get(recipient)) continue;
+      if (changedHandoffs.has(recipient)) {
+        addUnresolved(state, parallelId, `Parallel branches conflict on the handoff for ${recipient}.`);
+        rollbackBranches();
+        return { kind: "terminal", status: "unresolved" };
+      }
+      changedHandoffs.add(recipient);
+      if (pending) mergedHandoffs.set(recipient, pending);
+      else mergedHandoffs.delete(recipient);
+    }
+    for (const artifact of state.artifacts) mergedArtifacts.add(artifact);
+    for (const [artifact, producedCount] of state.producedArtifacts) {
+      const initialCount = initialProducedArtifacts.get(artifact) ?? 0;
+      if (producedCount <= initialCount) continue;
+      mergedProducedArtifacts.set(artifact, Math.max(mergedProducedArtifacts.get(artifact) ?? 0, producedCount));
+      const producer = state.artifactProducers.get(artifact);
+      if (producer !== undefined) mergedArtifactProducers.set(artifact, producer);
+      if (conflictedArtifacts.has(artifact)) continue;
+      const hasValue = state.artifactValues.has(artifact);
+      const value = state.artifactValues.get(artifact);
+      const previous = parallelArtifactValues.get(artifact);
+      const valuesConflict = parallelArtifactValues.has(artifact)
+        && (!hasValue || previous === undefined || !isDeepEqualArtifactValue(previous, value!));
+      if (valuesConflict) {
+        addUnresolved(state, parallelId, `Parallel branches produced conflicting values for artifact ${artifact}; fixture simulation cannot apply the declared conflict policy.`);
+        mergedArtifactValues.delete(artifact);
+        mergedArtifactProducers.delete(artifact);
+        conflictedArtifacts.add(artifact);
+        finalControl = { kind: "terminal", status: "unresolved" };
+        continue;
+      }
+      parallelArtifactValues.set(artifact, value);
+      if (hasValue) mergedArtifactValues.set(artifact, value!);
+      else mergedArtifactValues.delete(artifact);
+    }
+    const approvalIds = new Set([
+      ...initialApprovalStatuses.keys(),
+      ...state.approvalStatuses.keys(),
+      ...state.approvalInvalidations.keys()
+    ]);
+    for (const approvalId of approvalIds) {
+      const output = simulationApprovalOutputPath(state, approvalId);
+      const outputProduced = (state.producedArtifacts.get(output) ?? 0)
+        > (initialProducedArtifacts.get(output) ?? 0);
+      const initialInvalidations = initialApprovalInvalidations.get(approvalId) ?? 0;
+      const branchInvalidations = state.approvalInvalidations.get(approvalId) ?? 0;
+      const invalidated = branchInvalidations > initialInvalidations;
+      if (invalidated) {
+        mergedApprovalInvalidations.set(
+          approvalId,
+          (mergedApprovalInvalidations.get(approvalId) ?? initialInvalidations)
+            + branchInvalidations - initialInvalidations
         );
       }
-      let control = resolvedBranchControl;
-      for (const nested of control.kind === "done" ? nestedLists : []) {
-        control = runSequence(nested.filter(isRecord) as AgentFlowWorkflowStep[], state, insideLoop);
-        if (control.kind !== "done") break;
+      const approvalStatus = state.approvalStatuses.get(approvalId);
+      if (!outputProduced && !invalidated && approvalStatus === initialApprovalStatuses.get(approvalId)) continue;
+      const branchStatus = invalidated && !(outputProduced && approvalStatus === "approved")
+        ? "stale"
+        : approvalStatus;
+      if (branchStatus === "stale" || mergedApprovalChanges.get(approvalId) !== "stale") {
+        mergedApprovalChanges.set(approvalId, branchStatus);
+        const evidence = state.approvalEvidence.get(approvalId);
+        if (evidence) mergedApprovalEvidence.set(approvalId, evidence);
+        else mergedApprovalEvidence.delete(approvalId);
       }
-      for (const artifact of state.artifacts) mergedArtifacts.add(artifact);
-      for (const [artifact, producedCount] of state.producedArtifacts) {
-        const initialCount = initialProducedArtifacts.get(artifact) ?? 0;
-        if (producedCount <= initialCount) continue;
-        mergedProducedArtifacts.set(artifact, Math.max(mergedProducedArtifacts.get(artifact) ?? 0, producedCount));
-        const producer = state.artifactProducers.get(artifact);
-        if (producer !== undefined) mergedArtifactProducers.set(artifact, producer);
-        if (conflictedArtifacts.has(artifact)) continue;
-        const hasValue = state.artifactValues.has(artifact);
-        const value = state.artifactValues.get(artifact);
-        const previous = parallelArtifactValues.get(artifact);
-        const valuesConflict = parallelArtifactValues.has(artifact)
-          && (!hasValue || previous === undefined || !isDeepEqualArtifactValue(previous, value!));
-        if (valuesConflict) {
-          addUnresolved(state, parallelId, `Parallel branches produced conflicting values for artifact ${artifact}; fixture simulation cannot apply the declared conflict policy.`);
-          mergedArtifactValues.delete(artifact);
-          mergedArtifactProducers.delete(artifact);
-          conflictedArtifacts.add(artifact);
-          finalControl = { kind: "terminal", status: "unresolved" };
-          continue;
-        }
-        parallelArtifactValues.set(artifact, value);
-        if (hasValue) mergedArtifactValues.set(artifact, value!);
-        else mergedArtifactValues.delete(artifact);
-      }
-      const approvalIds = new Set([
-        ...initialApprovalStatuses.keys(),
-        ...state.approvalStatuses.keys(),
-        ...state.approvalInvalidations.keys()
-      ]);
-      for (const approvalId of approvalIds) {
-        const output = simulationApprovalOutputPath(state, approvalId);
-        const outputProduced = (state.producedArtifacts.get(output) ?? 0)
-          > (initialProducedArtifacts.get(output) ?? 0);
-        const initialInvalidations = initialApprovalInvalidations.get(approvalId) ?? 0;
-        const branchInvalidations = state.approvalInvalidations.get(approvalId) ?? 0;
-        const invalidated = branchInvalidations > initialInvalidations;
-        if (invalidated) {
-          mergedApprovalInvalidations.set(
-            approvalId,
-            (mergedApprovalInvalidations.get(approvalId) ?? initialInvalidations)
-              + branchInvalidations - initialInvalidations
-          );
-        }
-        const approvalStatus = state.approvalStatuses.get(approvalId);
-        if (!outputProduced && !invalidated && approvalStatus === initialApprovalStatuses.get(approvalId)) continue;
-        const branchStatus = invalidated && !(outputProduced && approvalStatus === "approved")
-          ? "stale"
-          : approvalStatus;
-        if (branchStatus === "stale" || mergedApprovalChanges.get(approvalId) !== "stale") {
-          mergedApprovalChanges.set(approvalId, branchStatus);
-        }
-      }
-      if (control.kind !== "done" && finalControl.kind === "done") {
-        finalControl = control;
-      }
+    }
+    // Strategy controls whether to stop scheduling. At the join, deadlines
+    // take precedence and no successful sibling can mask a failed branch.
+    const failed = control.kind === "terminal" && control.status !== "completed";
+    const succeeded = finalControl.kind !== "terminal" || finalControl.status === "completed";
+    if (control.kind !== "interrupted" && (finalControl.kind === "done" ||
+        (control.kind === "terminal" && control.status === "timed_out") || (failed && succeeded))) {
+      finalControl = control;
     }
   }
 
+  if (reviewerFailed || reviewBlocker) {
+    // Review outputs and consumed transfers are committed as one unit.
+    rollbackBranches();
+    return reviewBlocker ?? reviewGroupFailure(step, parallelId, state);
+  }
+  state.handoffs = mergedHandoffs;
   state.artifacts = mergedArtifacts;
   state.artifactValues = mergedArtifactValues;
   state.producedArtifacts = mergedProducedArtifacts;
   state.artifactProducers = mergedArtifactProducers;
   state.approvalStatuses = new Map(initialApprovalStatuses);
+  state.approvalEvidence = mergedApprovalEvidence;
   state.approvalInvalidations = mergedApprovalInvalidations;
   for (const [approvalId, status] of mergedApprovalChanges) {
     if (status === undefined) state.approvalStatuses.delete(approvalId);
@@ -1874,7 +2317,7 @@ function parallelControl(step: AgentFlowWorkflowStep, state: SimulationState, in
     state.artifacts.delete(output);
     state.artifactValues.delete(output);
   }
-  return finalControl;
+  return interrupted ? { kind: "interrupted" } : finalControl;
 }
 
 function failureControl(
@@ -1896,7 +2339,16 @@ function failureControl(
   }
   state.retryAttempts.delete(id);
 
-  const target = nonEmptyString(onFailure?.then) ?? nonEmptyString(onFailure?.goto);
+  // Direct failure policies are instructions, even when a step has the same
+  // name. Routed recovery handlers below resolve named destinations first.
+  const policy = nonEmptyString(onFailure?.then);
+  if (policy === "continue" || policy === "ignore") return { kind: "done" };
+  if (policy === "pause" || policy === "fail") {
+    const status = statusFromTerminal(policy);
+    state.terminalStates.push({ stepId: id, status });
+    return { kind: "terminal", status };
+  }
+  const target = policy ?? nonEmptyString(onFailure?.goto);
   if (target !== undefined) return controlForTarget(target, id, state);
 
   if (onFailure?.route_to !== undefined) {
@@ -1904,6 +2356,19 @@ function failureControl(
     if (guardControl !== undefined) return guardControl;
     const route = isRecord(onFailure.route_to) ? onFailure.route_to : undefined;
     const routeSession = nonEmptyString(route?.session);
+    if (routeSession !== undefined && simulationSessionCanMerge(state, routeSession) && staleSimulationApprovalIds(state).length > 0) {
+      state.terminalStates.push({ stepId: id, status: "failed" });
+      return { kind: "terminal", status: "failed" };
+    }
+    // Recovery calls accumulate across iterations, even on fallthrough
+    // routes that never revisit a target within an iteration.
+    const invocations = state.recoveryInvocations.get(id) ?? 0;
+    if (state.maxRecoveryCycles !== undefined && invocations >= state.maxRecoveryCycles) {
+      const status = simulationRecoveryLimitStatus(state);
+      state.terminalStates.push({ stepId: id, status });
+      return { kind: "terminal", status };
+    }
+    state.recoveryInvocations.set(id, invocations + 1);
     try {
       preflightSimulationRecoveryInputs(state, id, route, routeSession !== undefined);
       if (routeSession !== undefined) {
@@ -1922,10 +2387,6 @@ function failureControl(
       return { kind: "terminal", status: "unresolved" };
     }
     if (routeSession !== undefined) {
-      if (simulationSessionCanMerge(state, routeSession) && staleSimulationApprovalIds(state).length > 0) {
-        state.terminalStates.push({ stepId: id, status: "failed" });
-        return { kind: "terminal", status: "failed" };
-      }
       const budgetControl = simulationSessionBudgetControl(routeSession, id, state);
       if (budgetControl !== undefined) return budgetControl;
     }
@@ -1934,6 +2395,7 @@ function failureControl(
       return { kind: "terminal", status: "unresolved" };
     }
 
+    if (routeSession !== undefined) state.handoffs.delete(routeSession);
     const handlerName = stepFixture.recovery === "remediated" ? "on_remediated" : "on_unresolved";
     const handler = isRecord(onFailure?.[handlerName]) ? onFailure[handlerName] : undefined;
     const recoveryTarget = nonEmptyString(handler?.then) ?? nonEmptyString(handler?.return_to);
@@ -1960,8 +2422,9 @@ function preflightSimulationRecoveryInputs(
   route: AgentFlowYamlMapping | undefined,
   sessionRoute: boolean
 ): void {
-  const declared = isRecord(route?.inputs) ? route.inputs : undefined;
-  if (declared === undefined) return;
+  const recipient = nonEmptyString(route?.session);
+  const declared = isRecord(route?.inputs) ? route.inputs : {};
+  if (!Object.keys(declared).length && (!recipient || !state.handoffs.has(recipient))) return;
   const resolved = Object.fromEntries(Object.entries(declared).map(([key, value]) => [
     key,
     resolveSimulationRecoveryInputValue(value, state, stepId)
@@ -1987,6 +2450,11 @@ function preflightSimulationRecoveryInputs(
     state,
     sensitiveArtifactPaths
   );
+  if (recipient) {
+    const evidence = [...artifactPaths];
+    addHandoffInputs(state, recipient, evidence);
+    for (const path of evidence) artifactPaths.add(path);
+  }
   const hasInputManifest = Object.keys(resolved).length > 0;
   if (sessionRoute && artifactPaths.size + (hasInputManifest ? 1 : 0) > MAX_AGENT_FLOW_SESSION_INPUTS) {
     throw new Error(
@@ -2260,7 +2728,7 @@ function simulateTransformStep(
   stepFixture: AgentFlowSimulationStepFixture,
   stepId: string,
   state: SimulationState
-): SequenceControl {
+): SequenceControl | undefined {
   const inputPath = transformArtifactName(step.input, state)[0];
   const outputPath = transformArtifactName(step.output, state)[0];
   const transform = nonEmptyString(step.transform);
@@ -2294,7 +2762,7 @@ function simulateTransformStep(
       return simulatedTransformFailure(step, stepFixture, stepId, state, `Artifact ${outputPath} already exists; declare overwrite: true to replace it during simulation.`);
     }
     markArtifactProduced(state, outputPath, stepId, output, true);
-    return { kind: "done" };
+    return undefined;
   } catch (error) {
     const message = error instanceof AgentFlowArtifactTransformError
       ? error.message
@@ -2535,28 +3003,27 @@ function checkTargetBudget(control: Extract<SequenceControl, { kind: "target" }>
     && state.maxReviewCycles !== undefined
     && (state.visits.get(control.target) ?? 0) >= state.maxReviewCycles;
   const attemptLimit = state.stepAttemptLimits.get(control.target);
-  if (!entersDisagreement && attemptLimit !== undefined && (state.visits.get(control.target) ?? 0) + 1 > attemptLimit) {
+  // Check external dispatch limits at step entry, once the approval is known.
+  if (!entersDisagreement && !state.deliveries.has(control.target)
+      && attemptLimit !== undefined && (state.visits.get(control.target) ?? 0) + 1 > attemptLimit) {
     const status = simulationRecoveryLimitStatus(state);
     state.terminalStates.push({ stepId: control.target, status });
     return { kind: "terminal", status };
   }
   const staysWithinBoundedReviewCycle = state.maxReviewCycles !== undefined
     && control.reviewCycleSource !== undefined
-    && advancesSimulatedReviewCycle(control.reviewCycleSource, control.target, state);
+    && advancesBoundedReviewCycle(control.reviewCycleSource, control.target, state, state.routingVisits);
   if (staysWithinBoundedReviewCycle) {
     return { ...control, budgetChecked: true };
   }
-  if (control.budgetChecked || (state.visits.get(control.target) ?? 0) === 0) {
+  if (control.budgetChecked || (state.routingVisits.get(control.target) ?? 0) === 0) {
     return { ...control, budgetChecked: true };
   }
 
   if (state.maxRecoveryCycles === undefined) {
-    if (control.reviewCycleSource !== undefined) {
-      const status = simulationRecoveryLimitStatus(state);
-      state.terminalStates.push({ stepId: control.target, status });
-      return { kind: "terminal", status };
-    }
-    return { ...control, budgetChecked: true };
+    const status = simulationRecoveryLimitStatus(state);
+    state.terminalStates.push({ stepId: control.target, status });
+    return { kind: "terminal", status };
   }
 
   const cycles = (state.recoveryCycles.get(control.target) ?? 0) + 1;
@@ -2566,15 +3033,6 @@ function checkTargetBudget(control: Extract<SequenceControl, { kind: "target" }>
   const status = simulationRecoveryLimitStatus(state);
   state.terminalStates.push({ stepId: control.target, status });
   return { kind: "terminal", status };
-}
-
-function advancesSimulatedReviewCycle(stepId: string, target: string, state: SimulationState): boolean {
-  const sourceReviewIds = state.reviewCyclePathReviewIds.get(stepId);
-  const targetReviewIds = state.reviewCyclePathReviewIds.get(target);
-  if (sourceReviewIds === undefined || targetReviewIds === undefined) return false;
-  return [...sourceReviewIds].some((reviewId) => targetReviewIds.has(reviewId)
-    && (target === reviewId
-      || (state.visits.get(target) ?? 0) < (state.visits.get(reviewId) ?? 0)));
 }
 
 function simulationRecoveryLimitStatus(state: SimulationState): "failed" | "paused" {
@@ -2647,16 +3105,14 @@ function markArtifactProduced(
   hasValue: boolean
 ): void {
   const existed = state.artifacts.has(artifact);
-  const previouslyHadValue = state.artifactValues.has(artifact);
-  const previousValue = state.artifactValues.get(artifact);
-  const changed = !existed || existed && !hasValue || previouslyHadValue !== hasValue
-    || hasValue && !isDeepStrictEqual(previousValue, value);
+  const previousIdentity = existed ? simulatedArtifactIdentity(state, artifact) : undefined;
   state.artifacts.add(artifact);
   if (hasValue) state.artifactValues.set(artifact, value!);
   else state.artifactValues.delete(artifact);
   state.producedArtifacts.set(artifact, (state.producedArtifacts.get(artifact) ?? 0) + 1);
   state.artifactProducers.set(artifact, stepId);
-  if (changed) invalidateSimulationApprovals(state, artifact);
+  if (!existed || previousIdentity !== simulatedArtifactIdentity(state, artifact))
+    invalidateSimulationApprovals(state, artifact);
 }
 
 function invalidateSimulationApprovals(state: SimulationState, changedArtifact: string): void {
@@ -2689,18 +3145,22 @@ function simulationApprovalOutputPath(state: SimulationState, approvalId: string
 }
 
 function simulationApprovalWatchedPaths(state: SimulationState, approvalId: string): string[] {
+  return [...simulationApprovalDependencies(state, approvalId), simulationApprovalOutputPath(state, approvalId)];
+}
+
+function simulationApprovalDependencies(state: SimulationState, approvalId: string): string[] {
   const location = state.stepLocations.get(approvalId);
   const step = location?.steps[location.index];
-  const evidence = Array.isArray(step?.artifacts)
+  const evidence = state.approvalEvidence.get(approvalId) ?? (Array.isArray(step?.artifacts)
     ? step.artifacts.flatMap((value) => nonEmptyString(value) ?? []).map(canonicalArtifactName)
-    : [];
+    : []);
   const declaration = isRecord(state.workflow.approvals?.[approvalId])
     ? state.workflow.approvals[approvalId]
     : undefined;
   const configured = isRecord(declaration) && Array.isArray(declaration.invalidated_by)
     ? declaration.invalidated_by.flatMap((value) => nonEmptyString(value) ?? []).map(canonicalArtifactName)
     : [];
-  return [...new Set([...evidence, ...configured, simulationApprovalOutputPath(state, approvalId)])];
+  return [...new Set([...evidence, ...configured])];
 }
 
 function staleSimulationApprovalIds(state: SimulationState): string[] {
@@ -2732,8 +3192,8 @@ function addUnresolved(state: SimulationState, stepId: string, reason: string): 
 }
 
 function takeTransition(state: SimulationState, stepId: string): boolean {
-  state.transitionCount += 1;
-  if (state.transitionCount <= MAX_SIMULATION_TRANSITIONS) return true;
+  state.transitions.count += 1;
+  if (state.transitions.count <= MAX_SIMULATION_TRANSITIONS) return true;
   addUnresolved(state, stepId, "Simulation exceeded its deterministic transition limit.");
   return false;
 }
@@ -2799,7 +3259,7 @@ function collectSimulationStepIdCounts(
       }
     }
 
-    if (step.type === "parallel" && Array.isArray(step.branches)) {
+    if (nonEmptyString(step.type) === "parallel" && Array.isArray(step.branches)) {
       collectSimulationStepIdCounts(step.branches.filter(isRecord) as AgentFlowWorkflowStep[], counts);
     }
   }
@@ -2808,30 +3268,27 @@ function collectSimulationStepIdCounts(
 
 function collectSimulationStepLocations(
   steps: AgentFlowWorkflowStep[],
-  insideLoop = false,
   locations = new Map<string, SimulationStepLocation>()
 ): Map<string, SimulationStepLocation> {
   steps.forEach((step, index) => {
     const id = nonEmptyString(step.id);
     if (id !== undefined && nonEmptyString(step.type) !== undefined) {
-      locations.set(id, { steps, index, insideLoop });
+      locations.set(id, { steps, index });
     }
 
-    const nestedInsideLoop = insideLoop || step.type === "loop";
     for (const field of ["body", "steps"] as const) {
       const nested = step[field];
       if (Array.isArray(nested)) {
         collectSimulationStepLocations(
           nested.filter(isRecord) as AgentFlowWorkflowStep[],
-          nestedInsideLoop,
           locations
         );
       }
     }
 
-    if (step.type === "parallel" && Array.isArray(step.branches)) {
+    if (nonEmptyString(step.type) === "parallel" && Array.isArray(step.branches)) {
       const branches = step.branches.filter(isRecord) as AgentFlowWorkflowStep[];
-      collectSimulationStepLocations(branches, insideLoop, locations);
+      collectSimulationStepLocations(branches, locations);
     }
   });
 

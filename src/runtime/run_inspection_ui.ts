@@ -34,6 +34,10 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_HTML = String.raw`<!doctype html>
         </div>
         <button class="icon-button" id="refresh-runs" type="button" aria-label="Refresh runs">Refresh</button>
       </div>
+      <div class="queue" role="group" aria-label="Run queue">
+        <button id="all-runs" aria-pressed="true">All runs</button>
+        <button id="review-runs" aria-pressed="false">Needs review</button>
+      </div>
       <label class="search-label" for="run-filter">Filter runs</label>
       <input class="search" id="run-filter" type="search" placeholder="ID, workflow, status">
       <div id="run-list" class="run-list" aria-live="polite"></div>
@@ -72,7 +76,7 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_CSS = String.raw`:root {
   --warn: #f2c572;
   --bad: #ff8f8f;
   --waiting: #b8a1ff;
-  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
 
 * { box-sizing: border-box; }
@@ -243,10 +247,14 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   background: var(--surface-raised);
 }
 .action-panel h3 { margin-bottom: 3px; }
-.action-prompt { margin: 10px 0; color: var(--text); }
+.receipt-list { padding: 10px 0; font-size: 13px; }
+.receipt-row { display: flex; gap: 12px; align-items: center; padding: 6px 0; flex-wrap: wrap; }
+.receipt-row time { margin-left: auto; color: var(--muted); }
+.receipt-row .status-uncertain { color: #ffc580; }
+.action-prompt { white-space: pre-wrap; overflow-wrap: anywhere; margin: 10px 0; color: var(--text); }
 .action-warning-list { margin: 12px 0; display: grid; gap: 7px; }
-.action-warning { margin: 0; padding: 9px 10px; border-left: 3px solid var(--warn); background: #211b12; color: var(--muted); }
-.action-warning.danger { border-left-color: var(--bad); background: #211416; }
+.action-warning { margin: 0; padding: 9px 10px; border: 1px solid var(--warn); border-radius: 5px; background: #211b12; color: var(--muted); }
+.action-warning.danger { border-color: var(--bad); background: #211416; }
 .action-controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; }
 .action-controls button.primary { border-color: #25616a; background: var(--accent-soft); color: var(--accent); }
 .action-controls button.danger { border-color: #6b3636; color: var(--bad); }
@@ -322,6 +330,36 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .code-block .copy-button { max-width: 100%; background: #121820; white-space: normal; text-align: left; }
 .load-more { width: 100%; margin-top: 8px; }
 
+.queue { display: flex; gap: 5px; margin-bottom: 16px; }
+.queue button { flex: 1; font-size: .83rem; padding-inline: 4px; }
+.queue button[aria-pressed=true] { background: var(--accent-soft); color: var(--accent); border-color: #397480; }
+.run-list, .tab-panel, .action-panel, .run-header { overflow-wrap: anywhere; }
+.run-badges .badge { white-space: normal; }
+.run-badges { min-width: 0; }
+.action-panel { background: var(--surface); border-color: var(--line); padding: 18px; }
+.action-panel:empty { display: none; }
+.action-panel .action-warning { border: 1px solid #684b28; border-radius: 6px; color: var(--text); }
+.action-panel .action-warning.danger { border-color: #623638; }
+.action-controls button { min-height: 38px; }
+.action-controls .review-note { flex-basis: 100%; }
+.review-note textarea { display: block; margin: 6px 0; resize: vertical; }
+.review-note, .run-links, .route-label { font-size: .84rem; color: var(--muted); }
+.run-links { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
+.run-links button { padding: 5px 8px; overflow-wrap: anywhere; }
+.evidence { margin: 12px 0; }
+.evidence summary { color: var(--accent); cursor: pointer; padding-block: 7px; }
+.evidence pre { max-height: 22rem; overflow: auto; white-space: pre-wrap; font-size: .85rem; line-height: 1.6; padding: 12px; background: var(--bg); }
+.evidence small { display: block; color: var(--muted); overflow-wrap: anywhere; }
+.workflow-path { padding: 0; list-style: none; }
+.workflow-path li { display: grid; grid-template-columns: 18px minmax(0,1fr) auto; align-items: baseline; gap: 10px; position: relative; padding: 12px 6px; }
+.workflow-path li::before { content: ""; border-radius: 50%; width: 8px; height: 8px; border: 2px solid var(--muted); }
+.workflow-path li:not(:last-child)::after { content: ""; position: absolute; left: 11px; top: 28px; bottom: -10px; width: 1px; background: var(--line-strong); }
+.workflow-path li.current { color: var(--accent); background: var(--accent-soft); }
+.workflow-path li.current::before { background: var(--accent); border-color: var(--accent); }
+.workflow-path li.done::before { background: var(--good); border-color: var(--good); }
+.route-label { display: block; margin-top: 5px; }
+.summary-item { border: none; background: transparent; padding: 5px 0; }
+.run-rail .run-card.selected { border-color: #397480; }
 @media (max-width: 900px) {
   .summary-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .metadata-grid { grid-template-columns: 1fr; }
@@ -354,6 +392,7 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
     model: null,
     sectionViews: {},
     listRequestId: 0,
+    loadingList: false,
     detailRequestId: 0
   };
   var elements = {
@@ -381,7 +420,122 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
     void loadRuns();
   }
   elements.refresh.addEventListener("click", function () { void loadRuns(state.selectedRunId); });
-  elements.filter.addEventListener("input", renderRunList);
+  var searchTimer;
+  elements.filter.addEventListener("input", function () {
+    clearTimeout(searchTimer);
+    state.listRequestId += 1;
+    state.listMessage = "Loading runs…";
+    renderRunList();
+    searchTimer = setTimeout(function () { void loadRuns(null, true); }, 200);
+  });
+  ["all-runs", "review-runs"].forEach(function (id) {
+    document.getElementById(id).onclick = function () {
+      state.review = id === "review-runs";
+      document.getElementById("all-runs").setAttribute("aria-pressed", String(!state.review));
+      document.getElementById("review-runs").setAttribute("aria-pressed", String(state.review));
+      void loadRuns(null, true);
+    };
+  });
+  setInterval(poll, 1500);
+  document.addEventListener("visibilitychange", poll);
+  window.addEventListener("focus", poll);
+
+  async function poll() {
+    if (!state.token || document.hidden || state.polling || !elements.tokenPanel.hidden) return;
+    state.polling = true;
+    var current = state.model;
+    var request = state.detailRequestId;
+    try {
+      if (!state.loadingList && (!state.lastList || Date.now() - state.lastList > 5000)) await loadRuns(null, true);
+      if (!current || request !== state.detailRequestId || current !== state.model) return;
+      var runId = current.run.id;
+      var headers = Object.fromEntries([[RUN_ID_HEADER, encodeURIComponent(runId)]]);
+      var overview = await api("/api/run?section=overview", headers);
+      if (request !== state.detailRequestId || current !== state.model) return;
+      var changed = overview.lastSequence !== current.lastSequence || overview.run.updatedAt !== current.run.updatedAt ||
+        overview.run.status !== current.run.status || overview.run.currentStepId !== current.run.currentStepId;
+      // Evidence files and nested workflows can change without a parent event.
+      var recheck = (current.run.status === "paused" || (current.actionSnapshot.receipts || []).some(function(r) { return r.status === "running"; })) && Date.now() - (current.checkedAt || 0) >= 5000;
+      if (changed || recheck || current.actionSnapshot.pendingRefresh) {
+        var details = await readRunDetails(headers, overview);
+        if (overview !== details[0]) changed = true;
+        overview = details[0];
+        var snapshot = details[1];
+        if (request !== state.detailRequestId || current !== state.model) return;
+        current.checkedAt = Date.now();
+        if (JSON.stringify(snapshot.receipts) !== JSON.stringify(current.actionSnapshot.receipts)) {
+          current.actionSnapshot.receipts = snapshot.receipts;
+          elements.workspace.querySelector(".receipt-list").replaceWith(renderReceipts(snapshot));
+        }
+        if (snapshot.guard !== current.actionSnapshot.guard ||
+            JSON.stringify(snapshot.actions) !== JSON.stringify(current.actionSnapshot.actions)) {
+          changed = true;
+          var panel = elements.workspace.querySelector(".action-panel");
+          current.actionDraft = pendingActionDraft(current.actionSnapshot, snapshot, panel, current.actionDraft);
+          current.actionSnapshot = snapshot;
+          panel.replaceWith(renderActionPanel(snapshot, current.actionDraft));
+        }
+      }
+      if (changed) {
+        Object.assign(current, overview);
+        elements.workspace.querySelector(".run-header").replaceWith(runHeader(current.run));
+        state.runs = state.runs.map(function (run) { return run.id === runId ? current.run : run; });
+        renderRunList();
+        Object.keys(state.sectionViews).forEach(function (id) {
+          var view = state.sectionViews[id];
+          if (id === "timeline") return;
+          view.stale = true;
+          if (!view.panel.hidden && !view.loading) void loadSection(id);
+        });
+      } else if (overview.provider !== current.provider || overview.attempt !== current.attempt ||
+          JSON.stringify(overview.children) !== JSON.stringify(current.children) ||
+          JSON.stringify(overview.budgets) !== JSON.stringify(current.budgets)) {
+        Object.assign(current, overview);
+        elements.workspace.querySelector(".run-header").replaceWith(runHeader(current.run));
+      } else if (current.run.startedAt && !current.run.finishedAt) {
+        elements.workspace.querySelector(".summary-grid").replaceWith(summaryGrid(current.run));
+      }
+      var timeline = state.sectionViews.timeline;
+      refreshVisibleTimeline(timeline, current);
+      setConnection("Connected", "connected");
+    } catch (error) {
+      if (request === state.detailRequestId) {
+        if (error.status === 403) requireToken("Reconnect with a valid inspection token.");
+        else setConnection("Retrying…", "failed");
+      }
+    } finally { state.polling = false; }
+  }
+
+  function refreshVisibleTimeline(view, model) {
+    if (view && !view.panel.hidden && view.loaded && !view.loading && view.nextOffset === null &&
+        model.lastSequence > (view.sequence || 0)) void loadSection("timeline", true);
+  }
+
+  function pendingActionDraft(previous, next, panel, draft) {
+    // Runtime availability is added after the guard is computed. A different
+    // interaction, run, or evidence snapshot must never inherit a draft.
+    if (!next.waiting || !next.guard || previous.guard !== next.guard || previous.runId !== next.runId ||
+        next.readOnly || JSON.stringify(previous.waiting) !== JSON.stringify(next.waiting)) return null;
+    var answer = panel.querySelector("#run-action-answer");
+    var note = panel.querySelector(".review-note textarea");
+    return { answer: answer ? answer.value : draft && draft.answer, note: note ? note.value : draft && draft.note };
+  }
+
+  async function readRunDetails(headers, overview) {
+    // A transition can fall between the two read transactions. Retry once,
+    // then withhold controls and let the next poll catch up on a busy run.
+    for (var attempt = 0; attempt < 2; attempt++) {
+      var pair = await Promise.all([
+        overview || api("/api/run?section=overview", headers),
+        api("/api/run/actions", headers)
+      ]);
+      var run = pair[0].run;
+      var snapshot = pair[1];
+      if (snapshot.status === run.status && snapshot.updatedAt === run.updatedAt) return pair;
+      overview = null;
+    }
+    return [pair[0], { pendingRefresh: true, actions: [], receipts: [], warnings: [] }];
+  }
 
   if (state.token) {
     elements.tokenPanel.hidden = true;
@@ -422,20 +576,49 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
     return body;
   }
 
-  async function loadRuns(preferredRunId) {
+  async function loadRuns(preferredRunId, railOnly, cursor) {
     var requestId = ++state.listRequestId;
-    state.detailRequestId += 1;
-    setConnection("Connecting", "");
-    renderRailState("Loading runs…");
+    // Only selectRun supersedes pending details. A filter change may
+    // replace this list request before it starts a new selection.
+    var selection = state.detailRequestId;
+    if (!railOnly) {
+      setConnection("Connecting", "");
+      renderRailState("Loading runs…");
+    }
+    state.lastList = Date.now();
+    state.loadingList = true;
     try {
-      var body = await api("/api/runs");
-      if (requestId !== state.listRequestId) return;
-      state.runs = Array.isArray(body.runs) ? body.runs : [];
+      var params = new URLSearchParams({ q: elements.filter.value.trim(), review: state.review ? "1" : "0" });
+      var query = params.toString();
+      if (query !== state.listQuery) {
+        cursor = null;
+        state.listMessage = "Loading runs…";
+        renderRunList();
+      }
+      // Rebuild the loaded range on poll. Runs can enter or leave a filter
+      // anywhere in the list, so publish only after all pages have arrived.
+      var limit = query === state.listQuery ? state.listLimit : 50;
+      var runs = cursor ? state.runs.slice() : [];
+      if (cursor) limit += 50;
+      do {
+        params.set("limit", String(Math.min(200, limit - runs.length)));
+        if (cursor) params.set("before", cursor);
+        var body = await api("/api/runs?" + params);
+        if (requestId !== state.listRequestId) return;
+        runs.push.apply(runs, body.runs);
+        cursor = body.nextCursor;
+      } while (cursor && runs.length < limit && body.runs.length);
+      state.runs = runs;
+      state.listMessage = null;
+      state.listQuery = query;
+      state.listLimit = limit;
+      state.nextCursor = cursor;
       setConnection("Connected", "connected");
       elements.tokenPanel.hidden = true;
       renderRunList();
+      if (railOnly || selection !== state.detailRequestId) return;
       var target = preferredRunId || state.selectedRunId;
-      if (target && state.runs.some(function (run) { return run.id === target; })) {
+      if (target) {
         await selectRun(target);
       } else if (state.runs.length === 0) {
         renderWorkspaceState("No runs yet", "Run a workflow, then refresh to inspect its durable state.");
@@ -449,8 +632,14 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
         return;
       }
       setConnection("Load failed", "failed");
-      renderRailState("Could not load runs.");
+      state.listMessage = "Could not load runs. Refresh to retry.";
+      renderRunList();
+      // The selected run loads and polls independently of the list. Keep
+      // its workspace, including pending decisions, attached during retries.
+      if (railOnly || state.selectedRunId) return;
       renderError(error, function () { void loadRuns(); });
+    } finally {
+      if (requestId === state.listRequestId) state.loadingList = false;
     }
   }
 
@@ -463,6 +652,9 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
   }
 
   function renderRunList() {
+    if (state.listMessage) return renderRailState(state.listMessage);
+    var scroll = elements.runList.scrollTop;
+    var focus = elements.runList.contains(document.activeElement) ? document.activeElement.dataset.runId : null;
     elements.runList.replaceChildren();
     var query = elements.filter.value.trim().toLowerCase();
     var runs = state.runs.filter(function (run) {
@@ -470,34 +662,41 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
         .filter(Boolean).join(" ").toLowerCase().includes(query);
     });
     if (runs.length === 0) {
-      renderRailState(state.runs.length === 0 ? "No runs available." : "No runs match this filter.");
+      renderRailState(state.runs.length === 0 ? (state.review ? "No pending reviews." : "No runs available.") : "No runs match this filter.");
       return;
     }
     runs.forEach(function (run) {
       var button = node("button", "run-card" + (state.selectedRunId === run.id ? " selected" : ""));
       button.type = "button";
+      button.dataset.runId = run.id;
       button.append(statusBadge(run.status), textNode("strong", run.workflowName), textNode("small", run.id));
       button.append(textNode("small", run.currentStepId ? "Current: " + run.currentStepId : "Updated " + formatDate(run.updatedAt)));
       button.addEventListener("click", function () { void selectRun(run.id); });
       elements.runList.append(button);
+      if (focus === run.id) button.focus({ preventScroll: true });
     });
+    if (state.nextCursor) {
+      var more = textNode("button", "Load older runs", "load-more");
+      more.onclick = function () { void loadRuns(null, true, state.nextCursor); };
+      elements.runList.append(more);
+    }
+    elements.runList.scrollTop = scroll;
   }
 
   async function selectRun(runId) {
     var requestId = ++state.detailRequestId;
     state.selectedRunId = runId;
+    state.model = null;
     state.sectionViews = {};
     renderRunList();
     elements.workspace.replaceChildren(elements.loadingTemplate.content.cloneNode(true));
     try {
       var detailHeaders = Object.fromEntries([[RUN_ID_HEADER, encodeURIComponent(runId)]]);
-      var responses = await Promise.all([
-        api("/api/run?section=overview", detailHeaders),
-        api("/api/run/actions", detailHeaders)
-      ]);
+      var responses = await readRunDetails(detailHeaders);
       if (requestId !== state.detailRequestId || state.selectedRunId !== runId) return;
       state.model = responses[0];
       state.model.actionSnapshot = responses[1];
+      state.model.checkedAt = Date.now();
       renderModel();
     } catch (error) {
       if (requestId !== state.detailRequestId || state.selectedRunId !== runId) return;
@@ -509,10 +708,7 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
     }
   }
 
-  function renderModel() {
-    var model = state.model;
-    var run = model.run;
-    elements.workspace.replaceChildren();
+  function runHeader(run) {
     var header = node("header", "run-header");
     var titleRow = node("div", "run-title-row");
     var title = node("div", "run-title");
@@ -523,11 +719,31 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
     if (run.currentStepId) badges.append(textNode("span", "Step: " + run.currentStepId, "badge"));
     titleRow.append(title, badges);
     header.append(titleRow, summaryGrid(run));
-    elements.workspace.append(header);
-    elements.workspace.append(renderActionPanel(model.actionSnapshot));
+    var links = node("div", "run-links");
+    function link(id, label) {
+      var button = textNode("button", label + " " + id);
+      button.onclick = function () { void selectRun(id); };
+      links.append(button);
+    }
+    if (run.parentRunId) link(run.parentRunId, "Parent");
+    state.model.children.forEach(function (id) { link(id, "Child"); });
+    state.model.budgets.forEach(function (b) {
+      links.append(textNode("span", b.kind.replace(/_/g, " ") + " " + b.used + " / " + b.limit));
+    });
+    if (links.children.length) header.append(links);
+    return header;
+  }
+
+  function renderModel() {
+    var model = state.model;
+    var run = model.run;
+    elements.workspace.replaceChildren();
+    elements.workspace.append(runHeader(run));
+    elements.workspace.append(renderActionPanel(model.actionSnapshot), renderReceipts(model.actionSnapshot));
 
     var tabs = [
       ["timeline", "Timeline"],
+      ["graph", "Workflow"],
       ["steps", "Steps"],
       ["artifacts", "Artifacts"],
       ["failures", "Failures"],
@@ -558,14 +774,42 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
     void loadSection("timeline");
   }
 
-  function renderActionPanel(snapshot) {
+  function renderReceipts(snapshot) {
+    var section = node("details", "receipt-list");
+    var receipts = snapshot.receipts || [];
+    section.hidden = !receipts.length;
+    section.open = receipts.some(function(r) { return r.status === "uncertain" || r.status === "failed"; });
+    section.append(textNode("summary", "Recent actions · " + receipts.length));
+    receipts.forEach(function(receipt) {
+      var row = node("div", "receipt-row");
+      row.title = receipt.id;
+      row.append(statusBadge(receipt.status), textNode("strong", receipt.action),
+        textNode("time", formatDate(receipt.updated_at)));
+      section.append(row);
+    });
+    return section;
+  }
+
+  function renderActionPanel(snapshot, draft) {
     var panel = node("section", "action-panel");
-    panel.append(textNode("p", "Guarded actions", "eyebrow"), textNode("h3", "Operate this run"));
+    if (snapshot.readOnly && snapshot.waiting) panel.append(textNode("p", "Read-only inspector. Start with --actions to enable controls.", "route-label"));
+    if (!snapshot.waiting && !snapshot.warnings.length && !snapshot.actions.some(function (a) { return a.enabled; })) {
+      panel.hidden = true;
+      return panel;
+    }
     if (snapshot.waiting) {
-      panel.append(textNode("p", snapshot.waiting.prompt, "action-prompt"));
+      panel.append(textNode("h3", snapshot.waiting.prompt, "action-prompt"));
+      if (snapshot.waiting.routes) {
+        panel.append(textNode("p", Object.entries(snapshot.waiting.routes).map(function (entry) {
+          return entry[0] + " → " + entry[1];
+        }).join("   ·   "), "route-label"));
+      }
+      (snapshot.waiting.evidence || []).forEach(function (entry, index) {
+        panel.append(preview(snapshot.waiting.childRunId || snapshot.runId, entry.path, entry.checksum, index === 0));
+      });
       panel.append(textNode("p", "Waiting at " + snapshot.waiting.stepId + " · " + snapshot.waiting.kind, "eyebrow"));
     } else {
-      panel.append(textNode("p", "Actions are checked against the latest durable run state before they execute.", "action-prompt"));
+      if (snapshot.status === "paused") panel.append(textNode("p", "Execution paused. Check failures before resuming.", "action-prompt"));
     }
     if (snapshot.warnings.length > 0) {
       var warningList = node("div", "action-warning-list");
@@ -585,14 +829,29 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
       answerLabel.setAttribute("for", "run-action-answer");
       answerInput = node("textarea");
       answerInput.id = "run-action-answer";
+      if (draft && draft.answer) answerInput.value = draft.answer;
       answerInput.placeholder = "Text or JSON value";
       answerControl.append(answerLabel, answerInput);
       controls.append(answerControl);
     }
+    if (snapshot.actions.some(function (a) { return a.enabled && ["choose", "approve", "reject"].includes(a.action); })) {
+      var note = textNode("label", snapshot.waiting.requireChangeReason ? "Decision note (required to reject)" : "Decision note", "review-note");
+      var reason = node("textarea");
+      reason.rows = 2;
+      if (draft && draft.note) reason.value = draft.note;
+      reason.maxLength = 4096;
+      reason.placeholder = "Record a reason or describe the changes needed";
+      note.append(reason);
+      controls.append(note);
+    }
     snapshot.actions.forEach(function (availability) {
+      if (!availability.enabled && !(snapshot.waiting && ["approve", "reject"].includes(availability.action) &&
+          snapshot.waiting.validOutcomes.includes(availability.action))) return;
       var button = textNode(
         "button",
-        availability.label,
+        availability.action === "resume" && (snapshot.receipts || []).some(function(r) {
+          return r.id.startsWith("external:") && r.status === "uncertain";
+        }) ? "Reconcile delivery" : availability.label,
         availability.action === "cancel" || availability.action === "reject" ? "danger" : availability.action === "approve" ? "primary" : ""
       );
       button.type = "button";
@@ -608,25 +867,48 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
   }
 
   async function performAction(snapshot, availability, answerInput, panel, controls) {
+    if (availability.action === "reject" && snapshot.waiting && snapshot.waiting.requireChangeReason) {
+      var feedback = controls.querySelector(".review-note textarea");
+      feedback.setCustomValidity(feedback.value.trim() ? "" : "Give a reason for rejecting this gate.");
+      if (!feedback.reportValidity()) return;
+    }
     if (availability.confirmation && !window.confirm(availability.confirmation)) return;
+    var previousDisabled = Array.from(controls.querySelectorAll("button")).map(function (button) { return button.disabled; });
+    var oldStatus = panel.querySelector(".action-result");
+    if (oldStatus) oldStatus.remove();
     var status = textNode("p", "Applying " + availability.label.toLowerCase() + "…", "action-result");
     panel.append(status);
     try {
       var payload = { action: availability.action, guard: snapshot.guard };
+      if (availability.outcome) payload.outcome = availability.outcome;
+      var note = controls.querySelector(".review-note textarea");
+      if (note && note.value.trim() && ["approve","reject","choose"].includes(availability.action)) payload.reason = note.value.trim();
       if (availability.action === "provide_input") {
         payload.answer = parseActionAnswer(answerInput ? answerInput.value : "");
       }
       Array.from(controls.querySelectorAll("button, textarea")).forEach(function (control) { control.disabled = true; });
+      setTimeout(poll, 120);
       var result = await api(
         "/api/run/actions",
         Object.fromEntries([[RUN_ID_HEADER, encodeURIComponent(snapshot.runId)]]),
-        { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) }
+        { method: "POST", headers: { "content-type": "application/json", "prefer": "respond-async" }, body: JSON.stringify(payload) }
       );
-      status.textContent = availability.label + " completed. Run status: " + result.status + ".";
-      await loadRuns(snapshot.runId);
+      status.textContent = result.accepted ? "Decision accepted. Following progress…" : availability.label + " completed. Run status: " + result.status + ".";
+      if (state.selectedRunId === snapshot.runId && state.model) {
+        await poll();
+        if (state.model && state.model.actionSnapshot === snapshot) await selectRun(snapshot.runId);
+      }
+      if (!state.loadingList) void loadRuns(null, true);
     } catch (error) {
+      Array.from(controls.querySelectorAll("textarea")).forEach(function (control) { control.disabled = false; });
       status.textContent = (error.code ? error.code + ": " : "") + (error.message || String(error));
       status.classList.add("failed");
+      if (error.status === 400) {
+        Array.from(controls.querySelectorAll("button")).forEach(function (button, index) {
+          button.disabled = previousDisabled[index];
+        });
+        return;
+      }
       var refresh = textNode("button", "Refresh action state");
       refresh.type = "button";
       refresh.addEventListener("click", function () { void selectRun(snapshot.runId); });
@@ -676,16 +958,27 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
   function summaryGrid(run) {
     var grid = node("div", "summary-grid");
     [
-      ["Current step", run.currentStepId || "None"],
-      ["Started", formatDate(run.startedAt)],
+      ["Elapsed", duration(run)],
+      ["Attempt", state.model.attempt || "—"],
       ["Updated", formatDate(run.updatedAt)],
-      ["Evidence", "Paged on demand"]
+      ["Provider", state.model.provider || "—"]
     ].forEach(function (item) {
       var cell = node("div", "summary-item");
       cell.append(textNode("span", item[0]), textNode("strong", item[1]));
       grid.append(cell);
     });
     return grid;
+  }
+
+  function duration(run) {
+    if (!run.startedAt) return "—";
+    var end = run.finishedAt;
+    if (!end && run.stepId && run.status !== "running") {
+      if (!run.updatedAt) return "—";
+      end = run.updatedAt;
+    }
+    var seconds = Math.max(0, Math.floor(((end ? Date.parse(end) : Date.now()) - Date.parse(run.startedAt)) / 1000));
+    return Math.floor(seconds / 60) + "m " + seconds % 60 + "s";
   }
 
   function activateTab(id, tabBar, panels) {
@@ -695,39 +988,90 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
       button.setAttribute("aria-selected", active ? "true" : "false");
     });
     panels.forEach(function (panel, panelId) { panel.hidden = panelId !== id; });
-    void loadSection(id);
+    var view = state.sectionViews[id];
+    if (!view.loaded || view.stale) void loadSection(id);
+    else if (id === "timeline") refreshVisibleTimeline(view, state.model);
   }
 
-  async function loadSection(id) {
+  async function loadSection(id, incremental) {
     var view = state.sectionViews[id];
-    if (!view || view.loading || (view.loaded && view.nextOffset === null)) return;
+    if (!view || view.loading || (view.loaded && !view.stale && view.nextOffset === null && !incremental)) return;
     var requestId = state.detailRequestId;
     var runId = state.selectedRunId;
-    var offset = view.loaded ? view.nextOffset : 0;
+    var refresh = view.stale && view.loaded;
+    var offset = incremental ? view.count : refresh || !view.loaded ? 0 : view.nextOffset;
+    var end = refresh ? Math.max(view.range || view.count, EVENT_PAGE_SIZE) : offset + EVENT_PAGE_SIZE;
+    view.stale = false;
     view.loading = true;
+    if (view.more) view.more.disabled = true;
     if (view.error) view.error.remove();
     if (!view.loaded) view.panel.replaceChildren(loadingPanel("Loading " + sectionConfiguration(id).label.toLowerCase() + "…"));
     try {
       var section = id === "timeline" ? "events" : id;
-      var page = await api(
-        "/api/run?section=" + encodeURIComponent(section) + "&offset=" + offset + "&limit=" + EVENT_PAGE_SIZE,
-        Object.fromEntries([[RUN_ID_HEADER, encodeURIComponent(runId)]])
-      );
-      if (requestId !== state.detailRequestId || runId !== state.selectedRunId) return;
+      // Keep the visible records until every previously loaded page is
+      // ready. A poll during a request queues one refresh instead of
+      // discarding a user's in-flight "Show next" request.
+      var items = [];
+      var page;
+      do {
+        var limit = Math.min(200, end - offset);
+        page = await api(
+          "/api/run?section=" + encodeURIComponent(section) + (id === "timeline" ? "&after=" + (view.sequence || 0) : "&offset=" + offset) + "&limit=" + limit,
+          Object.fromEntries([[RUN_ID_HEADER, encodeURIComponent(runId)]])
+        );
+        if (requestId !== state.detailRequestId || runId !== state.selectedRunId) return;
+        if (!Array.isArray(page.items)) break;
+        items.push.apply(items, page.items);
+        // Warnings paginate source records, including pages with no warnings.
+        if (page.nextOffset == null || page.nextOffset <= offset) break;
+        offset = page.nextOffset;
+      } while (refresh && offset < end);
+      view.range = end;
+      if (id === "timeline") {
+        view.sequence = page.lastSequence;
+        page.nextOffset = page.more ? view.count + page.items.length : null;
+        if (view.container && !view.count) view.container.replaceChildren();
+      }
+      if (id === "graph") {
+        renderGraph(view.panel, page);
+        view.loaded = true;
+        view.nextOffset = null;
+        return;
+      }
       if (id === "state") {
         renderState(view.panel, page.state);
         view.loaded = true;
         view.nextOffset = null;
         return;
       }
-      appendSectionPage(id, view, Array.isArray(page.items) ? page.items : [], page.nextOffset);
+      var expanded = new Set();
+      if (refresh) {
+        view.panel.querySelectorAll("details[data-record]").forEach(function (item) {
+          if (item.open) expanded.add(item.dataset.record);
+        });
+        view.loaded = false;
+        view.count = 0;
+      }
+      appendSectionPage(id, view, items, page.nextOffset);
+      if (expanded.size) {
+        view.panel.querySelectorAll("details[data-record]").forEach(function (item) {
+          if (expanded.has(item.dataset.record)) item.open = true;
+        });
+      }
     } catch (error) {
       if (requestId !== state.detailRequestId || runId !== state.selectedRunId) return;
-      view.error = sectionError(error, function () { void loadSection(id); });
+      view.error = sectionError(error, function () {
+        if (refresh) view.stale = true;
+        void loadSection(id, incremental);
+      });
       if (view.loaded) view.panel.append(view.error);
       else view.panel.replaceChildren(view.error);
     } finally {
-      if (requestId === state.detailRequestId && runId === state.selectedRunId) view.loading = false;
+      view.loading = false;
+      if (view.more) view.more.disabled = false;
+      if (view.stale && !view.panel.hidden && requestId === state.detailRequestId && runId === state.selectedRunId) {
+        void loadSection(id);
+      }
     }
   }
 
@@ -755,6 +1099,7 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
 
   function sectionConfiguration(id) {
     var configurations = {
+      graph: { label: "Workflow" },
       timeline: { label: "Event timeline", empty: "No events were recorded for this run." },
       steps: { label: "Step attempts", empty: "This run has no persisted step attempts." },
       artifacts: { label: "Artifact inventory", empty: "No artifacts are registered for this run." },
@@ -793,8 +1138,9 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
   function renderSteps(panel, steps) {
     steps.forEach(function (step) {
       var details = node("details", "detail-card");
+      details.dataset.record = JSON.stringify([step.stepId, step.attempt]);
       var summary = node("summary");
-      summary.append(statusBadge(step.status), document.createTextNode("  " + step.stepId + " · attempt " + step.attempt));
+      summary.append(statusBadge(step.status), document.createTextNode("  " + (step.parentStepId ? step.parentStepId + " / " : "") + step.stepId + " · attempt " + step.attempt + " · " + duration(step)));
       var body = node("div", "detail-body");
       body.append(metadata([
         ["Started", formatDate(step.startedAt)], ["Finished", formatDate(step.finishedAt)],
@@ -808,9 +1154,58 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
     });
   }
 
+  function renderGraph(panel, data) {
+    var list = node("ol", "workflow-path");
+    var steps = new Map(data.attempts.map(function (s) { return [s.stepId, s]; }));
+    var edges = new Map();
+    data.edges.forEach(function (edge) {
+      if (!edges.has(edge.from)) edges.set(edge.from, []);
+      edges.get(edge.from).push((edge.label || edge.kind) + " → " + edge.to);
+    });
+    data.nodes.forEach(function (step) {
+      if (step.type === "terminal") return;
+      var attempt = steps.get(step.id);
+      var row = node("li", step.id === state.model.run.currentStepId ? "current" : attempt && attempt.status === "completed" ? "done" : "");
+      var content = textNode("div", step.id + " · " + step.type);
+      content.append(textNode("span", (edges.get(step.id) || []).join("   /   "), "route-label"));
+      row.append(content, statusBadge(attempt ? attempt.status : "pending"));
+      list.append(row);
+    });
+    panel.replaceChildren(list);
+  }
+
+  function preview(runId, path, checksum, open) {
+    var details = node("details", "evidence");
+    details.dataset.record = JSON.stringify([path, checksum]);
+    details.append(textNode("summary", "Review " + path), textNode("small", checksum));
+    var body;
+    details.ontoggle = async function () {
+      if (!details.open || details.dataset.loaded) return;
+      details.dataset.loaded = "1";
+      if (!body) {
+        body = node("pre");
+        details.append(body);
+      }
+      body.textContent = "Loading evidence…";
+      body.className = "";
+      try {
+        var query = new URLSearchParams({ section: "preview", path: path, checksum: checksum });
+        var result = await api("/api/run?" + query, Object.fromEntries([[RUN_ID_HEADER, encodeURIComponent(runId)]]));
+        body.textContent = (result.redacted ? "Sensitive values redacted.\n" : "") + result.text;
+      } catch (error) {
+        delete details.dataset.loaded;
+        body.textContent = error.message + " Close and reopen to retry.";
+        body.classList.add("action-warning");
+      }
+    };
+    details.open = open;
+    return details;
+  }
+
   function renderArtifacts(panel, artifacts) {
     artifacts.forEach(function (artifact) {
       var details = node("details", "detail-card");
+      details.dataset.record = JSON.stringify([artifact.declaredPath]);
       var summary = node("summary");
       summary.append(statusBadge(artifact.status), document.createTextNode("  " + artifact.declaredPath));
       var body = node("div", "detail-body");
@@ -819,6 +1214,7 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
         ["Bytes", artifact.sizeBytes === null ? "—" : artifact.sizeBytes], ["Checksum", artifact.checksum || "—"],
         ["Written", formatDate(artifact.writtenAt)]
       ]));
+      if (artifact.checksum) body.append(preview(state.selectedRunId, artifact.declaredPath, artifact.checksum, false));
       body.append(labeledCode("Copyable metadata", artifact));
       details.append(summary, body);
       panel.append(details);
@@ -848,6 +1244,7 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
   function renderApprovals(panel, approvals) {
     approvals.forEach(function (approval) {
       var details = node("details", "detail-card");
+      details.dataset.record = JSON.stringify([approval.id]);
       var summary = node("summary");
       summary.append(statusBadge(approval.status), document.createTextNode("  " + approval.id));
       var body = node("div", "detail-body");
@@ -866,6 +1263,7 @@ export const AGENT_FLOW_RUN_INSPECTION_UI_JAVASCRIPT = String.raw`(function () {
     decisions.forEach(function (decision) {
       var documentValue = decision.document;
       var details = node("details", "detail-card");
+      details.dataset.record = JSON.stringify([decision.artifact.declaredPath]);
       var summary = node("summary");
       summary.append(statusBadge(decision.error ? "unavailable" : "available"));
       summary.append(document.createTextNode("  " + (documentValue && documentValue.topic ? documentValue.topic : decision.artifact.declaredPath)));

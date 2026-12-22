@@ -88,6 +88,8 @@ steps:
 
 limits:
   max_frontier_calls: 6
+  # Permit one return to rerun_ci after successful triage.
+  max_recovery_cycles: 1
 
 notify:
   - on: workflow.paused
